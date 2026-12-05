@@ -23,3 +23,12 @@ target_link_libraries(test_persistent b70_kernels b70_runtime)
 
 add_executable(test_gemv_small tests/test_gemv_small.cpp)
 target_link_libraries(test_gemv_small b70_kernels b70_runtime)
+
+# C ABI shared library for ctypes (vLLM plugin): build/libb70_gemv.so. Built from the sources
+# (position independent) so the device code is linked into the .so itself; libsycl stays dynamic.
+add_library(b70_gemv_c SHARED src/capi/gemv_c.cpp src/kernels/gemv_small.cpp)
+target_include_directories(b70_gemv_c PRIVATE include)
+set_target_properties(b70_gemv_c PROPERTIES OUTPUT_NAME b70_gemv POSITION_INDEPENDENT_CODE ON
+                      CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+# Intel math / compiler runtime (libsvml, libimf, libirng, libintlc) linked in statically.
+target_link_options(b70_gemv_c PRIVATE -static-intel)

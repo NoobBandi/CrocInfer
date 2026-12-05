@@ -74,7 +74,7 @@ struct KParams {
   float* part;
   uint32_t* cnt;
   int ldx, ldo, ldr, out_f32;
-  int K, N, bn, nb, ks, nd, reduce;
+  int K, N, bn, nb, ks, nd, reduce, scol;
   float eps;
   uint64_t* ts;  // B70_GS_DBG & 16: per work-group phase timestamps [nwg][8] (sub-group clock)
   int dbg;  // timing experiments (B70_GS_DBG): 1 loads only, 2 no work-group reduction, 4 no cross-WG step
@@ -167,8 +167,21 @@ struct GemvSmallKernel {
     for (int i = 0; i < RPL; ++i)
 #pragma unroll
       for (int v = 0; v < V; ++v) wv[i][v] = ld16(wp + static_cast<size_t>(i) * p.N + 16 * v);
-    // 2. the lane's block scale (RPL rows inside one 128-row block, CW columns inside one block)
-    const float sc = p.scale[static_cast<size_t>(k0 >> 7) * (p.N >> 7) + (n >> 7)] * 256.0f;
+    // 2. the lane's scales (x 256 for the decode's 2^-8): its block scale (RPL rows inside one
+    // 128-row block, CW columns inside one block), or its CW column scales
+    float scv[CW];
+    if (p.scol) {
+#pragma unroll
+      for (int j = 0; j < CW; j += 4) {
+        const sycl::float4 t = *reinterpret_cast<const sycl::float4*>(p.scale + n + j);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) scv[j + e] = t[e] * 256.0f;
+      }
+    } else {
+      const float sb = p.scale[static_cast<size_t>(k0 >> 7) * (p.N >> 7) + (n >> 7)] * 256.0f;
+#pragma unroll
+      for (int j = 0; j < CW; ++j) scv[j] = sb;
+    }
     // 3. its x slice, RPL bf16 per token row
     constexpr int XQ = RPL / 8 > 0 ? RPL / 8 : 1;  // uint4 per row (RPL = 4: half of one)
     uint32_t xw[M][RPL / 2];
@@ -206,7 +219,7 @@ struct GemvSmallKernel {
       ts(1);
     }
     if (p.dbg & 1) {  // experiment: the loads alone
-      uint32_t a = sycl::bit_cast<uint32_t>(sc);
+      uint32_t a = sycl::bit_cast<uint32_t>(scv[0]);
 #pragma unroll
       for (int i = 0; i < RPL; ++i)
 #pragma unroll
@@ -299,7 +312,7 @@ struct GemvSmallKernel {
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
-      for (int j = 0; j < CW; ++j) acc[m][j] *= sc;
+      for (int j = 0; j < CW; ++j) acc[m][j] *= scv[j];
 
     ts(2);
     if (p.dbg & 2) {  // experiment: no reduction at all
@@ -478,13 +491,16 @@ struct XParams {
   uint32_t* cnt;
   size_t xp_stride;
   int ldx, ldo, ldr, out_f32, K, N, ncg, T, ks, reduce, dbg, nd, xp_parts, xp_round;
+  int Mr;  // token rows present (PAD variants: <= the kernel's M; rows Mr.. are not stored)
   float eps;
 };
 
-template <int M, int NC>
+template <int M, int NC, bool PAD>
 inline void xmx_store(const XParams& p, esimd::simd<float, M * NC> y, int n0) SYCL_ESIMD_FUNCTION {
 #pragma unroll
   for (int m = 0; m < M; ++m) {
+    if constexpr (PAD)
+      if (m >= p.Mr) break;
     esimd::simd<float, NC> row = y.template select<NC, 1>(m * NC);
     if (p.out_f32) {
       bst<float, NC>(static_cast<float*>(p.out) + static_cast<size_t>(m) * p.ldo + n0, row);
@@ -503,12 +519,12 @@ inline void xmx_store(const XParams& p, esimd::simd<float, M * NC> y, int n0) SY
 }
 
 // Sum the ks slices [ks][M][N] of column group cg in slice order and store y.
-template <int M, int NC>
+template <int M, int NC, bool PAD>
 inline void xmx_final(const XParams& p, int cg) SYCL_ESIMD_FUNCTION {
   const int n0 = cg * NC;
   const size_t ss = static_cast<size_t>(M) * p.N;
   esimd::simd<float, M * NC> s = 0.f;
-  constexpr int U = M * NC <= 64 ? 8 : 4;
+  constexpr int U = M * NC <= 64 ? 8 : M * NC <= 256 ? 4 : 2;
   int q = 0;
   for (; q + U <= p.ks; q += U) {
     esimd::simd<float, M * NC> v[U];
@@ -524,14 +540,16 @@ inline void xmx_final(const XParams& p, int cg) SYCL_ESIMD_FUNCTION {
 #pragma unroll
     for (int m = 0; m < M; ++m)
       s.template select<NC, 1>(m * NC) += ld_uc<NC>(p.part + q * ss + static_cast<size_t>(m) * p.N + n0);
-  xmx_store<M, NC>(p, s, n0);
+  xmx_store<M, NC, PAD>(p, s, n0);
 }
 
-template <int M, int NC, int KT>
+// SCOL: per-column scales; PAD: M rows run for Mr < M present (x rows clamped, extra rows not
+// stored). Both are template parameters: as runtime branches they cost 0.1-0.5 us per call.
+template <int M, int NC, int KT, bool SCOL, bool PAD>
 struct XmxKernel {
   XParams p;
   auto get(syclex::properties_tag) const {
-    return syclex::properties{sycl::ext::intel::experimental::grf_size<(NC * KT >= 4096 ? 256u : 128u)>};
+    return syclex::properties{sycl::ext::intel::experimental::grf_size<(NC * KT >= 4096 || M == 8 ? 256u : 128u)>};
   }
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     constexpr int E = M * NC;
@@ -551,21 +569,32 @@ struct XmxKernel {
           esimd::load_2d<uint8_t, 16, 32, NB, false, true>(p.w, p.N - 1, p.K - 1, p.N - 1, n0, k0 + 32 * l);
       raw[l] = v.template bit_cast_view<uint32_t>();
     }
-    // 2. block scales (x 256 for the decode's 2^-8)
+    // 2. scales: per 128-row block (x 256 for the decode's 2^-8), or per column (applied to the
+    // thread's sum; the 256 stays in sc)
     float sc[NS];
+    esimd::simd<float, NC> scv;
+    if constexpr (SCOL) {
 #pragma unroll
-    for (int j = 0; j < NS; ++j) sc[j] = p.scale[static_cast<size_t>((k0 >> 7) + j) * (p.N >> 7) + (n0 >> 7)] * 256.0f;
-    // 3. x slice (fp32): stored bf16, or the in-order sum of a deferred producer's slices
+      for (int j = 0; j < NS; ++j) sc[j] = 256.0f;
+      scv = bld<float, NC>(p.scale + n0);
+    } else {
+#pragma unroll
+      for (int j = 0; j < NS; ++j) sc[j] = p.scale[static_cast<size_t>((k0 >> 7) + j) * (p.N >> 7) + (n0 >> 7)] * 256.0f;
+    }
+    // 3. x slice (fp32): stored bf16, or the in-order sum of a deferred producer's slices. With PAD,
+    // rows Mr.. repeat row Mr - 1 (valid memory; their results are never stored).
     esimd::simd<float, KT> xf[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
+      int mr = m;
+      if constexpr (PAD) mr = m < p.Mr ? m : p.Mr - 1;
       if (p.xp != nullptr) {
-        const float* src = p.xp + static_cast<size_t>(m) * p.ldx + k0;
+        const float* src = p.xp + static_cast<size_t>(mr) * p.ldx + k0;
         esimd::simd<float, KT> a = bld<float, KT>(src);
         for (int q = 1; q < p.xp_parts; ++q) a += bld<float, KT>(src + q * p.xp_stride);
         xf[m] = p.xp_round ? bf16_round_v<KT>(a) : a;
       } else {
-        esimd::simd<uint32_t, KT> u = bld<uint16_t, KT>(p.x + static_cast<size_t>(m) * p.ldx + k0);
+        esimd::simd<uint32_t, KT> u = bld<uint16_t, KT>(p.x + static_cast<size_t>(mr) * p.ldx + k0);
         u <<= 16;
         xf[m] = u.template bit_cast_view<float>().read();
       }
@@ -578,6 +607,8 @@ struct XmxKernel {
         const int g = j * 256 / p.nd;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
+          if constexpr (PAD)
+            if (m >= p.Mr) break;
           esimd::simd<uint32_t, 256> u = bld<uint16_t, 256>(p.x + static_cast<size_t>(m) * p.ldx + j * 256);
           u <<= 16;
           esimd::simd<float, 256> f = u.template bit_cast_view<float>().read();
@@ -642,6 +673,10 @@ struct XmxKernel {
 #pragma unroll
       for (int m = 0; m < M; ++m) y.template select<16, 1>(m * NC + b * 16) = acc.template select<16, 1>(m * 16);
     }
+    if constexpr (SCOL) {
+#pragma unroll
+      for (int m = 0; m < M; ++m) y.template select<NC, 1>(m * NC) *= scv;
+    }
     if (p.dbg & 2) {
       if (y[0] == 1234.5f) static_cast<float*>(p.out)[0] = y[1];
       return;
@@ -655,7 +690,7 @@ struct XmxKernel {
       for (int j = 1; j < p.T; ++j) y += slm_ld<E>(j * E * 4);
     }
     if (p.ks == 1) {
-      xmx_store<M, NC>(p, y, n0);
+      xmx_store<M, NC, PAD>(p, y, n0);
       return;
     }
     // 7. partial slice kw, then (LastArriver) the last work-group of the column group sums them
@@ -672,30 +707,30 @@ struct XmxKernel {
     esimd::simd<uint32_t, 1> zero = 0u;
     esimd::atomic_update<esimd::atomic_op::store, uint32_t, 1>(p.cnt, off, zero);  // ready for the next launch
     if (p.dbg & 128) {  // experiment: store without loading the partials
-      xmx_store<M, NC>(p, y, n0);
+      xmx_store<M, NC, PAD>(p, y, n0);
       return;
     }
-    xmx_final<M, NC>(p, cg);
+    xmx_final<M, NC, PAD>(p, cg);
   }
 };
 
-template <int M, int NC>
+template <int M, int NC, bool PAD>
 struct XmxSumKernel {  // TwoKernel reduction: one thread per column group
   XParams p;
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     const int cg = static_cast<int>(it.get_global_id(0));
-    if (cg < p.ncg) xmx_final<M, NC>(p, cg);
+    if (cg < p.ncg) xmx_final<M, NC, PAD>(p, cg);
   }
 };
 
-template <int M, int NC, int KT>
+template <int M, int NC, int KT, bool SCOL, bool PAD>
 sycl::event launch_xmx(sycl::queue& q, const XParams& xp, std::vector<sycl::event>* evs) {
   const size_t nwg = static_cast<size_t>(xp.ncg) * xp.ks;
-  auto e = q.parallel_for(sycl::nd_range<1>(nwg * xp.T, xp.T), XmxKernel<M, NC, KT>{xp});
+  auto e = q.parallel_for(sycl::nd_range<1>(nwg * xp.T, xp.T), XmxKernel<M, NC, KT, SCOL, PAD>{xp});
   if (evs) evs->push_back(e);
   if (xp.ks > 1 && xp.reduce == static_cast<int>(Reduce::TwoKernel)) {
     const size_t m = (static_cast<size_t>(xp.ncg) + 7) / 8 * 8;
-    e = q.parallel_for(sycl::nd_range<1>(m, 8), XmxSumKernel<M, NC>{xp});
+    e = q.parallel_for(sycl::nd_range<1>(m, 8), XmxSumKernel<M, NC, PAD>{xp});
     if (evs) evs->push_back(e);
   }
   return e;
@@ -704,28 +739,44 @@ sycl::event launch_xmx(sycl::queue& q, const XParams& xp, std::vector<sycl::even
 template <int V>
 using ic = std::integral_constant<int, V>;
 
+// Instantiated variants. Block scales: M = 1, 2, 4 and every (nc, kt) (the engine's decode and
+// verify widths, and the tuning sweep). Per-column scales: M = 1, 2, 4, 8 exactly, 3 as 4 and
+// 5..7 as 8 with PAD, kt <= 128. (An exact M = 3 kernel, DPAS repeat count 3, page-faulted on the
+// B70: not instantiated.)
 template <typename F>
-auto dispatch_xmx(int M, int nc, int kt, F&& f) {
-  auto by_kt = [&](auto mc, auto nc_) {
+auto dispatch_xmx(int M, int nc, int kt, bool scol, F&& f) {
+  auto by_kt = [&](auto mc, auto nc_, auto sc_, auto pad_) {
     switch (kt) {
-      case 32: return f(mc, nc_, ic<32>{});
-      case 64: return f(mc, nc_, ic<64>{});
-      case 128: return f(mc, nc_, ic<128>{});
+      case 32: return f(mc, nc_, ic<32>{}, sc_, pad_);
+      case 64: return f(mc, nc_, ic<64>{}, sc_, pad_);
+      case 128: return f(mc, nc_, ic<128>{}, sc_, pad_);
       default:
-        if constexpr (decltype(nc_)::value <= 32) return f(mc, nc_, ic<256>{});
-        else return f(mc, nc_, ic<128>{});  // rejected by check()
+        if constexpr (decltype(nc_)::value <= 32 && !decltype(sc_)::value) return f(mc, nc_, ic<256>{}, sc_, pad_);
+        else return f(mc, nc_, ic<128>{}, sc_, pad_);  // rejected by check()
     }
   };
-  auto by_nc = [&](auto mc) {
+  auto by_nc = [&](auto mc, auto sc_, auto pad_) {
     switch (nc) {
-      case 16: return by_kt(mc, ic<16>{});
-      case 32: return by_kt(mc, ic<32>{});
-      default: return by_kt(mc, ic<64>{});
+      case 16: return by_kt(mc, ic<16>{}, sc_, pad_);
+      case 32: return by_kt(mc, ic<32>{}, sc_, pad_);
+      default: return by_kt(mc, ic<64>{}, sc_, pad_);
     }
   };
-  if (M == 1) return by_nc(ic<1>{});
-  if (M == 2) return by_nc(ic<2>{});
-  return by_nc(ic<4>{});
+  using F0 = std::false_type;
+  using T1 = std::true_type;
+  if (!scol) {
+    if (M == 1) return by_nc(ic<1>{}, F0{}, F0{});
+    if (M == 2) return by_nc(ic<2>{}, F0{}, F0{});
+    return by_nc(ic<4>{}, F0{}, F0{});  // M = 4 (others rejected by check())
+  }
+  switch (M) {
+    case 1: return by_nc(ic<1>{}, T1{}, F0{});
+    case 2: return by_nc(ic<2>{}, T1{}, F0{});
+    case 3: return by_nc(ic<4>{}, T1{}, T1{});
+    case 4: return by_nc(ic<4>{}, T1{}, F0{});
+    case 8: return by_nc(ic<8>{}, T1{}, F0{});
+    default: return by_nc(ic<8>{}, T1{}, T1{});
+  }
 }
 
 template <typename F>
@@ -806,13 +857,23 @@ int k_slices(const Desc& d, const Config& c) { return d.K / rows_per_wg(c); }
 static int col_groups(const Desc& d, const Config& c) { return d.N / (c.xmx ? c.nc : c.bn); }
 int num_wgs(const Desc& d, const Config& c) { return col_groups(d, c) * k_slices(d, c); }
 
+int padded_m(const Desc& d, const Config& c) {
+  if (!c.xmx || !d.scale_per_col) return d.M;
+  return d.M == 3 ? 4 : d.M <= 4 ? d.M : 8;
+}
+
 std::string check(const Desc& d, const Config& c) {
-  if (d.M != 1 && d.M != 2 && d.M != 4) return "M must be 1, 2 or 4";
   if (c.xmx) {
+    if (d.scale_per_col ? (d.M < 1 || d.M > 8) : (d.M != 1 && d.M != 2 && d.M != 4))
+      return "M must be 1, 2 or 4 (block scales) or 1 .. 8 (per-column scales)";
+    if (d.scale_per_col && c.kt > 128) return "per-column scales: kt <= 128";
+    if ((d.xp != nullptr || c.reduce == Reduce::Defer) && padded_m(d, c) != d.M)
+      return "deferred slices need an unpadded M";
     if (c.nc != 16 && c.nc != 32 && c.nc != 64) return "nc";
     if (c.kt != 32 && c.kt != 64 && c.kt != 128 && !(c.kt == 256 && c.nc <= 32)) return "kt";
     if (c.tpw < 1 || c.tpw > kXmaxT) return "tpw";
-    if (d.N % c.nc != 0 || d.N % 128 != 0 || d.K % 128 != 0 || d.N < 64) return "N/K alignment";
+    if (d.N % c.nc != 0 || d.N < 64 || d.K % 32 != 0) return "N/K alignment";
+    if (!d.scale_per_col && (d.N % 128 != 0 || d.K % 128 != 0)) return "block scales need N, K % 128";
     if (d.K % (c.kt * c.tpw) != 0) return "K % (kt * tpw)";
     if (d.norm_gamma != nullptr && (d.norm_d % 256 != 0 || d.K % d.norm_d != 0 || d.K / d.norm_d > 4 ||
                                     d.norm_d % c.kt != 0 || d.xp != nullptr))
@@ -824,6 +885,8 @@ std::string check(const Desc& d, const Config& c) {
     if (reinterpret_cast<uintptr_t>(d.w) % 64 != 0) return "w must be 64 B aligned";
     return "";
   }
+  if (d.M != 1 && d.M != 2 && d.M != 4) return "M must be 1, 2 or 4";
+  if (d.xp != nullptr || c.reduce == Reduce::Defer) return "simt: no deferred slices";
   if (c.wgs != 64 && c.wgs != 128 && c.wgs != 256 && c.wgs != 512) return "wgs";
   if (c.rpl != 4 && c.rpl != 8 && c.rpl != 16 && c.rpl != 32) return "rpl";
   if (c.cw != 16 && !(c.cw == 32 && d.M == 1)) return "cw (32 only for M = 1)";
@@ -857,6 +920,7 @@ Config choose(int M, int K, int N) {
   d.M = M;
   d.K = K;
   d.N = N;
+  d.scale_per_col = true;  // the looser shape rules; block scales additionally need N, K % 128
   Config c;
   c.xmx = true;
   for (const Tuned& t : kTuned)
@@ -869,10 +933,11 @@ Config choose(int M, int K, int N) {
       if (k_slices(d, c) > 1 && num_wgs(d, c) >= 512) c.reduce = Reduce::TwoKernel;
       if (check(d, c).empty()) return c;
     }
-  c.nc = 32;
+  c.nc = N % 32 == 0 ? 32 : 16;
   c.kt = K <= 512 ? 64 : 128;
-  if (N % 32 == 0 && K % c.kt == 0) {
-    const int ncg = N / 32;
+  while (c.kt > 32 && K % c.kt != 0) c.kt /= 2;
+  if (N % c.nc == 0 && K % c.kt == 0) {
+    const int ncg = N / c.nc;
     c.tpw = 16;
     // Fewer threads along K (more K slices) while there are too few work-groups.
     while (c.tpw > 1 && (K % (c.kt * c.tpw) != 0 || ncg * (K / (c.kt * c.tpw)) < 64)) c.tpw /= 2;
@@ -901,7 +966,7 @@ std::string describe(const Config& c) {
 }
 
 size_t scratch_floats(const Desc& d, const Config& c) {
-  return static_cast<size_t>(k_slices(d, c)) * d.M * d.N;
+  return static_cast<size_t>(k_slices(d, c)) * padded_m(d, c) * d.N;
 }
 size_t counter_words(const Desc& d, const Config& c) { return static_cast<size_t>(col_groups(d, c)) * kCtrStride; }
 
@@ -929,6 +994,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   kp.ks = k_slices(d, c);
   kp.nd = d.norm_gamma ? d.norm_d : 0;
   kp.reduce = static_cast<int>(c.reduce);
+  kp.scol = d.scale_per_col ? 1 : 0;
   kp.eps = d.norm_eps;
   static const int dbg = [] {
     const char* v = std::getenv("B70_GS_DBG");
@@ -963,9 +1029,11 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
     xp.T = c.tpw;
     xp.ks = d.K / (c.kt * c.tpw);
     xp.reduce = static_cast<int>(c.reduce);
+    xp.Mr = d.M;
     xp.dbg = dbg;
-    return dispatch_xmx(d.M, c.nc, c.kt, [&](auto mc, auto nc_, auto kc) {
-      return launch_xmx<decltype(mc)::value, decltype(nc_)::value, decltype(kc)::value>(q, xp, events);
+    return dispatch_xmx(d.M, c.nc, c.kt, d.scale_per_col, [&](auto mc, auto nc_, auto kc, auto sc_, auto pad_) {
+      return launch_xmx<decltype(mc)::value, decltype(nc_)::value, decltype(kc)::value, decltype(sc_)::value,
+                        decltype(pad_)::value>(q, xp, events);
     });
   }
   if (kp.ks > 1 && c.reduce == Reduce::Atomic)

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Small-shape decode GEMV as an ordinary kernel (eager or inside a SYCL graph):
-//   y[M, N] = x[M, K] (bf16) @ W[K, N] (fp8 e4m3, row major, fp32 scale per 128 x 128 block)
-// for the M = 1..8 token rows of a decode or speculative-verify step.
+//   y[M, N] = x[M, K] (bf16) @ W[K, N] (fp8 e4m3, row major, fp32 scale per 128 x 128 block or
+//   per output column)
+// for the M token rows of a decode or speculative-verify step: M = 1, 2 or 4 with block scales,
+// 1 .. 8 with per-column scales (XMX path; 3 runs as 4 and 5 .. 7 as 8 with the extra rows masked).
 //
 // Small GEMVs are latency bound: at ~585 GB/s and ~450 ns DRAM latency about 260 KB must be in
 // flight to stream at full rate, which is the size of a whole 2048 x 128 matrix. The kernel
@@ -44,7 +46,10 @@ struct Desc {
   const uint16_t* x = nullptr;  // [M, K] bf16, row stride ldx
   int ldx = 0;
   const uint8_t* w = nullptr;    // [K, N] fp8 e4m3
-  const float* scale = nullptr;  // [K / 128, N / 128]
+  const float* scale = nullptr;  // [K / 128, N / 128], or [N] with scale_per_col
+  // Per-output-channel scale (vLLM's dense FP8): y[m, n] = scale[n] * sum_k x[m, k] * w[k, n],
+  // applied in the epilogue of every K slice. Relaxes the XMX path's N % 128 to N % nc (N >= 64).
+  bool scale_per_col = false;
   void* out = nullptr;           // [M, N], row stride ldo
   bool out_f32 = false;          // else bf16
   int ldo = 0;
@@ -87,7 +92,12 @@ std::string check(const Desc& d, const Config& c);
 Config choose(int M, int K, int N);
 std::string describe(const Config& c);
 
-// Scratch the caller provides: fp32 partials and self-resetting counters (zeroed once).
+// Token rows the kernel runs for d.M (4 for 3 and 8 for 5 .. 7 with per-column scales, else M). Partials are
+// laid out [ks][padded_m][N].
+int padded_m(const Desc& d, const Config& c);
+// Scratch the caller provides: fp32 partials and self-resetting counters (zeroed once). Both may be
+// shared by any number of calls that run one after another (in-order queue or graph): every call
+// leaves its counters at zero again, and no call reads partials written by an earlier one.
 size_t scratch_floats(const Desc& d, const Config& c);
 size_t counter_words(const Desc& d, const Config& c);
 

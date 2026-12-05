@@ -9,6 +9,7 @@
 //                                        grid), (c) current persistent-runtime tile kernel (best
 //                                        tile), new kernel; eager (device time) and SYCL graph
 //   test_gemv_small sweep [M] [reps]     time every valid config of every shape, print the best
+//   test_gemv_small scalemode [M] [reps] block scales vs per-column scales, chosen configs
 //   test_gemv_small reduce [M] [reps]    cross-WG reduction variants for the chosen configs, and
 //                                        producer + consumer pairs (last arriver, two-kernel,
 //                                        deferred to the consumer)
@@ -158,10 +159,10 @@ struct Rig {
   Rig(Gpu& gpu, int m) : g(gpu), M(m) {
     w = static_cast<uint8_t*>(g.alloc(kArena));
     sc = static_cast<float*>(g.alloc(kScales * 4));
-    x = static_cast<uint16_t*>(g.alloc(4 * 8192 * 2));
+    x = static_cast<uint16_t*>(g.alloc(8 * 8192 * 2));
     gamma = static_cast<uint16_t*>(g.alloc(8192 * 2));
-    res = static_cast<uint16_t*>(g.alloc(4 * 8192 * 4));
-    out = g.alloc(4 * 8192 * 4);
+    res = static_cast<uint16_t*>(g.alloc(8 * 8192 * 4));
+    out = g.alloc(8 * 8192 * 4);
     scratch = static_cast<float*>(g.alloc(kScratch * 4));
     ctr = static_cast<uint32_t*>(g.alloc(1 << 20));
     sink = static_cast<uint32_t*>(g.alloc(256));
@@ -185,11 +186,11 @@ struct Rig {
     sc_h.resize(kScales);
     for (auto& s : sc_h) s = rng.uni(0.75f, 1.25f) * 0.01f;
     g.q.memcpy(sc, sc_h.data(), kScales * 4).wait();
-    x_h.resize(4 * 8192);
+    x_h.resize(8 * 8192);
     for (auto& v : x_h) v = fbf16(rng.uni(-1.7f, 1.7f));
     gamma_h.resize(8192);
     for (auto& v : gamma_h) v = fbf16(rng.uni(0.8f, 1.2f));
-    res_h.resize(4 * 8192);
+    res_h.resize(8 * 8192);
     for (auto& v : res_h) v = fbf16(rng.uni(-2.f, 2.f));
     g.q.memcpy(x, x_h.data(), x_h.size() * 2).wait();
     g.q.memcpy(gamma, gamma_h.data(), gamma_h.size() * 2).wait();
@@ -198,9 +199,10 @@ struct Rig {
   }
   int copies(Shape s) const { return static_cast<int>(kArena / (static_cast<size_t>(s.K) * s.N)); }
   const uint8_t* wcopy(Shape s, int i) const { return w + static_cast<size_t>(i % copies(s)) * s.K * s.N; }
+  // copy i of the scales: block scales [K/128][N/128] or per-column [N], 256 B aligned
   const float* scopy(Shape s, int i) const {
-    const size_t n = static_cast<size_t>(s.K / 128) * (s.N / 128);
-    return sc + (static_cast<size_t>(i % copies(s)) * n) % (kScales - n);
+    const size_t n = std::max(static_cast<size_t>(s.K / 128) * (s.N / 128), static_cast<size_t>(s.N));
+    return sc + ((static_cast<size_t>(i % copies(s)) * n) % (kScales - n - 64)) / 64 * 64;
   }
   // rotation length: enough distinct copies that nothing is still in L2 when it comes round again
   int rot(Shape s) const {
@@ -270,10 +272,11 @@ void time_graph(Gpu& g, int reps, int R, const Enq& enq, Timing& T) {
   T.g_min = vmin(t);
 }
 
-Enq enq_small(Rig& rig, Shape s, const gs::Config& c, int R) {
-  return [&rig, s, c, R](std::vector<std::pair<sycl::event, sycl::event>>* evs) {
+Enq enq_small(Rig& rig, Shape s, const gs::Config& c, int R, bool scol = false) {
+  return [&rig, s, c, R, scol](std::vector<std::pair<sycl::event, sycl::event>>* evs) {
     for (int i = 0; i < R; ++i) {
-      const gs::Desc d = rig.desc(s, i);
+      gs::Desc d = rig.desc(s, i);
+      d.scale_per_col = scol;
       if (c.reduce == gs::Reduce::Atomic) {
         gs::Desc da = d;
         da.out_f32 = true;
@@ -316,7 +319,10 @@ std::vector<double> ref_gemv(const Rig& rig, const gs::Desc& d, Shape s) {
       const uint8_t* row = w + static_cast<size_t>(k) * s.N;
       const float* srow = sc + static_cast<size_t>(k / 128) * (s.N / 128);
       double* yr = y.data() + static_cast<size_t>(m) * s.N;
-      for (int n = 0; n < s.N; ++n) yr[n] += xv[k] * (static_cast<double>(lut[row[n]]) * srow[n >> 7]);
+      if (d.scale_per_col)
+        for (int n = 0; n < s.N; ++n) yr[n] += xv[k] * (static_cast<double>(lut[row[n]]) * sc[n]);
+      else
+        for (int n = 0; n < s.N; ++n) yr[n] += xv[k] * (static_cast<double>(lut[row[n]]) * srow[n >> 7]);
     }
   }
   return y;
@@ -349,17 +355,22 @@ int cmd_check(Gpu& g, int M) {
       const char* name;
       bool norm, resid, f32;
       gs::Reduce red;
+      bool scol = false;
     };
     std::vector<Case> cases = {{"plain", false, false, false, gs::Reduce::LastArriver},
                                {"two-kernel", false, false, false, gs::Reduce::TwoKernel},
                                {"f32 out", false, false, true, gs::Reduce::LastArriver},
-                               {"atomic (exp.)", false, false, true, gs::Reduce::Atomic}};
+                               {"atomic (exp.)", false, false, true, gs::Reduce::Atomic},
+                               {"per-col", false, false, false, gs::Reduce::LastArriver, true},
+                               {"per-col 2k", false, false, false, gs::Reduce::TwoKernel, true},
+                               {"per-col f32", false, false, true, gs::Reduce::LastArriver, true}};
     if (s.K % 2048 == 0) cases.push_back({"norm", true, false, false, gs::Reduce::LastArriver});
     if (s.N == 2048) cases.push_back({"residual", false, true, false, gs::Reduce::LastArriver});
-    std::vector<uint16_t> plain_bits;
+    std::vector<uint16_t> plain_bits[2];  // block scales, per-column scales
     for (const Case& cs : cases) {
       gs::Desc d = rig.desc(s, 0);
       d.out_f32 = cs.f32;
+      d.scale_per_col = cs.scol;
       if (cs.norm) {
         d.norm_gamma = rig.gamma;
         d.norm_d = 2048;
@@ -411,10 +422,11 @@ int cmd_check(Gpu& g, int M) {
       if (!cs.f32 && !cs.norm && !cs.resid) {
         std::vector<uint16_t> bits(n);
         std::memcpy(bits.data(), first.data(), n * 2);
-        if (plain_bits.empty())
-          plain_bits = bits;
+        std::vector<uint16_t>& pb = plain_bits[cs.scol ? 1 : 0];
+        if (pb.empty())
+          pb = bits;
         else
-          same_as_plain = bits == plain_bits;
+          same_as_plain = bits == pb;
       }
       const bool det_required = cs.red != gs::Reduce::Atomic;
       const bool ok = rel < 3e-3 && (exact || !det_required) && same_as_plain;
@@ -428,7 +440,7 @@ int cmd_check(Gpu& g, int M) {
   // Deferred reduction (XMX): producer 2048x256 leaves slices, consumer 256x2048 sums them while
   // loading x. Checked against the CPU chain (producer output rounded to bf16) and bit-exact vs
   // the same pair with the producer's slices reduced in-kernel (last arriver).
-  if (base_cfg(M, {2048, 2048}).xmx) {
+  if (base_cfg(M, {2048, 2048}).xmx && (M == 1 || M == 2 || M == 4)) {
     Shape s1{2048, 256}, s2{256, 2048};
     gs::Config c1 = base_cfg(M, s1), c2 = base_cfg(M, s2);
     c1.kt = 64;
@@ -474,8 +486,8 @@ int cmd_check(Gpu& g, int M) {
     std::vector<uint8_t> wsave = rig.w_h;
     std::vector<float> ssave = rig.sc_h;
     std::memmove(rig.w_h.data(), rig.w_h.data() + static_cast<size_t>(256) * 2048, static_cast<size_t>(256) * 2048);
-    const size_t ns = 2 * 16;
-    std::memmove(rig.sc_h.data(), rig.sc_h.data() + ns, ns * 4);
+    const size_t ns = 2 * 16, soff = static_cast<size_t>(rig.scopy(s2, 1) - rig.sc);
+    std::memmove(rig.sc_h.data(), rig.sc_h.data() + soff, ns * 4);
     std::vector<double> ref = ref_gemv(rig, dr, s2);
     rig.x_h = xsave;
     rig.w_h = wsave;
@@ -1013,6 +1025,29 @@ int cmd_reduce(Gpu& g, int M, int reps) {
   return 0;
 }
 
+// Block scales vs per-column scales with the chosen config of every shape.
+int cmd_scalemode(Gpu& g, int M, int reps) {
+  Rig rig(g, M);
+  std::printf("M=%d: us per GEMV, eager (device, median) / graph (wall per instance, median); weights from DRAM\n", M);
+  std::printf("| shape | config | block scales | per-column scales | col - block (graph) |\n|---|---|---|---|---|\n");
+  for (Shape s : shapes_env()) {
+    const int R = rig.rot(s);
+    const gs::Config c = cfg_env(M, s);
+    Timing t[2];
+    for (int v = 0; v < 2; ++v) {
+      gs::Desc d = rig.desc(s, 0);
+      d.scale_per_col = v == 1;
+      if (!gs::check(d, c).empty()) continue;
+      t[v] = time_eager(g, reps, enq_small(rig, s, c, R, v == 1));
+      time_graph(g, reps, R, enq_small(rig, s, c, R, v == 1), t[v]);
+    }
+    std::printf("| %dx%d | %s | %.2f / %.2f | %.2f / %.2f | %+.2f |\n", s.K, s.N, gs::describe(c).c_str(),
+                t[0].ev_med / 1e3, t[0].g_med / 1e3, t[1].ev_med / 1e3, t[1].g_med / 1e3, (t[1].g_med - t[0].g_med) / 1e3);
+    std::fflush(stdout);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1030,6 +1065,7 @@ int main(int argc, char** argv) {
     if (cmd == "layout") return cmd_layout(g);
     if (cmd == "probe") return cmd_probe(g, arg(2, 5));
     if (cmd == "reduce") return cmd_reduce(g, arg(2, 1), arg(3, 5));
+    if (cmd == "scalemode") return cmd_scalemode(g, arg(2, 1), arg(3, 5));
     std::printf("unknown command %s\n", cmd.c_str());
     return 2;
   } catch (const sycl::exception& e) {
