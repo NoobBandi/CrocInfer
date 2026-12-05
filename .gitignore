@@ -4,3 +4,8 @@ build/
 /prof/
 probes/*
 !probes/*.cpp
+
+# baseline runtime state and raw logs
+bench/baselines/cache-scaler/
+bench/baselines/ov-venv/
+bench/baselines/*.log
