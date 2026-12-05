@@ -14,3 +14,4 @@ bench/baselines/*.log
 sim/spec_prune/traces/
 *.npz
 __pycache__/
+build-*/

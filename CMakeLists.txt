@@ -14,3 +14,9 @@ target_include_directories(b70_kernels PUBLIC include)
 
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
+
+add_library(b70_runtime STATIC src/runtime/persistent.cpp)
+target_include_directories(b70_runtime PUBLIC include)
+
+add_executable(test_persistent tests/test_persistent.cpp)
+target_link_libraries(test_persistent b70_runtime)

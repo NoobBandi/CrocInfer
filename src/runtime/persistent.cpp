@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: Apache-2.0
+// Persistent megakernel runtime: see include/b70/persistent.h for the model.
+//
+// Synchronisation recipe (Xe2, device memory only):
+//   producer: every lane `atomic_fence(release, device)` after its global stores, work-group
+//             barrier, then lane 0 bumps the counter (device-scope atomic RMW, release);
+//   consumer: lane 0 spins on relaxed device-scope loads of the counter, then every lane issues
+//             `atomic_fence(acquire, device)` after a work-group broadcast/barrier (the L1 is not
+//             coherent across Xe-cores, so the fence must invalidate it before activations are
+//             read).
+// Weights are read only, so a GEMV tile issues its first weight loads *before* waiting for its
+// inputs: the DRAM latency of the next tile overlaps the dependency wait.
+
+#include "b70/persistent.h"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace b70::persistent {
+namespace {
+
+namespace syclex = sycl::ext::oneapi::experimental;
+
+template <typename T>
+using dev_atomic = sycl::atomic_ref<T, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                    sycl::access::address_space::global_space>;
+
+// Same-address atomics serialise in L2 at ~10 ns each, so a 256-tile task signalling one counter
+// costs ~2.5 us. A task therefore has kSub done sub-counters (unit u bumps u % kSub), each on its
+// own line, and a waiter checks all of them with one 16-lane gather.
+#ifndef B70_COUNTER_STRIDE
+#define B70_COUNTER_STRIDE 64  // uint32 between counters: 256 B = one L2 line (64 B: 2x slower barriers)
+#endif
+constexpr int kLine = B70_COUNTER_STRIDE;
+#ifndef B70_POLL_BACKOFF
+#define B70_POLL_BACKOFF 8  // dependent SLM loads between two polls of a counter (0 = none)
+#endif
+constexpr int kSub = 16;  // = sub-group size
+
+// ---- numerics (same tricks as moe_decode.cpp) --------------------------------------------------
+
+// e4m3 byte pair (bits 0-7 and 8-15 of w) -> two fp16 bit patterns holding value * 2^-8.
+inline uint32_t e4m3x2_to_half2_bits(uint32_t w) {
+  return ((w & 0x80u) << 8) | ((w & 0x7Fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7F00u) << 15);
+}
+
+// 16 e4m3 bytes -> 16 floats (times 2^-8); callers fold the 256 into their scale.
+inline void decode16(const sycl::uint4& v, float* f) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    uint32_t w = v[i];
+    auto lo = sycl::bit_cast<sycl::vec<sycl::half, 2>>(e4m3x2_to_half2_bits(w));
+    auto hi = sycl::bit_cast<sycl::vec<sycl::half, 2>>(e4m3x2_to_half2_bits(w >> 16));
+    f[4 * i + 0] = static_cast<float>(lo[0]);
+    f[4 * i + 1] = static_cast<float>(lo[1]);
+    f[4 * i + 2] = static_cast<float>(hi[0]);
+    f[4 * i + 3] = static_cast<float>(hi[1]);
+  }
+}
+
+inline float bf16_to_float(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
+inline float bf16_lo(uint32_t w) { return sycl::bit_cast<float>(w << 16); }
+inline float bf16_hi(uint32_t w) { return sycl::bit_cast<float>(w & 0xFFFF0000u); }
+
+inline uint32_t float_to_bf16(float f) {
+  uint32_t u = sycl::bit_cast<uint32_t>(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);  // round to nearest even (finite inputs)
+  return u >> 16;
+}
+inline uint32_t pack_bf16x2(float lo, float hi) { return float_to_bf16(lo) | (float_to_bf16(hi) << 16); }
+
+inline const sycl::uint4& ld16(const void* p) { return *reinterpret_cast<const sycl::uint4*>(p); }
+
+// Fences as raw LSC instructions. sycl::atomic_fence(device) also emits an SLM fence and an
+// atomic with release/acq_rel order adds one more fence before the RMW; the hot path uses:
+//   release_lanes(): every thread waits until its own global stores are performed in L2;
+//   acquire_l1():    invalidate the Xe-core's L1 (one thread is enough: the L1 is shared).
+// Counter RMWs are then relaxed, ordered by these fences and the work-group barrier around them.
+inline void release_lanes() {
+#ifdef __SYCL_DEVICE_ONLY__
+  __asm__ volatile("lsc_fence.ugm.none.gpu" ::: "memory");
+#endif
+}
+inline void acquire_l1() {
+#ifdef __SYCL_DEVICE_ONLY__
+  __asm__ volatile("lsc_fence.ugm.invalidate.gpu" ::: "memory");
+#endif
+}
+
+// ---- dependency spin -----------------------------------------------------------------------
+
+// Plain load that bypasses the (non-coherent) L1 and is served by L2, where the atomics live.
+// A relaxed atomic_ref::load is lowered by IGC to an atomic_or(0) RMW, which serialises all
+// pollers of a counter; this is a real load. Must be executed by a whole sub-group.
+inline uint32_t load_l1uc(const uint32_t* p) {
+#ifdef __SYCL_DEVICE_ONLY__
+  uint32_t v;
+  __asm__ volatile("lsc_load.ugm.uc.ca (M1, 16) %0:d32 flat[%1]:a64" : "=rw"(v) : "rw"(p));
+  return v;
+#else
+  return *p;
+#endif
+}
+
+inline void record_error(Control* ctl, uint32_t task, uint32_t wg, uint32_t value) {
+  uint32_t expected = 0;
+  if (dev_atomic<uint32_t>(ctl->error).compare_exchange_strong(expected, 1u)) {
+    dev_atomic<uint32_t>(ctl->err_task).store(task);
+    dev_atomic<uint32_t>(ctl->err_wg).store(wg);
+    dev_atomic<uint32_t>(ctl->err_value).store(value);
+  }
+}
+
+// Whole sub-group. Lane j polls sub-counter j of a task until it reaches its share of
+// `units * epoch` (wrap-safe). Returns false on timeout or when another work-group has already
+// flagged an error.
+inline bool spin_task(const sycl::sub_group& sg, const uint32_t* sub, uint32_t units, uint32_t epoch,
+                      Control* ctl, uint32_t cap, uint32_t task, uint32_t wg, uint32_t& spins,
+                      const volatile float* slm) {
+  const uint32_t j = sg.get_local_linear_id();
+  const uint32_t target = (units / kSub + (j < units % kSub ? 1u : 0u)) * epoch;
+  const uint32_t* p = sub + j * kLine;
+  uint32_t i = 0;
+  for (;;) {
+    const uint32_t v = load_l1uc(p);
+    if (sycl::all_of_group(sg, static_cast<int32_t>(v - target) >= 0)) {
+      spins += i;
+      return true;
+    }
+    ++i;
+#if B70_POLL_BACKOFF > 0
+    // Back off between polls with a chain of dependent SLM loads (~20 ns each, almost no issue
+    // slots), so idle pollers steal neither L2 bandwidth nor EU issue from working threads.
+    uint32_t x = i & 63u;
+    for (int k = 0; k < B70_POLL_BACKOFF; ++k) x = (x + sycl::bit_cast<uint32_t>(slm[x])) & 63u;
+#ifdef __SYCL_DEVICE_ONLY__
+    __asm__ volatile("" ::"rw"(x));  // keep the chain alive
+#endif
+#endif
+    if ((i & 15u) == 0) {
+      if (load_l1uc(&ctl->error) != 0) return false;
+      if (i >= cap) {
+        if (j == 0) record_error(ctl, task, wg, v);
+        return false;
+      }
+    }
+  }
+}
+
+// ---- tasks ---------------------------------------------------------------------------------
+
+inline void store_out(const Task& t, int m, int n, float v) {
+  const size_t i = static_cast<size_t>(m) * t.ld_out + n;
+  if (t.res != nullptr) {  // fused residual add, numerics of gemv -> bf16 -> add -> bf16
+    v = bf16_to_float(static_cast<uint16_t>(float_to_bf16(v))) +
+        bf16_to_float(static_cast<const uint16_t*>(t.res)[static_cast<size_t>(m) * t.ld_b + n]);
+    static_cast<uint16_t*>(t.out)[i] = static_cast<uint16_t>(float_to_bf16(v));
+  } else if (t.out_type == static_cast<uint32_t>(DType::F32))
+    static_cast<float*>(t.out)[i] = v;
+  else
+    static_cast<uint16_t*>(t.out)[i] = static_cast<uint16_t>(float_to_bf16(v));
+}
+
+// SLM per work-group (floats): GEMV staging / reduction area, sized by token rows per pass.
+constexpr int slm_floats(int M) { return 1024 * (M > 4 ? 4 : M); }
+// Extra SLM after the tile area: fused-norm inverse RMS [16] and sub-group partials [8][16].
+constexpr int kSlmExtra = 16 + 8 * 16;
+constexpr int slm_total(int M) { return slm_floats(M) + kSlmExtra; }
+
+// Lane geometry of a GEMV tile: LPR lanes cover the BN columns of a row with 16 B each, RG row
+// groups split the BK rows; lane (c, r) reads rows r, r + RG, ... of its 16 columns.
+struct GemvGeo {
+  int LPR, RG, c, r, nb, ks, nbi, ksi;
+  const uint8_t* wl;
+  size_t rstep;
+};
+
+inline GemvGeo gemv_geo(int lid, const Task& t, uint32_t tile) {
+  GemvGeo g;
+  g.LPR = t.bn >> 4;
+  g.RG = kWg / g.LPR;
+  g.c = lid % g.LPR;
+  g.r = lid / g.LPR;
+  g.nb = t.N / t.bn;
+  g.ks = t.K / t.bk;
+  g.nbi = static_cast<int>(tile) % g.nb;
+  g.ksi = static_cast<int>(tile) / g.nb;
+  g.wl = t.w + static_cast<size_t>(g.ksi * t.bk + g.r) * t.N + g.nbi * t.bn + g.c * 16;
+  g.rstep = static_cast<size_t>(g.RG) * t.N;
+  return g;
+}
+
+// Weight loads per lane per chunk (16 B each), and how many rows a tile loads up front, before
+// it stages x (or, in the persistent kernel, before it waits for its inputs). A tile of up to
+// kNPre rows per lane is then a single DRAM round trip.
+constexpr int kPF(int M) { return M <= 2 ? 8 : 8; }
+constexpr int kNPre(int M) { return M <= 1 ? 16 : 8; }
+
+// Timing experiments only (results become wrong): bit 1 skips the split-K fixup, bit 2 the x
+// loads, bit 4 the weight loads.
+#ifndef B70_DBG_SKIP
+#define B70_DBG_SKIP 0
+#endif
+
+template <int NPRE>
+inline void gemv_prefetch(int lid, const Task& t, uint32_t tile, sycl::uint4* pre) {
+  const GemvGeo g = gemv_geo(lid, t, tile);
+  const int rpl = t.bk / g.RG;  // rows per lane; never read past the tile
+#pragma unroll
+  for (int i = 0; i < NPRE; ++i)
+    if (i < rpl) pre[i] = (B70_DBG_SKIP & 4) ? sycl::uint4(lid + i) : ld16(g.wl + i * g.rstep);
+}
+
+// One GEMV tile. Returns the done unit it completed, or -1: the tile itself without split-K, else
+// only the last tile of its column block (which also reduces the partials) completes unit nbi.
+template <int M>
+int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* slm,
+               const sycl::uint4* pre, uint32_t* cnt) {
+  constexpr int MB = M > 4 ? 4 : M;  // token rows per pass (register budget)
+  auto grp = it.get_group();
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const GemvGeo g = gemv_geo(lid, t, tile);
+  const int BN = t.bn, BK = t.bk, N = t.N;
+  const int H = g.RG >> 1;
+  constexpr int PF = kPF(M);
+  const int nchunks = BK / g.RG / PF;
+  const int ncb = BN >> 7, cbl = g.c >> 3;
+  const int n0 = g.nbi * BN;
+  const int sN = N >> 7;
+  const bool split = g.ks > 1;
+  const bool in_f32 = t.in_type == static_cast<uint32_t>(DType::F32);
+  const int nd = static_cast<int>(t.norm_d);
+  const bool has_norm = nd != 0;
+  constexpr int NPRE = kNPre(M);
+  constexpr int PCH = NPRE / PF;  // prefetched chunks
+  // Without a prefetch (one kernel per op) the x staging goes first and the weights are loaded
+  // after it: measured ~0.8 us faster per GEMV kernel than issuing the weight loads first.
+
+  for (int m0 = 0; m0 < M; m0 += MB) {
+    // Stage x[m0 .. m0+MB, k-slice] into SLM, pre-multiplied by the block scale of each 128-column
+    // block of the tile (and the 256 the decode leaves out): xs[cb][mm][kk].
+    sycl::group_barrier(grp);  // previous users of the SLM are done
+    float* invs = slm + slm_floats(M);  // [MB * groups] inverse RMS for the fused norm
+    if (has_norm) {
+      // Sums of squares of the MB rows per norm group over the whole K (bf16 x from L2), reduced
+      // per sub-group, then across the 8 sub-groups through SLM.
+      constexpr int kG = 4;
+      const int G = t.K / nd;
+      float ss[MB][kG];
+#pragma unroll
+      for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+        for (int q = 0; q < kG; ++q) ss[mm][q] = 0.f;
+      for (int c = lid; c < t.K / 8; c += kWg) {
+        const int q = c * 8 / nd;
+#pragma unroll
+        for (int mm = 0; mm < MB; ++mm) {
+          const sycl::uint4 v = ld16(static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m0 + mm) * t.ld_in + c * 8);
+          float a = 0.f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) a += bf16_lo(v[i]) * bf16_lo(v[i]) + bf16_hi(v[i]) * bf16_hi(v[i]);
+#pragma unroll
+          for (int qq = 0; qq < kG; ++qq) ss[mm][qq] += qq == q ? a : 0.f;
+        }
+      }
+      auto sg = it.get_sub_group();
+      const int sgi = static_cast<int>(sg.get_group_linear_id());
+      float* part = invs + MB * kG;  // [8][MB * kG]
+#pragma unroll
+      for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+        for (int q = 0; q < kG; ++q) {
+          const float r = sycl::reduce_over_group(sg, ss[mm][q], sycl::plus<float>());
+          if (sg.get_local_linear_id() == 0) part[sgi * MB * kG + mm * kG + q] = r;
+        }
+      sycl::group_barrier(grp);
+      if (lid < MB * G) {
+        const int mm = lid / G, q = lid % G;
+        float tot = 0.f;
+        for (int j = 0; j < kWg / 16; ++j) tot += part[j * MB * kG + mm * kG + q];
+        invs[mm * kG + q] = sycl::rsqrt(tot / static_cast<float>(nd) + t.eps);
+      }
+      sycl::group_barrier(grp);
+    }
+    for (int e = lid; e < ncb * MB * BK; e += kWg) {
+      const int kk = e % BK, rest = e / BK, mm = rest % MB, cb = rest / MB;
+      const int k = g.ksi * BK + kk;
+      const size_t xi = static_cast<size_t>(m0 + mm) * t.ld_in + k;
+      float xv = (B70_DBG_SKIP & 2) ? 0.5f * kk
+                 : in_f32 ? static_cast<const float*>(t.in)[xi]
+                          : bf16_to_float(static_cast<const uint16_t*>(t.in)[xi]);
+      if (has_norm) {
+        const float gm = bf16_to_float(static_cast<const uint16_t*>(t.in_b)[k]);
+        xv = bf16_to_float(static_cast<uint16_t>(float_to_bf16(xv * invs[mm * 4 + k / nd] * gm)));
+      }
+      slm[e] = (B70_DBG_SKIP & 2) ? xv : xv * t.scale[static_cast<size_t>(k >> 7) * sN + (n0 >> 7) + cb] * 256.0f;
+    }
+    sycl::group_barrier(grp);
+
+    float acc[MB][16];
+#pragma unroll
+    for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+      for (int j = 0; j < 16; ++j) acc[mm][j] = 0.f;
+    const float* xs = slm + cbl * MB * BK + g.r;
+    auto fma_chunk = [&](const sycl::uint4* v, int ch) {
+#pragma unroll
+      for (int i = 0; i < PF; ++i) {
+        float wf[16];
+        decode16(v[i], wf);
+        const int kk = (ch * PF + i) * g.RG;
+#pragma unroll
+        for (int mm = 0; mm < MB; ++mm) {
+          const float xv = xs[mm * BK + kk];
+#pragma unroll
+          for (int j = 0; j < 16; ++j) acc[mm][j] += xv * wf[j];
+        }
+      }
+    };
+    auto load_chunk = [&](sycl::uint4* v, int ch) {
+      const uint8_t* p = g.wl + static_cast<size_t>(ch) * PF * g.rstep;
+#pragma unroll
+      for (int i = 0; i < PF; ++i) v[i] = (B70_DBG_SKIP & 4) ? sycl::uint4(lid + i + ch) : ld16(p + i * g.rstep);
+    };
+#pragma unroll
+    for (int ch = 0; ch < PCH; ++ch) {  // prefetched chunks peeled, so their registers die after
+      if (ch < nchunks) {
+        sycl::uint4 v[PF];
+        if (m0 == 0 && pre != nullptr) {
+#pragma unroll
+          for (int i = 0; i < PF; ++i) v[i] = pre[ch * PF + i];
+        } else {
+          load_chunk(v, ch);
+        }
+        fma_chunk(v, ch);
+      }
+    }
+    for (int ch = PCH; ch < nchunks; ++ch) {
+      sycl::uint4 v[PF];
+      load_chunk(v, ch);
+      fma_chunk(v, ch);
+    }
+
+    // Reduce the RG row groups: upper half parks its sums in SLM, lower half adds, then every
+    // lane sums H slots for its outputs. red[H][MB][BN].
+    sycl::group_barrier(grp);
+    float* red = slm;
+    const int lc = g.c * 16;
+    if (g.r >= H) {
+#pragma unroll
+      for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+        for (int j = 0; j < 16; j += 4)
+          *reinterpret_cast<sycl::float4*>(red + ((g.r - H) * MB + mm) * BN + lc + j) =
+              sycl::float4(acc[mm][j], acc[mm][j + 1], acc[mm][j + 2], acc[mm][j + 3]);
+    }
+    sycl::group_barrier(grp);
+    if (g.r < H) {
+#pragma unroll
+      for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+        for (int j = 0; j < 16; j += 4) {
+          auto* p = reinterpret_cast<sycl::float4*>(red + (g.r * MB + mm) * BN + lc + j);
+          *p += sycl::float4(acc[mm][j], acc[mm][j + 1], acc[mm][j + 2], acc[mm][j + 3]);
+        }
+    }
+    sycl::group_barrier(grp);
+    for (int o = lid; o < MB * BN; o += kWg) {
+      const int mm = o / BN, col = o % BN;
+      float s = 0.f;
+      for (int rr = 0; rr < H; ++rr) s += red[(rr * MB + mm) * BN + col];
+      const int m = m0 + mm, n = n0 + col;
+      if (split)
+        t.partial[(static_cast<size_t>(g.ksi) * M + m) * N + n] = s;
+      else
+        store_out(t, m, n, s);
+    }
+  }
+  if (!split || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
+
+  // Split-K: the last tile of this column block to arrive sums the partials in slice order.
+  release_lanes();
+  sycl::group_barrier(grp);
+  uint32_t last = 0;
+  if (lid == 0) {
+    dev_atomic<uint32_t> ctr(cnt[static_cast<size_t>(t.cnt_off + g.nbi) * kLine]);
+    const uint32_t old = ctr.fetch_add(1u);
+    last = old == static_cast<uint32_t>(g.ks - 1) ? 1u : 0u;
+    if (last) ctr.store(0u);  // ready for the next launch; nobody else touches it in this one
+  }
+  last = sycl::group_broadcast(grp, last, 0);
+  if (!last) return -1;
+  if (it.get_sub_group().get_group_linear_id() == 0) acquire_l1();
+  sycl::group_barrier(grp);
+  for (int o = lid; o < M * BN; o += kWg) {
+    const int m = o / BN, col = o % BN, n = n0 + col;
+    float s = 0.f;
+    for (int q = 0; q < g.ks; ++q) s += t.partial[(static_cast<size_t>(q) * M + m) * N + n];
+    store_out(t, m, n, s);
+  }
+  return g.nbi;
+}
+
+// One row of D (token m, group g): y = x * rsqrt(mean(x^2) + eps) * gamma, bf16.
+inline bool rmsnorm_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile) {
+  constexpr int kMaxChunks = 4;  // D <= 4096
+  auto grp = it.get_group();
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const int D = t.N, G = t.K;
+  const int m = static_cast<int>(tile) / G, gi = static_cast<int>(tile) % G;
+  const uint16_t* x = static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m) * t.ld_in + gi * D;
+  const uint16_t* gam = static_cast<const uint16_t*>(t.in_b) + gi * D;
+  uint16_t* y = static_cast<uint16_t*>(t.out) + static_cast<size_t>(m) * t.ld_out + gi * D;
+  const int nch = D / (kWg * 8);
+  sycl::uint4 v[kMaxChunks];
+  float ss = 0.f;
+#pragma unroll
+  for (int c = 0; c < kMaxChunks; ++c) {
+    if (c < nch) {
+      v[c] = ld16(x + (c * kWg + lid) * 8);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float a = bf16_lo(v[c][i]), b = bf16_hi(v[c][i]);
+        ss += a * a + b * b;
+      }
+    }
+  }
+  const float tot = sycl::reduce_over_group(grp, ss, sycl::plus<float>());
+  const float inv = sycl::rsqrt(tot / static_cast<float>(D) + t.eps);
+#pragma unroll
+  for (int c = 0; c < kMaxChunks; ++c) {
+    if (c < nch) {
+      const int off = (c * kWg + lid) * 8;
+      const sycl::uint4 gv = ld16(gam + off);
+      sycl::uint4 o;
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        o[i] = pack_bf16x2(bf16_lo(v[c][i]) * inv * bf16_lo(gv[i]), bf16_hi(v[c][i]) * inv * bf16_hi(gv[i]));
+      *reinterpret_cast<sycl::uint4*>(y + off) = o;
+    }
+  }
+  return true;
+}
+
+// 2048 elements of one token row: out = a + b, bf16.
+inline bool add_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile) {
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const int tpr = t.N / 2048;
+  const int m = static_cast<int>(tile) / tpr, part = static_cast<int>(tile) % tpr;
+  const int off = part * 2048 + lid * 16;
+  const uint16_t* a = static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m) * t.ld_in + off;
+  const uint16_t* b = static_cast<const uint16_t*>(t.in_b) + static_cast<size_t>(m) * t.ld_b + off;
+  uint16_t* y = static_cast<uint16_t*>(t.out) + static_cast<size_t>(m) * t.ld_out + off;
+  const sycl::uint4 a0 = ld16(a), a1 = ld16(a + 8), b0 = ld16(b), b1 = ld16(b + 8);
+  sycl::uint4 o0, o1;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    o0[i] = pack_bf16x2(bf16_lo(a0[i]) + bf16_lo(b0[i]), bf16_hi(a0[i]) + bf16_hi(b0[i]));
+    o1[i] = pack_bf16x2(bf16_lo(a1[i]) + bf16_lo(b1[i]), bf16_hi(a1[i]) + bf16_hi(b1[i]));
+  }
+  *reinterpret_cast<sycl::uint4*>(y) = o0;
+  *reinterpret_cast<sycl::uint4*>(y + 8) = o1;
+  return true;
+}
+
+// Returns the done unit completed by this tile, or -1.
+template <int M>
+inline int execute(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* slm,
+                   const sycl::uint4* pre, uint32_t* cnt) {
+  switch (static_cast<Op>(t.op)) {
+    case Op::Gemv: return gemv_tile<M>(it, t, tile, slm, pre, cnt);
+    case Op::RmsNorm: rmsnorm_tile(it, t, tile); break;
+    case Op::Add: add_tile(it, t, tile); break;
+    default: break;
+  }
+  return static_cast<int>(tile);
+}
+
+
+// GRF mode: 128 registers (8 threads per vector engine, 256 resident WGs) or 256 registers
+// (4 threads, 128 WGs). M >= 3 spills ~100 registers in 128-GRF mode.
+#ifndef B70_LARGE_GRF_FROM_M
+#define B70_LARGE_GRF_FROM_M 3
+#endif
+constexpr unsigned kGrf(int M) { return M >= B70_LARGE_GRF_FROM_M ? 256u : 128u; }
+
+// ---- persistent kernel ---------------------------------------------------------------------
+
+struct KArgs {
+  const Task* tasks;
+  const uint32_t* items;
+  const uint32_t* sched_off;
+  const uint32_t* sched;
+  uint32_t nitems, nwg, epoch, spin_cap;
+  Control* ctl;
+  uint32_t* done;
+  uint32_t* cnt;
+  WgStats* stats;
+};
+
+template <int M, bool DYN, bool INSTR, bool ROOT>
+struct PersistentKernel {
+  KArgs a;
+  sycl::local_accessor<float, 1> slm_acc;
+
+  auto get(syclex::properties_tag) const {
+    namespace sie = sycl::ext::intel::experimental;
+    if constexpr (ROOT)
+      return syclex::properties{syclex::sub_group_size<16>, sie::grf_size<kGrf(M)>, syclex::use_root_sync};
+    else
+      return syclex::properties{syclex::sub_group_size<16>, sie::grf_size<kGrf(M)>};
+  }
+
+  void operator()(sycl::nd_item<1> it) const {
+    auto grp = it.get_group();
+    float* slm = slm_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const uint32_t wg = static_cast<uint32_t>(it.get_group(0));
+    const bool leader = lid == 0;
+    uint32_t pos = 0, end = 0;
+    if constexpr (!DYN) {
+      pos = a.sched_off[wg];
+      end = a.sched_off[wg + 1];
+    }
+    const uint32_t base = DYN ? (a.epoch - 1) * (a.nitems + a.nwg) : 0u;
+    uint32_t nitems = 0, spins = 0, stalls = 0;
+#ifdef B70_TRACE
+    if (leader) dev_atomic<uint32_t>(a.ctl->pad[0]).fetch_add(1u);  // arrived
+#endif
+    for (;;) {
+      uint32_t item;
+      if constexpr (DYN) {
+        uint32_t idx = 0;
+        if (leader) idx = dev_atomic<uint32_t>(a.ctl->head[0]).fetch_add(1u) - base;
+        idx = sycl::group_broadcast(grp, idx, 0);
+        if (idx >= a.nitems) break;
+        item = a.items[idx];
+      } else {
+        if (pos >= end) break;
+        item = a.sched[pos++];
+      }
+      const uint32_t ti = item >> 16, tile = item & 0xFFFFu;
+      const Task& t = a.tasks[ti];
+      const bool is_gemv = t.op == static_cast<uint32_t>(Op::Gemv);
+      sycl::uint4 pre[kNPre(M)];
+      if (is_gemv) gemv_prefetch<kNPre(M)>(lid, t, tile, pre);  // in flight while we wait
+      const uint32_t nd = t.ndeps;
+      if (nd != 0) {
+        uint32_t ok = 1;
+        auto sg = it.get_sub_group();
+        if (sg.get_group_linear_id() == 0) {
+          const uint32_t s0 = spins;
+          for (uint32_t d = 0; d < nd && ok; ++d)
+            ok = spin_task(sg, a.done + static_cast<size_t>(t.dep[d]) * kSub * kLine, t.dep_units[d], a.epoch, a.ctl,
+                           a.spin_cap, ti, wg, spins, slm)
+                     ? 1u
+                     : 0u;
+          stalls += spins != s0 ? 1u : 0u;
+          acquire_l1();
+        }
+        ok = sycl::group_broadcast(grp, ok, 0);  // also the barrier that orders the invalidate
+        if (!ok) break;
+      }
+      const int unit = execute<M>(it, t, tile, slm, is_gemv ? pre : nullptr, a.cnt);
+      if (unit >= 0) {
+        release_lanes();
+        sycl::group_barrier(grp);
+        if (leader)
+          dev_atomic<uint32_t>(a.done[(static_cast<size_t>(ti) * kSub + unit % kSub) * kLine])
+              .fetch_add(1u);
+      }
+      ++nitems;
+    }
+#ifdef B70_TRACE
+    if (leader) {
+      dev_atomic<uint32_t>(a.ctl->pad[1]).fetch_add(1u);  // exited
+      dev_atomic<uint32_t>(a.ctl->pad[2 + (wg & 7)]).fetch_add(nitems);
+    }
+#endif
+    if constexpr (INSTR) {
+      if (leader) {
+        WgStats s;
+        s.items = nitems;
+        s.spins = spins;
+        s.stalls = stalls;
+        s.pad = 0;
+        a.stats[wg] = s;
+      }
+    }
+  }
+};
+
+template <int M, bool DYN, bool INSTR, bool ROOT>
+sycl::event launch_persistent(sycl::queue& q, const KArgs& a, uint32_t nwg) {
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_total(M)), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nwg) * kWg, kWg),
+                    PersistentKernel<M, DYN, INSTR, ROOT>{a, slm});
+  });
+}
+
+template <int M, bool DYN>
+int max_wgs_impl(sycl::queue& q) {
+  auto kid = sycl::get_kernel_id<PersistentKernel<M, DYN, false, true>>();
+  auto kb = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {q.get_device()}, {kid});
+  auto k = kb.get_kernel(kid);
+  const size_t n = k.template ext_oneapi_get_info<syclex::info::kernel_queue_specific::max_num_work_groups>(
+      q, sycl::range<1>(kWg), static_cast<size_t>(slm_total(M)) * sizeof(float));
+  return static_cast<int>(n);
+}
+
+// ---- per-op kernels ------------------------------------------------------------------------
+
+template <int M>
+struct GemvKernel {
+  const Task* t;
+  uint32_t* cnt;
+  sycl::local_accessor<float, 1> slm_acc;
+  auto get(syclex::properties_tag) const {
+    return syclex::properties{syclex::sub_group_size<16>, sycl::ext::intel::experimental::grf_size<kGrf(M)>};
+  }
+  void operator()(sycl::nd_item<1> it) const {
+    float* slm = slm_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+    gemv_tile<M>(it, *t, static_cast<uint32_t>(it.get_group(0)), slm, nullptr, cnt);
+  }
+};
+struct NormKernel {
+  const Task* t;
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+    rmsnorm_tile(it, *t, static_cast<uint32_t>(it.get_group(0)));
+  }
+};
+struct AddKernel {
+  const Task* t;
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+    add_tile(it, *t, static_cast<uint32_t>(it.get_group(0)));
+  }
+};
+struct NopKernel {
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1>) const {}
+};
+
+template <int M>
+sycl::event per_op_impl(sycl::queue& q, const Program& p, const DeviceBuffers& b, std::vector<sycl::event>* events) {
+  const Task* dt = static_cast<const Task*>(b.plan);
+  uint32_t* cnt = reinterpret_cast<uint32_t*>(static_cast<char*>(b.state) + p.state_off_cnt());
+  sycl::event last;
+  for (size_t i = 0; i < p.num_tasks(); ++i) {
+    const Task& h = p.tasks()[i];
+    const sycl::nd_range<1> r(static_cast<size_t>(h.ntiles) * kWg, kWg);
+    const Task* t = dt + i;
+    switch (static_cast<Op>(h.op)) {
+      case Op::Gemv:
+        last = q.submit([&](sycl::handler& cg) {
+          sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_total(M)), cg);
+          cg.parallel_for(r, GemvKernel<M>{t, cnt, slm});
+        });
+        break;
+      case Op::RmsNorm: last = q.parallel_for(r, NormKernel{t}); break;
+      case Op::Add: last = q.parallel_for(r, AddKernel{t}); break;
+      default: last = q.parallel_for(r, NopKernel{}); break;
+    }
+    if (events) events->push_back(last);
+  }
+  return last;
+}
+
+struct SpinProbeKernel {
+  Control* ctl;
+  uint32_t* counter;
+  uint32_t iters;
+  sycl::local_accessor<float, 1> slm;
+  [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+    auto sg = it.get_sub_group();
+    if (sg.get_group_linear_id() == 0) {
+      uint32_t spins = 0;
+      spin_task(sg, counter, 1u, 0x40000000u, ctl, iters, 0xFFFFFFFFu, 0, spins,
+                slm.get_multi_ptr<sycl::access::decorated::no>().get());
+    }
+  }
+};
+
+template <typename F>
+auto dispatch_m(int M, F&& f) {
+  switch (M) {
+    case 1: return f(std::integral_constant<int, 1>{});
+    case 2: return f(std::integral_constant<int, 2>{});
+    case 3: return f(std::integral_constant<int, 3>{});
+    case 4: return f(std::integral_constant<int, 4>{});
+    case 8: return f(std::integral_constant<int, 8>{});
+    default: throw std::runtime_error("persistent: M must be 1..4 or 8");
+  }
+}
+
+size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+}  // namespace
+
+// ---- Program -------------------------------------------------------------------------------
+
+Program::Program(int M) : M_(M) {
+  if (!(M >= 1 && M <= 4) && M != 8) throw std::runtime_error("persistent: M must be 1..4 or 8");
+}
+
+int Program::add_task(Task t, std::initializer_list<int> deps) {
+  if (finalized_) throw std::runtime_error("persistent: program already finalized");
+  if (deps.size() > static_cast<size_t>(kMaxDeps)) throw std::runtime_error("persistent: too many deps");
+  const int id = static_cast<int>(tasks_.size());
+  if (id >= 65535) throw std::runtime_error("persistent: too many tasks");
+  t.ndeps = 0;
+  for (int d : deps) {
+    if (d < 0 || d >= id) throw std::runtime_error("persistent: dependency must be an earlier task");
+    t.dep[t.ndeps++] = static_cast<uint32_t>(d);
+  }
+  t.M = M_;
+  tasks_.push_back(t);
+  return id;
+}
+
+int Program::gemv(const GemvDesc& d, std::initializer_list<int> deps) {
+  Task t{};
+  t.op = static_cast<uint32_t>(Op::Gemv);
+  t.K = d.K;
+  t.N = d.N;
+  t.bn = d.bn;
+  t.bk = d.bk;
+  t.ld_in = d.ldx ? d.ldx : d.K;
+  t.ld_out = d.ldo ? d.ldo : d.N;
+  t.in_type = static_cast<uint32_t>(d.x_type);
+  t.out_type = static_cast<uint32_t>(d.out_type);
+  t.in = d.x;
+  t.w = d.w;
+  t.scale = d.scale;
+  t.out = d.out;
+  if (d.K % 128 || d.N % 128 || !d.x || !d.w || !d.scale || !d.out)
+    throw std::runtime_error("persistent: gemv needs K, N multiples of 128 and all pointers");
+  if (d.norm_gamma) {
+    if (d.x_type != DType::BF16 || d.norm_d <= 0 || d.norm_d % 1024 || d.K % d.norm_d || d.K / d.norm_d > 4)
+      throw std::runtime_error("persistent: gemv fused norm needs bf16 x, norm_d % 1024 == 0, K / norm_d <= 4");
+    t.in_b = d.norm_gamma;
+    t.norm_d = static_cast<uint32_t>(d.norm_d);
+    t.eps = d.norm_eps;
+  }
+  if (d.residual) {
+    if (d.out_type != DType::BF16) throw std::runtime_error("persistent: gemv fused residual needs bf16 out");
+    t.res = d.residual;
+    t.ld_b = d.ldr ? d.ldr : d.N;
+  }
+  return add_task(t, deps);
+}
+
+int Program::rmsnorm(const RmsNormDesc& d, std::initializer_list<int> deps) {
+  Task t{};
+  t.op = static_cast<uint32_t>(Op::RmsNorm);
+  t.N = d.D;
+  t.K = d.groups;
+  t.ld_in = d.ldx ? d.ldx : d.D * d.groups;
+  t.ld_out = d.ldo ? d.ldo : d.D * d.groups;
+  t.in = d.x;
+  t.in_b = d.gamma;
+  t.out = d.out;
+  t.eps = d.eps;
+  if (d.D % (kWg * 8) || d.D > 4096 || d.groups < 1) throw std::runtime_error("persistent: rmsnorm D");
+  return add_task(t, deps);
+}
+
+int Program::add(const AddDesc& d, std::initializer_list<int> deps) {
+  Task t{};
+  t.op = static_cast<uint32_t>(Op::Add);
+  t.N = d.D;
+  t.ld_in = d.lda ? d.lda : d.D;
+  t.ld_b = d.ldb ? d.ldb : d.D;
+  t.ld_out = d.ldo ? d.ldo : d.D;
+  t.in = d.a;
+  t.in_b = d.b;
+  t.out = d.out;
+  if (d.D % 2048) throw std::runtime_error("persistent: add D must be a multiple of 2048");
+  return add_task(t, deps);
+}
+
+int Program::nop(int tiles, std::initializer_list<int> deps) {
+  Task t{};
+  t.op = static_cast<uint32_t>(Op::Nop);
+  t.ntiles = static_cast<uint32_t>(tiles);
+  return add_task(t, deps);
+}
+
+namespace {
+bool gemv_tile_ok(int K, int N, int bn, int bk) {
+  if (bn != 128 && bn != 256 && bn != 512 && bn != 1024) return false;
+  if (N % bn || bk <= 0 || K % bk) return false;
+  const int rg = kWg / (bn / 16);
+  if (bk % (rg * 8)) return false;
+  return (bn / 128) * bk <= 1024;
+}
+
+// Rough cost model (ns) to pick a GEMV tile for nwg work-groups: waves of tiles, each paying a
+// fixed latency plus its bytes at the per-WG share of DRAM bandwidth, plus the split-K fixup.
+double gemv_cost(int M, int K, int N, int bn, int bk, int nwg) {
+  const double tiles = static_cast<double>(N / bn) * (K / bk);
+  const double waves = std::ceil(tiles / nwg);
+  const double bw_wg = 585.0 / std::min<double>(nwg, tiles);  // bytes per ns per WG
+  const double t_tile = 700.0 + static_cast<double>(bn) * bk / bw_wg + 40.0 * (bk / (kWg / (bn / 16)) / 8);
+  const int ks = K / bk;
+  const double fix = ks > 1 ? 900.0 + ks * (bn * 4.0 * M) / 64.0 : 0.0;
+  return waves * t_tile + fix;
+}
+}  // namespace
+
+void Program::finalize(int nwg, size_t scratch_floats) {
+  if (finalized_) throw std::runtime_error("persistent: finalize twice");
+  if (nwg < 1) throw std::runtime_error("persistent: nwg < 1");
+  nwg_ = nwg;
+  scratch_floats_ = scratch_floats;
+  ncnt_ = 0;
+  const int T = static_cast<int>(tasks_.size());
+  // ancestors, for the scratch reuse check
+  const int words = (T + 63) / 64;
+  std::vector<uint64_t> anc(static_cast<size_t>(T) * words, 0);
+  struct Region { int task; size_t lo, hi; };
+  std::vector<Region> regions;
+  size_t cursor = 0;
+  for (int i = 0; i < T; ++i) {
+    Task& t = tasks_[i];
+    for (uint32_t d = 0; d < t.ndeps; ++d) {
+      const int dj = static_cast<int>(t.dep[d]);
+      for (int w = 0; w < words; ++w) anc[static_cast<size_t>(i) * words + w] |= anc[static_cast<size_t>(dj) * words + w];
+      anc[static_cast<size_t>(i) * words + dj / 64] |= uint64_t(1) << (dj % 64);
+    }
+    switch (static_cast<Op>(t.op)) {
+      case Op::Gemv: {
+        if (t.bn == 0 || t.bk == 0) {
+          double best = 1e30;
+          for (int bn : {128, 256, 512, 1024})
+            for (int bk = 64; bk <= t.K; bk += 64)
+              if (gemv_tile_ok(t.K, t.N, bn, bk)) {
+                const double c = gemv_cost(M_, t.K, t.N, bn, bk, nwg);
+                if (c < best) {
+                  best = c;
+                  t.bn = bn;
+                  t.bk = bk;
+                }
+              }
+          if (best >= 1e30) throw std::runtime_error("persistent: no GEMV tile for " + describe_task(i));
+        } else if (!gemv_tile_ok(t.K, t.N, t.bn, t.bk)) {
+          throw std::runtime_error("persistent: bad GEMV tile for " + describe_task(i));
+        }
+        const int nb = t.N / t.bn, ks = t.K / t.bk;
+        t.ntiles = static_cast<uint32_t>(nb * ks);
+        if (ks > 1) {
+          t.units = static_cast<uint32_t>(nb);
+          t.cnt_off = ncnt_;
+          ncnt_ += static_cast<uint32_t>(nb);
+          const size_t need = align_up(static_cast<size_t>(ks) * M_ * t.N, 64);
+          if (need > scratch_floats) throw std::runtime_error("persistent: scratch ring too small");
+          if (cursor + need > scratch_floats) cursor = 0;
+          const size_t lo = cursor, hi = cursor + need;
+          for (const Region& r : regions)
+            if (r.lo < hi && lo < r.hi) {
+              const bool ordered = (anc[static_cast<size_t>(i) * words + r.task / 64] >> (r.task % 64)) & 1;
+              if (!ordered)
+                throw std::runtime_error("persistent: scratch ring reuse not ordered by the DAG at " + describe_task(i) +
+                                         " (grow the ring)");
+            }
+          regions.push_back({i, lo, hi});
+          t.partial = reinterpret_cast<float*>(lo);  // offset until upload()
+          cursor = hi;
+        } else {
+          t.units = t.ntiles;
+          t.partial = nullptr;
+        }
+        break;
+      }
+      case Op::RmsNorm:
+        t.ntiles = static_cast<uint32_t>(M_ * t.K);
+        t.units = t.ntiles;
+        break;
+      case Op::Add:
+        t.ntiles = static_cast<uint32_t>(M_ * (t.N / 2048));
+        t.units = t.ntiles;
+        break;
+      default:
+        if (t.ntiles < 1) throw std::runtime_error("persistent: nop needs tiles");
+        t.units = t.ntiles;
+        break;
+    }
+    if (t.ntiles >= 65536) throw std::runtime_error("persistent: too many tiles in " + describe_task(i));
+  }
+  for (Task& t : tasks_)
+    for (uint32_t d = 0; d < t.ndeps; ++d) t.dep_units[d] = tasks_[t.dep[d]].units;
+
+  items_.clear();
+  for (int i = 0; i < T; ++i)
+    for (uint32_t k = 0; k < tasks_[i].ntiles; ++k) items_.push_back((static_cast<uint32_t>(i) << 16) | k);
+  // static: round robin over the global order
+  std::vector<std::vector<uint32_t>> per(nwg);
+  for (size_t j = 0; j < items_.size(); ++j) per[j % nwg].push_back(items_[j]);
+  finalized_ = true;
+  set_static_schedule(per);
+}
+
+void Program::set_static_schedule(const std::vector<std::vector<uint32_t>>& per_wg) {
+  if (!finalized_ || static_cast<int>(per_wg.size()) != nwg_) throw std::runtime_error("persistent: schedule size");
+  // validate: each list increasing in the global order, union covers every item once
+  std::vector<uint8_t> seen(items_.size(), 0);
+  auto gpos = [&](uint32_t item) -> int64_t {
+    auto itr = std::lower_bound(items_.begin(), items_.end(), item);  // items_ is sorted (task, tile)
+    if (itr == items_.end() || *itr != item) return -1;
+    return itr - items_.begin();
+  };
+  sched_off_.assign(nwg_ + 1, 0);
+  sched_.clear();
+  for (int w = 0; w < nwg_; ++w) {
+    int64_t prev = -1;
+    for (uint32_t item : per_wg[w]) {
+      const int64_t p = gpos(item);
+      if (p < 0 || p <= prev || seen[p]) throw std::runtime_error("persistent: bad static schedule");
+      seen[p] = 1;
+      prev = p;
+      sched_.push_back(item);
+    }
+    sched_off_[w + 1] = static_cast<uint32_t>(sched_.size());
+  }
+  if (sched_.size() != items_.size()) throw std::runtime_error("persistent: static schedule misses items");
+}
+
+size_t Program::off_items() const { return align_up(tasks_.size() * sizeof(Task), 64); }
+size_t Program::off_sched_off() const { return off_items() + align_up(items_.size() * 4, 64); }
+size_t Program::off_sched() const { return off_sched_off() + align_up((nwg_ + 1) * 4, 64); }
+size_t Program::plan_bytes() const { return off_sched() + align_up(items_.size() * 4, 64); }
+size_t Program::state_off_cnt() const { return sizeof(Control) + tasks_.size() * kSub * kLine * 4; }
+size_t Program::state_bytes() const { return align_up(state_off_cnt() + (ncnt_ + 1) * kLine * 4, 64); }
+
+void Program::upload(sycl::queue& q, void* plan_dev, float* scratch_dev) {
+  if (!finalized_) throw std::runtime_error("persistent: upload before finalize");
+  std::vector<uint8_t> blob(plan_bytes(), 0);
+  std::vector<Task> dev_tasks = tasks_;
+  for (Task& t : dev_tasks)
+    if (t.op == static_cast<uint32_t>(Op::Gemv) && t.K / t.bk > 1)
+      t.partial = scratch_dev + reinterpret_cast<size_t>(t.partial);
+  std::memcpy(blob.data(), dev_tasks.data(), dev_tasks.size() * sizeof(Task));
+  std::memcpy(blob.data() + off_items(), items_.data(), items_.size() * 4);
+  std::memcpy(blob.data() + off_sched_off(), sched_off_.data(), sched_off_.size() * 4);
+  std::memcpy(blob.data() + off_sched(), sched_.data(), sched_.size() * 4);
+  q.memcpy(plan_dev, blob.data(), blob.size()).wait();
+}
+
+uint64_t Program::weight_bytes() const {
+  uint64_t b = 0;
+  for (const Task& t : tasks_)
+    if (t.op == static_cast<uint32_t>(Op::Gemv))
+      b += static_cast<uint64_t>(t.K) * t.N + static_cast<uint64_t>(t.K / 128) * (t.N / 128) * 4;
+  return b;
+}
+
+std::string Program::describe_task(int i) const {
+  const Task& t = tasks_[i];
+  char buf[160];
+  switch (static_cast<Op>(t.op)) {
+    case Op::Gemv:
+      std::snprintf(buf, sizeof buf, "#%d gemv K=%d N=%d tile %dx%d tiles=%u", i, t.K, t.N, t.bn, t.bk, t.ntiles);
+      break;
+    case Op::RmsNorm: std::snprintf(buf, sizeof buf, "#%d rmsnorm D=%d groups=%d", i, t.N, t.K); break;
+    case Op::Add: std::snprintf(buf, sizeof buf, "#%d add D=%d", i, t.N); break;
+    default: std::snprintf(buf, sizeof buf, "#%d nop tiles=%u", i, t.ntiles); break;
+  }
+  return buf;
+}
+
+// ---- launches ------------------------------------------------------------------------------
+
+bool gemv_tile_valid(int K, int N, int bn, int bk) { return gemv_tile_ok(K, N, bn, bk); }
+
+int max_resident_wgs(sycl::queue& q, int M, bool dynamic) {
+  return dispatch_m(M, [&](auto mc) {
+    constexpr int Mv = decltype(mc)::value;
+    return dynamic ? max_wgs_impl<Mv, true>(q) : max_wgs_impl<Mv, false>(q);
+  });
+}
+
+bool device_has_clock(const sycl::device& d) { return d.has(sycl::aspect::ext_oneapi_clock_device); }
+
+sycl::event run_persistent(sycl::queue& q, const Program& p, const DeviceBuffers& b, uint32_t epoch,
+                           const LaunchOptions& o) {
+  if (epoch == 0) throw std::runtime_error("persistent: epoch starts at 1");
+  const char* plan = static_cast<const char*>(b.plan);
+  char* state = static_cast<char*>(b.state);
+  KArgs a;
+  a.tasks = reinterpret_cast<const Task*>(plan);
+  a.items = reinterpret_cast<const uint32_t*>(plan + p.off_items());
+  a.sched_off = reinterpret_cast<const uint32_t*>(plan + p.off_sched_off());
+  a.sched = reinterpret_cast<const uint32_t*>(plan + p.off_sched());
+  a.nitems = static_cast<uint32_t>(p.num_items());
+  a.nwg = static_cast<uint32_t>(p.nwg());
+  a.epoch = epoch;
+  a.spin_cap = o.spin_cap;
+  a.ctl = reinterpret_cast<Control*>(state);
+  a.done = reinterpret_cast<uint32_t*>(state + p.state_off_done());
+  a.cnt = reinterpret_cast<uint32_t*>(state + p.state_off_cnt());
+  a.stats = o.stats;
+  const uint32_t nwg = a.nwg;
+  if (!o.cooperative) {
+    // Experiment only: an ordinary launch does NOT guarantee co-residency (it hung with 64-192
+    // WGs on a 256-WG device); kept for the comparison in test_persistent.
+    if (p.M() != 1 || o.stats) throw std::runtime_error("persistent: non-cooperative launch only built for M=1, no stats");
+    return o.dynamic ? launch_persistent<1, true, false, false>(q, a, nwg) : launch_persistent<1, false, false, false>(q, a, nwg);
+  }
+  return dispatch_m(p.M(), [&](auto mc) {
+    constexpr int Mv = decltype(mc)::value;
+    if (o.stats) {
+      return o.dynamic ? launch_persistent<Mv, true, true, true>(q, a, nwg)
+                       : launch_persistent<Mv, false, true, true>(q, a, nwg);
+    }
+    return o.dynamic ? launch_persistent<Mv, true, false, true>(q, a, nwg)
+                     : launch_persistent<Mv, false, false, true>(q, a, nwg);
+  });
+}
+
+sycl::event run_per_op(sycl::queue& q, const Program& p, const DeviceBuffers& b,
+                       std::vector<sycl::event>* events) {
+  return dispatch_m(p.M(), [&](auto mc) {
+    constexpr int Mv = decltype(mc)::value;
+    return per_op_impl<Mv>(q, p, b, events);
+  });
+}
+
+sycl::event spin_probe(sycl::queue& q, Control* ctl, uint32_t* counter, uint32_t iters) {
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<float, 1> slm(sycl::range<1>(64), cg);
+    cg.parallel_for(sycl::nd_range<1>(kWg, kWg), SpinProbeKernel{ctl, counter, iters, slm});
+  });
+}
+
+}  // namespace b70::persistent
