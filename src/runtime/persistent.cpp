@@ -14,6 +14,7 @@
 #include "b70/persistent.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -200,8 +201,9 @@ inline void store_out(const Task& t, int m, int n, float v) {
 // SLM per work-group (floats): GEMV staging / reduction area of 8 floats per lane and token row
 // per pass (the row-group reduction needs exactly RG/2 * BN * MB = 8 * WGS * MB).
 constexpr int slm_floats(int M, int WGS) { return 8 * WGS * (M > 4 ? 4 : M); }
-// Extra SLM after the tile area: fused-norm inverse RMS [16] and sub-group partials [WGS/16][16].
-constexpr int slm_extra(int WGS) { return 16 + (WGS / 16) * 16; }
+// Extra SLM after the tile area: fused-norm inverse RMS [32] (8 token rows for XMX tiles) and
+// sub-group partials [WGS/16][16].
+constexpr int slm_extra(int WGS) { return 32 + (WGS / 16) * 16; }
 constexpr int slm_total(int M, int WGS) { return slm_floats(M, WGS) + slm_extra(WGS); }
 
 // Lane geometry of a GEMV tile: LPR lanes cover the BN columns of a row with 16 B each, RG row
@@ -284,6 +286,83 @@ inline void gemv_prefetch_l2(int lid, const Task& t, uint32_t tile, bool scales_
 
 // One GEMV tile. Returns the done unit it completed, or -1: the tile itself without split-K, else
 // only the last tile of its column block (which also reduces the partials) completes unit nbi.
+// Fused input RMSNorm: inverse RMS of token rows m0 .. m0 + MB per norm group (<= 4 groups) over
+// the whole K (bf16 x from L2), reduced per sub-group, then across sub-groups through SLM.
+// invs[mm * 4 + q]; part: [WGS / 16][MB * 4] scratch. Whole work-group, ends with a barrier.
+template <int MB, int WGS>
+inline void norm_invs(const sycl::nd_item<1>& it, const Task& t, int m0, float* invs, float* part) {
+  constexpr int kG = 4;
+  auto grp = it.get_group();
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const int nd = static_cast<int>(t.norm_d);
+  const int G = t.K / nd;
+  float ss[MB][kG];
+#pragma unroll
+  for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+    for (int q = 0; q < kG; ++q) ss[mm][q] = 0.f;
+  for (int c = lid; c < t.K / 8; c += WGS) {
+    const int q = c * 8 / nd;
+#pragma unroll
+    for (int mm = 0; mm < MB; ++mm) {
+      const sycl::uint4 v = op_load8_bf16(t.x, static_cast<size_t>(m0 + mm) * t.x.ld + c * 8);
+      float a = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) a += bf16_lo(v[i]) * bf16_lo(v[i]) + bf16_hi(v[i]) * bf16_hi(v[i]);
+#pragma unroll
+      for (int qq = 0; qq < kG; ++qq) ss[mm][qq] += qq == q ? a : 0.f;
+    }
+  }
+  auto sg = it.get_sub_group();
+  const int sgi = static_cast<int>(sg.get_group_linear_id());
+#pragma unroll
+  for (int mm = 0; mm < MB; ++mm)
+#pragma unroll
+    for (int q = 0; q < kG; ++q) {
+      const float r = sycl::reduce_over_group(sg, ss[mm][q], sycl::plus<float>());
+      if (sg.get_local_linear_id() == 0) part[sgi * MB * kG + mm * kG + q] = r;
+    }
+  sycl::group_barrier(grp);
+  if (lid < MB * G) {
+    const int mm = lid / G, q = lid % G;
+    float tot = 0.f;
+    for (int j = 0; j < WGS / 16; ++j) tot += part[j * MB * kG + mm * kG + q];
+    invs[mm * kG + q] = sycl::rsqrt(tot / static_cast<float>(nd) + t.eps);
+  }
+  sycl::group_barrier(grp);
+}
+
+// End of a GEMV tile whose outputs (or split-K partials) are stored. Returns the done unit it
+// completed, or -1: the tile itself without split-K or when deferred (consumers sum the partials),
+// else only the last tile of its column block, which also reduces the partials in slice order.
+template <int M, int WGS>
+inline int gemv_finish(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, int nbi, int ks, uint32_t* cnt) {
+  if (ks == 1 || (t.flags & kTaskDefer) || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
+  auto grp = it.get_group();
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const int BN = t.bn, N = t.N, n0 = nbi * BN;
+  release_lanes();
+  sycl::group_barrier(grp);
+  uint32_t last = 0;
+  if (lid == 0) {
+    dev_atomic<uint32_t> ctr(cnt[static_cast<size_t>(t.cnt_off + nbi) * kLine]);
+    const uint32_t old = ctr.fetch_add(1u);
+    last = old == static_cast<uint32_t>(ks - 1) ? 1u : 0u;
+    if (last) ctr.store(0u);  // ready for the next launch; nobody else touches it in this one
+  }
+  last = sycl::group_broadcast(grp, last, 0);
+  if (!last) return -1;
+  if (it.get_sub_group().get_group_linear_id() == 0) acquire_l1();
+  sycl::group_barrier(grp);
+  for (int o = lid; o < M * BN; o += WGS) {
+    const int m = o / BN, col = o % BN, n = n0 + col;
+    float s = 0.f;
+    for (int q = 0; q < ks; ++q) s += t.partial[(static_cast<size_t>(q) * M + m) * N + n];
+    store_out(t, m, n, s);
+  }
+  return nbi;
+}
+
 template <int M, int WGS>
 int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* slm,
                const sycl::uint4* pre, uint32_t* cnt) {
@@ -314,47 +393,7 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
     // block of the tile (and the 256 the decode leaves out): xs[cb][mm][kk].
     sycl::group_barrier(grp);  // previous users of the SLM are done
     float* invs = slm + slm_floats(M, WGS);  // [MB * groups] inverse RMS for the fused norm
-    if (has_norm) {
-      // Sums of squares of the MB rows per norm group over the whole K (bf16 x from L2), reduced
-      // per sub-group, then across the 8 sub-groups through SLM.
-      constexpr int kG = 4;
-      const int G = t.K / nd;
-      float ss[MB][kG];
-#pragma unroll
-      for (int mm = 0; mm < MB; ++mm)
-#pragma unroll
-        for (int q = 0; q < kG; ++q) ss[mm][q] = 0.f;
-      for (int c = lid; c < t.K / 8; c += WGS) {
-        const int q = c * 8 / nd;
-#pragma unroll
-        for (int mm = 0; mm < MB; ++mm) {
-          const sycl::uint4 v = op_load8_bf16(t.x, static_cast<size_t>(m0 + mm) * t.x.ld + c * 8);
-          float a = 0.f;
-#pragma unroll
-          for (int i = 0; i < 4; ++i) a += bf16_lo(v[i]) * bf16_lo(v[i]) + bf16_hi(v[i]) * bf16_hi(v[i]);
-#pragma unroll
-          for (int qq = 0; qq < kG; ++qq) ss[mm][qq] += qq == q ? a : 0.f;
-        }
-      }
-      auto sg = it.get_sub_group();
-      const int sgi = static_cast<int>(sg.get_group_linear_id());
-      float* part = invs + MB * kG;  // [8][MB * kG]
-#pragma unroll
-      for (int mm = 0; mm < MB; ++mm)
-#pragma unroll
-        for (int q = 0; q < kG; ++q) {
-          const float r = sycl::reduce_over_group(sg, ss[mm][q], sycl::plus<float>());
-          if (sg.get_local_linear_id() == 0) part[sgi * MB * kG + mm * kG + q] = r;
-        }
-      sycl::group_barrier(grp);
-      if (lid < MB * G) {
-        const int mm = lid / G, q = lid % G;
-        float tot = 0.f;
-        for (int j = 0; j < WGS / 16; ++j) tot += part[j * MB * kG + mm * kG + q];
-        invs[mm * kG + q] = sycl::rsqrt(tot / static_cast<float>(nd) + t.eps);
-      }
-      sycl::group_barrier(grp);
-    }
+    if (has_norm) norm_invs<MB, WGS>(it, t, m0, invs, invs + MB * 4);
     // xs[cb][mm][kk]: x loaded (and normalised) once per element, one scaled copy per block.
     for (int e = lid; e < MB * BK; e += WGS) {
       const int kk = e % BK, mm = e / BK;
@@ -459,30 +498,134 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
       }
     }
   }
-  // Without split-K, or deferred (consumers sum the partials), the tile is a done unit by itself.
-  if (!split || (t.flags & kTaskDefer) || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
+  return gemv_finish<M, WGS>(it, t, tile, g.nbi, g.ks, cnt);
+}
 
-  // Split-K: the last tile of this column block to arrive sums the partials in slice order.
-  release_lanes();
-  sycl::group_barrier(grp);
-  uint32_t last = 0;
-  if (lid == 0) {
-    dev_atomic<uint32_t> ctr(cnt[static_cast<size_t>(t.cnt_off + g.nbi) * kLine]);
-    const uint32_t old = ctr.fetch_add(1u);
-    last = old == static_cast<uint32_t>(g.ks - 1) ? 1u : 0u;
-    if (last) ctr.store(0u);  // ready for the next launch; nobody else touches it in this one
+// ---- XMX GEMV tile (M >= 4) --------------------------------------------------------------
+//
+// y[M, BN] = x[M, BK] @ W[BK, BN] with bf16 DPAS (8 x 16 x 16, fp32 accumulate):
+//   A = x as bf16 in SLM, 8 token rows (rows >= M are zero), staged once per tile (with the fused
+//       norm when present). x must be bf16-valued, so A is exact.
+//   B = the fp8 weights decoded exactly to bf16 (w * 2^-8: an e4m3 value has 4 significant bits),
+//       VNNI-packed per sub-group in SLM: lane j loads row j of a 16-row step (16 B = its strip),
+//       swaps half a row with lane j ^ 1 and stores the packed pairs of rows 2p, 2p + 1.
+//   Each 128-row block accumulates into a fresh fp32 C; the block scale (times 256) is applied
+//   when it is added to the running total, so the block-scaled sum is computed exactly as
+//   sum_kb s[kb] * (x . w)_kb, only the order of the fp32 additions differs from the SIMT tile.
+// Sub-group g owns strip g % S (16 columns, S = BN / 16) and K part g / S (KP = NSG / S parts of
+// BK / KP rows); the K parts are summed in order through SLM at the end. Requires S <= NSG,
+// BK / KP a multiple of 128 and the SLM bound in xmx_tile_ok().
+namespace jmx = sycl::ext::oneapi::experimental::matrix;
+using bf16_t = sycl::ext::oneapi::bfloat16;
+
+template <int M, int WGS>
+int gemv_tile_xmx(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* slm, uint32_t* cnt) {
+  static_assert(M >= 4 && M <= 8, "XMX tile: 4..8 token rows");
+  constexpr int NSG = WGS / 16;
+  auto grp = it.get_group();
+  auto sg = it.get_sub_group();
+  const int lid = static_cast<int>(it.get_local_id(0));
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  const int sgi = static_cast<int>(sg.get_group_linear_id());
+  const int BN = t.bn, BK = t.bk, N = t.N;
+  const int nb = N / BN, ks = t.K / BK;
+  const int nbi = static_cast<int>(tile) % nb, ksi = static_cast<int>(tile) / nb;
+  const int n0 = nbi * BN, k0 = ksi * BK;
+  const int S = BN >> 4, KP = NSG / S, BKp = BK / KP;
+  const int st = sgi % S, kp = sgi / S;
+  const int sN = N >> 7;
+
+  // SLM: A [8][BK] bf16 | B buffers [NSG][2][16 x 16] bf16; afterwards C [NSG][8][16] fp32 (aliased)
+  uint16_t* xa = reinterpret_cast<uint16_t*>(slm);
+  uint32_t* bbuf = reinterpret_cast<uint32_t*>(slm + 4 * BK) + sgi * 256;
+  float* invs = slm + slm_floats(M, WGS);
+
+  sycl::group_barrier(grp);  // previous users of the SLM are done
+  if (t.norm_d != 0) {
+    norm_invs<4, WGS>(it, t, 0, invs, invs + 32);
+    if constexpr (M > 4) norm_invs<4, WGS>(it, t, 4, invs + 16, invs + 32);
   }
-  last = sycl::group_broadcast(grp, last, 0);
-  if (!last) return -1;
-  if (it.get_sub_group().get_group_linear_id() == 0) acquire_l1();
+  const int nd = t.norm_d != 0 ? static_cast<int>(t.norm_d) : 1;
+  for (int e = lid; e < 8 * BK; e += WGS) {
+    const int mm = e / BK, kk = e % BK, k = k0 + kk;
+    uint32_t bits = 0;
+    if (mm < M) {
+      float xv = op_load(t.x, static_cast<size_t>(mm) * t.x.ld + k);
+      if (t.norm_d != 0) xv = round_bf16(xv * invs[mm * 4 + k / nd] * bf16_to_float(t.gamma[k]));
+      bits = float_to_bf16(xv);  // exact: x is bf16-valued
+    }
+    xa[e] = static_cast<uint16_t>(bits);
+  }
   sycl::group_barrier(grp);
+
+  jmx::joint_matrix<sycl::sub_group, bf16_t, jmx::use::a, 8, 16, jmx::layout::row_major> ma;
+  jmx::joint_matrix<sycl::sub_group, bf16_t, jmx::use::b, 16, 16, jmx::layout::ext_intel_packed> mb;
+  jmx::joint_matrix<sycl::sub_group, float, jmx::use::accumulator, 8, 16> cblk, ctot;
+  jmx::joint_matrix_fill(sg, ctot, 0.0f);
+  auto local_bf16 = [](const void* p) {
+    return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+        reinterpret_cast<bf16_t*>(const_cast<void*>(p)));
+  };
+  const int kbeg = kp * BKp;  // within the tile
+  const uint8_t* wl = t.w + static_cast<size_t>(k0 + kbeg + lane) * N + n0 + st * 16;
+  const bool odd = (lane & 1) != 0;
+  for (int kb = 0; kb < BKp; kb += 128) {
+    sycl::uint4 v[8];
+#pragma unroll
+    for (int s8 = 0; s8 < 8; ++s8) v[s8] = ld16(wl + static_cast<size_t>(kb + s8 * 16) * N);
+    jmx::joint_matrix_fill(sg, cblk, 0.0f);
+#pragma unroll
+    for (int s8 = 0; s8 < 8; ++s8) {
+      // row `lane` of this 16-row step, 16 columns, as bf16 bits
+      float f[16];
+      decode16(v[s8], f);
+      uint32_t b[16];
+#pragma unroll
+      for (int c = 0; c < 16; ++c) b[c] = sycl::bit_cast<uint32_t>(f[c]) >> 16;  // exact truncation
+      // even lane (row 2p) keeps columns 0..7, odd lane (row 2p + 1) columns 8..15
+      uint32_t snd[4], rcv[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        snd[i] = odd ? (b[2 * i] | (b[2 * i + 1] << 16)) : (b[8 + 2 * i] | (b[8 + 2 * i + 1] << 16));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) rcv[i] = sycl::permute_group_by_xor(sg, snd[i], 1u);
+      uint32_t o[8];
+#pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        const uint32_t other = (rcv[n >> 1] >> (16 * (n & 1))) & 0xFFFFu;
+        o[n] = odd ? (other | (b[8 + n] << 16)) : (b[n] | (other << 16));
+      }
+      uint32_t* bp = bbuf + (s8 & 1) * 128 + lane * 8;  // packed row lane/2, columns (lane&1)*8..+7
+      *reinterpret_cast<sycl::uint4*>(bp) = sycl::uint4(o[0], o[1], o[2], o[3]);
+      *reinterpret_cast<sycl::uint4*>(bp + 4) = sycl::uint4(o[4], o[5], o[6], o[7]);
+      sycl::group_barrier(sg);
+      jmx::joint_matrix_load(sg, mb, local_bf16(bbuf + (s8 & 1) * 128), 32);
+      jmx::joint_matrix_load(sg, ma, local_bf16(xa + kbeg + kb + s8 * 16), BK);
+      jmx::joint_matrix_mad(sg, cblk, ma, mb, cblk);
+    }
+    const float sc = t.scale[static_cast<size_t>((k0 + kbeg + kb) >> 7) * sN + ((n0 + st * 16) >> 7)] * 256.0f;
+    jmx::joint_matrix_apply(sg, cblk, ctot, [=](float& a, float& c) { c += a * sc; });
+  }
+
+  sycl::group_barrier(grp);  // A and B areas are free: C goes on top
+  float* cs = slm;           // [KP][S][8][16] = [NSG][8][16]
+  jmx::joint_matrix_store(
+      sg, ctot,
+      sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(cs + sgi * 128),
+      16, jmx::layout::row_major);
+  sycl::group_barrier(grp);
+  const bool split = ks > 1;
   for (int o = lid; o < M * BN; o += WGS) {
-    const int m = o / BN, col = o % BN, n = n0 + col;
+    const int m = o / BN, col = o % BN;
     float s = 0.f;
-    for (int q = 0; q < g.ks; ++q) s += t.partial[(static_cast<size_t>(q) * M + m) * N + n];
-    store_out(t, m, n, s);
+    for (int q = 0; q < KP; ++q) s += cs[((q * S + (col >> 4)) * 8 + m) * 16 + (col & 15)];
+    const int n = n0 + col;
+    if (split)
+      t.partial[(static_cast<size_t>(ksi) * M + m) * N + n] = s;
+    else
+      store_out(t, m, n, s);
   }
-  return g.nbi;
+  return gemv_finish<M, WGS>(it, t, tile, nbi, ks, cnt);
 }
 
 // One row of D (token m, group g): y = x * rsqrt(mean(x^2) + eps) * gamma, bf16.
@@ -554,7 +697,10 @@ template <int M, int WGS>
 inline int execute(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* slm,
                    const sycl::uint4* pre, uint32_t* cnt) {
   switch (static_cast<Op>(t.op)) {
-    case Op::Gemv: return gemv_tile<M, WGS>(it, t, tile, slm, pre, cnt);
+    case Op::Gemv:
+      if constexpr (M >= 4)
+        if (t.flags & kTaskXmx) return gemv_tile_xmx<M, WGS>(it, t, tile, slm, cnt);
+      return gemv_tile<M, WGS>(it, t, tile, slm, pre, cnt);
     case Op::RmsNorm: rmsnorm_tile<WGS>(it, t, tile); break;
     case Op::Add: add_tile(it, t, tile); break;
     default: break;
@@ -639,7 +785,12 @@ struct PersistentKernel {
       const Task& t = a.tasks[ti];
       const bool is_gemv = t.op == static_cast<uint32_t>(Op::Gemv);
       sycl::uint4 pre[kNPre(M)];
-      if (is_gemv) gemv_prefetch<kNPre(M), WGS>(lid, t, tile, pre);  // in flight while we wait
+      if (is_gemv) {  // in flight while we wait
+        if (M >= 4 && (t.flags & kTaskXmx))
+          gemv_prefetch_l2<WGS>(lid, t, tile, false);  // XMX tiles load in their own pattern
+        else
+          gemv_prefetch<kNPre(M), WGS>(lid, t, tile, pre);
+      }
       const uint32_t nd = t.ndeps;
       if (nd != 0) {
         uint32_t ok = 1;
@@ -717,7 +868,13 @@ struct GemvKernel {
   }
   void operator()(sycl::nd_item<1> it) const {
     float* slm = slm_acc.get_multi_ptr<sycl::access::decorated::no>().get();
-    gemv_tile<M, WGS>(it, *t, static_cast<uint32_t>(it.get_group(0)), slm, nullptr, cnt);
+    const uint32_t tile = static_cast<uint32_t>(it.get_group(0));
+    if constexpr (M >= 4)
+      if (t->flags & kTaskXmx) {
+        gemv_tile_xmx<M, WGS>(it, *t, tile, slm, cnt);
+        return;
+      }
+    gemv_tile<M, WGS>(it, *t, tile, slm, nullptr, cnt);
   }
 };
 struct NormKernel {  // norm and add kernels stay at 128 lanes in every variant
@@ -918,6 +1075,19 @@ bool gemv_tile_ok(int K, int N, int bn, int bk, int wgs) {
   return (bn / 128) * bk <= 8 * wgs;  // scaled x copies fit the staging area
 }
 
+// XMX tile (M >= 4): S = bn / 16 strips over NSG = wgs / 16 sub-groups (S <= NSG), KP = NSG / S
+// K parts of whole 128-row blocks, and SLM for A [8][bk] bf16 plus double B buffers per
+// sub-group within the GEMV area (8 * wgs * 4 floats).
+bool xmx_tile_ok(int K, int N, int bn, int bk, int wgs) {
+  const int nsg = wgs / 16;
+  if (bn < 128 || bn % 128 || N % bn || bk <= 0 || K % bk) return false;
+  const int S = bn / 16;
+  if (S > nsg) return false;
+  const int kp = nsg / S;
+  if (bk % (kp * 128)) return false;
+  return 4 * bk + 256 * nsg <= 32 * wgs;
+}
+
 // Rough cost model (ns) to pick a GEMV tile for nwg work-groups: waves of tiles, each paying a
 // fixed latency plus its bytes at the per-WG share of DRAM bandwidth, plus the split-K fixup.
 // A deferred split-K GEMV has no fixup; instead each consumer load sums ks fp32 slices from L2,
@@ -1033,11 +1203,25 @@ void Program::finalize(int nwg, size_t scratch_floats, int wgs) {
     switch (static_cast<Op>(t.op)) {
       case Op::Gemv: {
         const bool defer = (t.flags & kTaskDefer) != 0;
+        // XMX for M >= 4 when enabled and x is bf16-valued (bf16, or partials of a bf16 output)
+        const bool x_bf16 = t.x.type == static_cast<uint32_t>(DType::BF16) || (t.x.flags & kOpRoundBf16);
+        bool xmx = xmx_ && M_ >= 4 && x_bf16;
+        if (xmx && t.bn != 0 && t.bk != 0) xmx = xmx_tile_ok(t.K, t.N, t.bn, t.bk, wgs);
+        if (xmx && t.bn == 0) {
+          bool any = false;
+          for (int bn : {128, 256, 512, 1024})
+            for (int bk = 128; bk <= t.K; bk += 128) any = any || xmx_tile_ok(t.K, t.N, bn, bk, wgs);
+          xmx = any;
+        }
+        if (xmx) t.flags |= kTaskXmx;
+        auto tile_ok = [&](int bn, int bk) {
+          return xmx ? xmx_tile_ok(t.K, t.N, bn, bk, wgs) : gemv_tile_ok(t.K, t.N, bn, bk, wgs);
+        };
         if (t.bn == 0 || t.bk == 0) {
           double best = 1e30;
           for (int bn : {128, 256, 512, 1024})
             for (int bk = 64; bk <= t.K; bk += 64)
-              if (gemv_tile_ok(t.K, t.N, bn, bk, wgs)) {
+              if (tile_ok(bn, bk)) {
                 const double c = gemv_cost(M_, t.K, t.N, bn, bk, nwg, defer, wgs);
                 if (c < best) {
                   best = c;
@@ -1046,7 +1230,7 @@ void Program::finalize(int nwg, size_t scratch_floats, int wgs) {
                 }
               }
           if (best >= 1e30) throw std::runtime_error("persistent: no GEMV tile for " + describe_task(i));
-        } else if (!gemv_tile_ok(t.K, t.N, t.bn, t.bk, wgs)) {
+        } else if (!xmx && !gemv_tile_ok(t.K, t.N, t.bn, t.bk, wgs)) {
           throw std::runtime_error("persistent: bad GEMV tile for " + describe_task(i));
         }
         const int nb = t.N / t.bn, ks = t.K / t.bk;
@@ -1178,8 +1362,9 @@ std::string Program::describe_task(int i) const {
   char buf[200];
   switch (static_cast<Op>(t.op)) {
     case Op::Gemv:
-      std::snprintf(buf, sizeof buf, "#%d gemv K=%d N=%d tile %dx%d tiles=%u%s", i, t.K, t.N, t.bn, t.bk, t.ntiles,
-                    (t.flags & kTaskDefer) && t.bk && t.K / t.bk > 1 ? " deferred" : "");
+      std::snprintf(buf, sizeof buf, "#%d gemv K=%d N=%d tile %dx%d tiles=%u%s%s", i, t.K, t.N, t.bn, t.bk, t.ntiles,
+                    (t.flags & kTaskDefer) && t.bk && t.K / t.bk > 1 ? " deferred" : "",
+                    (t.flags & kTaskXmx) ? " xmx" : "");
       break;
     case Op::RmsNorm: std::snprintf(buf, sizeof buf, "#%d rmsnorm D=%d groups=%d", i, t.N, t.K); break;
     case Op::Add: std::snprintf(buf, sizeof buf, "#%d add D=%d", i, t.N); break;
@@ -1194,7 +1379,9 @@ std::string Program::describe_task(int i) const {
 
 // ---- launches ------------------------------------------------------------------------------
 
-bool gemv_tile_valid(int K, int N, int bn, int bk, int wgs) { return gemv_tile_ok(K, N, bn, bk, wgs); }
+bool gemv_tile_valid(int K, int N, int bn, int bk, int wgs, bool xmx) {
+  return xmx ? xmx_tile_ok(K, N, bn, bk, wgs) : gemv_tile_ok(K, N, bn, bk, wgs);
+}
 
 int max_resident_wgs(sycl::queue& q, int M, bool dynamic, int wgs) {
   return dispatch_mw(M, wgs, [&](auto mc, auto wc) {

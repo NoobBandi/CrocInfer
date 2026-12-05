@@ -24,6 +24,7 @@
 //   wgs: work-group size 128 (default), 512 or 1024 (M <= 2); with 512/1024 pass nwg 32 (or 64) for
 //        one (two) work-groups per Xe-core, 0 = the co-resident maximum
 //   B70_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
+//   B70_XMX=1 runs GEMVs as XMX (bf16 DPAS) tiles for M >= 4 (chain, stats, tune, plan)
 //   B70_L2_AHEAD=n prefetches the next n static-schedule items of every WG to L2 (chain, stats, tune)
 //
 // All device spins are bounded (spin cap); a timeout is reported and GPU work stops.
@@ -148,7 +149,9 @@ int env_int(const char* name, int def) {
   return v ? std::atoi(v) : def;
 }
 // B70_L2_AHEAD=n: static-schedule items per WG prefetched to L2 (LaunchOptions::l2_ahead).
-uint32_t l2_ahead_env() { return static_cast<uint32_t>(env_int("B70_L2_AHEAD", 0)); }  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
+uint32_t l2_ahead_env() { return static_cast<uint32_t>(env_int("B70_L2_AHEAD", 0)); }
+// B70_XMX=1: XMX (bf16 DPAS) GEMV tiles for M >= 4 (Program::set_xmx).
+bool xmx_env() { return env_int("B70_XMX", 0) != 0; }  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
 
 // ---- info / spin / resident ------------------------------------------------------------------
 
@@ -779,7 +782,9 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
   ChainRig rig(g, M, 1, false);
   const int nmax = bp::max_resident_wgs(g.q, M, false, wgs);
   const int nwg = nwg_req > 0 ? std::min(nwg_req, nmax) : nmax;
-  std::printf("tune M=%d, %d WGs of %d lanes, defer %d, l2_ahead %u\n", M, nwg, wgs, defer ? 1 : 0, l2_ahead_env());
+  const bool xmx = xmx_env() && M >= 4;
+  std::printf("tune M=%d, %d WGs of %d lanes, defer %d, l2_ahead %u, xmx %d\n", M, nwg, wgs, defer ? 1 : 0,
+              l2_ahead_env(), xmx ? 1 : 0);
   std::vector<std::pair<int, int>> shapes = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 4608}, {2048, 2048},
                                              {2048, 1024}, {2048, 640},  {2048, 256},  {2048, 128},  {512, 2048}};
   Bufs bb = alloc_bufs(g, 1 << 20, 1 << 20, size_t(16) << 22);
@@ -794,7 +799,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
     std::vector<R> res;
     for (int bn : {128, 256, 512, 1024})
       for (int bk = 64; bk <= K; bk *= 2) {
-        if (!bp::gemv_tile_valid(K, N, bn, bk, wgs)) continue;
+        if (!bp::gemv_tile_valid(K, N, bn, bk, wgs, xmx)) continue;
         const int tiles = (N / bn) * (K / bk);
         if (tiles > 4096) continue;
         bp::Program p(M);
@@ -816,6 +821,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
           prev = prev < 0 ? p.gemv(d) : p.gemv(d, {prev});
         }
         try {
+          p.set_xmx(xmx);
           p.finalize(nwg, size_t(16) << 20, wgs);
         } catch (const std::exception&) {
           continue;
@@ -875,6 +881,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
     rig.c.tile_list = tl;
     bp::Program q(M);
     rig.c.build(q);
+    q.set_xmx(xmx_env());
     q.finalize(nwg, size_t(4) << 20, wgs);
     rig.c.tile_list = nullptr;
     rig.c.defer = defer;
@@ -1132,6 +1139,7 @@ int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show, int w
   c.par_d = reinterpret_cast<char*>(uintptr_t(1) << 41);
   bp::Program p(M);
   c.build(p);
+  p.set_xmx(xmx_env());
   p.finalize(nwg, size_t(4) << 20, wgs);
   int deferred = 0, bound = 0;
   for (size_t i = 0; i < p.num_tasks(); ++i) {

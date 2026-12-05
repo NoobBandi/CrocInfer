@@ -32,6 +32,8 @@
 //     written, and each consumer of y sums the partial slices in the same order while loading its
 //     input -- bit-identical results, one fewer serial step (atomic + reload + store) per GEMV.
 //   * RMSNorm over rows of D (optionally G groups per token row), bf16 in/out, bf16 gamma.
+//     For M >= 4 a GEMV can run as an XMX tile (bf16 DPAS on exactly decoded weights, block
+//     scales applied per 128-row block in fp32; Program::set_xmx).
 //   * Residual add, bf16.
 //   * Nop (scheduling microbenchmarks).
 //
@@ -110,6 +112,7 @@ constexpr uint32_t kOpRoundBf16 = 1;  // round the sum of the partial slices to 
 constexpr uint32_t kOpScratch = 2;    // ptr is a float offset into scratch until upload()
 // Task flags.
 constexpr uint32_t kTaskDefer = 1;    // Gemv: deferred split-K reduction
+constexpr uint32_t kTaskXmx = 2;      // Gemv: XMX (bf16 DPAS) tile, M >= 4
 
 // Task input: element (m, c) is at ptr + m * ld + c. Inputs produced by a deferred split-K GEMV
 // have parts > 1: the value is the in-order fp32 sum of the slices ptr + q * pstride (q < parts),
@@ -186,6 +189,11 @@ class Program {
   // RMSNorm and add tiles keep their 128-lane shapes (the extra lanes idle).
   void finalize(int nwg, size_t scratch_floats = size_t(4) << 20, int wgs = kWg);
 
+  // M >= 4: run GEMVs whose x is bf16-valued as XMX (bf16 DPAS) tiles where a valid XMX tile
+  // exists (see gemv_tile_valid). Call before finalize(). Results differ from the SIMT tiles only
+  // in the order of fp32 additions.
+  void set_xmx(bool on) { xmx_ = on; }
+
   // Static schedule override: item order per work-group (for microbenchmarks). Each list must be
   // a subsequence of the global item order; together they must cover every item once.
   void set_static_schedule(const std::vector<std::vector<uint32_t>>& per_wg);
@@ -216,6 +224,7 @@ class Program {
   int M_;
   int nwg_ = 0;
   int wgs_ = kWg;
+  bool xmx_ = false;
   bool finalized_ = false;
   size_t scratch_floats_ = 0;
   uint32_t ncnt_ = 0;
@@ -225,8 +234,9 @@ class Program {
   std::vector<uint32_t> sched_;      // static per-WG lists, concatenated
 };
 
-// True when (bn, bk) is a GEMV tile the kernels support for this K x N and work-group size.
-bool gemv_tile_valid(int K, int N, int bn, int bk, int wgs = kWg);
+// True when (bn, bk) is a GEMV tile the kernels support for this K x N and work-group size (xmx:
+// as an XMX tile).
+bool gemv_tile_valid(int K, int N, int bn, int bk, int wgs = kWg, bool xmx = false);
 
 // Largest number of co-resident work-groups for the persistent kernel of this M and work-group
 // size (Level Zero max-cooperative-group-count query through sycl_ext_oneapi_launch_queries).
