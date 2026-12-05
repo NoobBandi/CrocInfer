@@ -19,7 +19,7 @@ add_library(b70_runtime STATIC src/runtime/persistent.cpp)
 target_include_directories(b70_runtime PUBLIC include)
 
 add_executable(test_persistent tests/test_persistent.cpp)
-target_link_libraries(test_persistent b70_runtime)
+target_link_libraries(test_persistent b70_kernels b70_runtime)
 
 add_executable(test_gemv_small tests/test_gemv_small.cpp)
 target_link_libraries(test_gemv_small b70_kernels b70_runtime)

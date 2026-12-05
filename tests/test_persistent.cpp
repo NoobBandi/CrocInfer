@@ -17,6 +17,10 @@
 //                                            one kernel per op (eager) and the same in a SYCL graph
 //   test_persistent stats [M] [layers] [reps] [nwg] [fused] [defer] [wgs]
 //                                            instrumented persistent run (waits per WG)
+//   test_persistent smallchain [M] [layers] [reps] [fused]
+//                                            the chain one kernel per op, eager and SYCL graph, with
+//                                            the runtime's GEMV tiles (deferred split-K and plain)
+//                                            and with b70::gemv_small for every GEMV
 //   fused=2: dataflow (Program::set_dataflow): tile-level waits derived from the data, deferred input
 //            norms, B70_ADD_TILE-column residual adds (default 256), activations in ring buffers
 //   fused=1: RMSNorm folded into the following GEMVs and residual adds into the GEMV epilogue
@@ -32,6 +36,7 @@
 //
 // All device spins are bounded (spin cap); a timeout is reported and GPU work stops.
 
+#include "b70/gemv_small.h"
 #include "b70/persistent.h"
 
 #include <algorithm>
@@ -1221,6 +1226,254 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
 
 }  // namespace
 
+// The chain one kernel per op with the runtime's tiles against the same chain with every GEMV
+// launched by b70::gemv_small (gs::choose per shape). The runtime's rows are the baseline of the
+// same session: deferred split-K (the 5.8 ms configuration for fused=0) and plain.
+int cmd_smallchain(Gpu& g, int M, int layers, int reps, int fused) {
+  namespace gs = b70::gemv_small;
+  const int wgs = 128;
+  const int nwg = std::min(bp::max_resident_wgs(g.q, M, false, wgs), bp::max_resident_wgs(g.q, M, true, wgs));
+  ChainRig rig(g, M, layers, fused, false);
+  std::vector<std::pair<int, int>> tl;
+  auto make = [&](bool df, const std::vector<std::pair<int, int>>* list) {
+    rig.c.defer = df;
+    rig.c.tile_list = list;
+    bp::Program q(M);
+    rig.c.build(q);
+    q.set_xmx(xmx_env());
+    q.finalize(nwg, size_t(4) << 20, wgs);
+    rig.c.tile_list = nullptr;
+    rig.c.defer = false;
+    return q;
+  };
+  bp::Program p = make(false, nullptr);
+  for (const bp::Task& t : p.tasks())
+    if (t.op == static_cast<uint32_t>(bp::Op::Gemv)) tl.push_back({t.bn, t.bk});
+  bp::Program pd = make(true, &tl);
+  const double wbytes = static_cast<double>(p.weight_bytes());
+  std::printf("smallchain%s: M=%d, %d layers, %zu tasks, weights %.1f MB/step, floor at 585 GB/s %.1f us\n",
+              fused ? " (fused norm/residual)" : "", M, layers, p.num_tasks(), wbytes / 1e6, wbytes / 585e3);
+
+  // gemv_small launcher: one Desc per task, config from choose(); all GEMVs run in order on the
+  // in-order queue, so they share one scratch and one counter area (counters return to zero).
+  float* gscr = static_cast<float*>(g.alloc(size_t(16) << 20));
+  auto* gctr = static_cast<uint32_t*>(g.alloc(size_t(256) << 10));
+  g.q.memset(gctr, 0, size_t(256) << 10).wait();
+  auto desc_of = [&](const bp::Task& t) {
+    gs::Desc d;
+    d.M = t.M;
+    d.K = t.K;
+    d.N = t.N;
+    d.x = static_cast<const uint16_t*>(t.x.ptr);
+    d.ldx = t.x.ld;
+    d.w = t.w;
+    d.scale = t.scale;
+    d.out = t.out;
+    d.out_f32 = t.out_type == static_cast<uint32_t>(bp::DType::F32);
+    d.ldo = t.ld_out;
+    if (t.gamma) {
+      d.norm_gamma = t.gamma;
+      d.norm_d = static_cast<int>(t.norm_d);
+      d.norm_eps = t.eps;
+    }
+    if (t.y.ptr) {
+      d.residual = static_cast<const uint16_t*>(t.y.ptr);
+      d.ldr = t.y.ld;
+    }
+    return d;
+  };
+  std::map<std::string, int> shown;
+  for (const bp::Task& t : p.tasks()) {
+    if (t.op != static_cast<uint32_t>(bp::Op::Gemv)) continue;
+    if (t.x.type != static_cast<uint32_t>(bp::DType::BF16) || t.x.parts > 1) {
+      std::printf("unsupported GEMV input for gemv_small\n");
+      return 1;
+    }
+    const gs::Desc d = desc_of(t);
+    const gs::Config c = gs::choose(M, t.K, t.N);
+    const std::string why = gs::check(d, c);
+    char key[96];
+    std::snprintf(key, sizeof key, "%dx%d%s%s", t.K, t.N, d.norm_gamma ? " +norm" : "", d.residual ? " +residual" : "");
+    if (!why.empty()) {
+      std::printf("gemv_small rejects %s: %s\n", key, why.c_str());
+      return 1;
+    }
+    if (gs::scratch_floats(d, c) * 4 > (size_t(16) << 20) || gs::counter_words(d, c) * 4 > (size_t(256) << 10)) {
+      std::printf("gemv_small scratch too small for %s\n", key);
+      return 1;
+    }
+    if (!shown[key]++)
+      std::printf("  %-26s %s ks %d, %d WGs\n", key, gs::describe(c).c_str(), gs::k_slices(d, c), gs::num_wgs(d, c));
+  }
+  // gs_pairs (timing only): first and last event of every GEMV (two-kernel GEMVs submit two).
+  std::vector<std::pair<sycl::event, sycl::event>>* gs_pairs = nullptr;
+  const bp::GemvLauncher gl = [&](sycl::queue& q, const bp::Task& t) {
+    if (!gs_pairs) return gs::run(q, desc_of(t), gs::choose(t.M, t.K, t.N), gscr, gctr);
+    std::vector<sycl::event> ev;
+    auto e = gs::run(q, desc_of(t), gs::choose(t.M, t.K, t.N), gscr, gctr, &ev);
+    gs_pairs->push_back({ev.front(), ev.back()});
+    return e;
+  };
+
+  Bufs bp_ = alloc_bufs(g, p.plan_bytes(), p.state_bytes(), p.scratch_bytes());
+  Bufs bd = alloc_bufs(g, pd.plan_bytes(), pd.state_bytes(), pd.scratch_bytes());
+  p.upload(g.q, bp_.b.plan, bp_.b.scratch);
+  pd.upload(g.q, bd.b.plan, bd.b.scratch);
+  g.q.memset(bp_.b.state, 0, p.state_bytes());
+  g.q.memset(bd.b.state, 0, pd.state_bytes()).wait();
+  std::printf("device memory in use by this test: %.1f MB\n", g.bytes / 1e6);
+
+  auto t0 = std::chrono::steady_clock::now();
+  rig.c.act_h = rig.act0;
+  rig.c.reference(p);
+  rig.ref = rig.c.act_h;
+  std::printf("CPU reference: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+
+  // correctness: runtime tiles (checked as in `chain`), then gemv_small vs the CPU and run to run
+  bool ok = true;
+  rig.reset_act();
+  bp::run_per_op(g.q, p, bp_.b).wait();
+  ok &= rig.check("runtime tiles, one kernel per op");
+  const bool cpu_gate = layers <= 4;
+  std::vector<uint8_t> gs_first;
+  auto check_gs = [&](const char* what) {
+    std::vector<uint8_t> got(rig.c.A.total);
+    g.q.memcpy(got.data(), rig.c.act_d, got.size()).wait();
+    std::printf("  check %s:\n", what);
+    bool good = true;
+    auto bf = [&](size_t off, size_t n, const char* name) {
+      Cmp r = compare_bf16(reinterpret_cast<const uint16_t*>(got.data() + off),
+                           reinterpret_cast<const uint16_t*>(rig.ref.data() + off), n);
+      std::printf("    %-3s rel_l2 %.2e  max|err|/rms %.2e\n", name, r.rel_l2, r.max_rel);
+      good &= !cpu_gate || r.rel_l2 < 1e-2;
+    };
+    bf(rig.c.A.h, static_cast<size_t>(M) * 2048, "h");
+    bf(rig.c.A.hs, static_cast<size_t>(M) * 8192, "hs");
+    bf(rig.c.A.s, static_cast<size_t>(M) * 1024, "s");
+    Cmp r = compare_f32(reinterpret_cast<const float*>(got.data() + rig.c.A.r),
+                        reinterpret_cast<const float*>(rig.ref.data() + rig.c.A.r), static_cast<size_t>(M) * 256);
+    std::printf("    r   rel_l2 %.2e  max|err|/rms %.2e%s\n", r.rel_l2, r.max_rel,
+                cpu_gate ? "" : "   (vs CPU: informational at this depth)");
+    good &= !cpu_gate || r.rel_l2 < 1e-2;
+    if (gs_first.empty()) {
+      gs_first = got;
+    } else {
+      const bool same = std::memcmp(gs_first.data(), got.data(), got.size()) == 0;
+      std::printf("    bit-identical to the first gemv_small run: %s\n", same ? "yes" : "NO");
+      good &= same;
+    }
+    std::printf("  -> %s\n", good ? "PASS" : "FAIL");
+    return good;
+  };
+  for (int r = 0; r < 2; ++r) {
+    rig.reset_act();
+    bp::run_per_op(g.q, p, bp_.b, nullptr, gl).wait();
+    ok &= check_gs(r ? "gemv_small, one kernel per op (rerun)" : "gemv_small, one kernel per op");
+  }
+
+  auto record = [&](bp::Program& prog, Bufs& bb, const bp::GemvLauncher& l) {
+    syclex::command_graph<syclex::graph_state::modifiable> graph(g.q.get_context(), g.q.get_device());
+    graph.begin_recording(g.q);
+    bp::run_per_op(g.q, prog, bb.b, nullptr, l);
+    graph.end_recording(g.q);
+    return graph.finalize();
+  };
+  auto g_def = record(pd, bd, {});
+  auto g_tile = record(p, bp_, {});
+  auto g_gs = record(p, bp_, gl);
+  rig.reset_act();
+  g.q.ext_oneapi_graph(g_gs).wait();
+  ok &= check_gs("gemv_small, SYCL graph");
+  if (!ok) {
+    std::printf("correctness FAILED, skipping timing\n");
+    return 1;
+  }
+
+  // timing: modes interleaved per rep (production shares the card, so compare min and median)
+  struct Mode {
+    const char* name;
+    bp::Program* p;
+    Bufs* b;
+    const bp::GemvLauncher* l;
+    decltype(g_gs)* graph;
+    std::vector<double> span, wall, gwall, sum;
+    std::map<std::string, double> gemv_by_shape;  // best eager run
+    double gemv_ns = 0, other_ns = 0;
+  };
+  const bp::GemvLauncher none;
+  std::vector<Mode> modes = {{"runtime tiles, deferred split-K", &pd, &bd, &none, &g_def},
+                             {"runtime tiles, plain", &p, &bp_, &none, &g_tile},
+                             {"gemv_small", &p, &bp_, &gl, &g_gs}};
+  for (int r = 0; r < reps; ++r) {
+    for (Mode& m : modes) {
+      std::vector<sycl::event> evs;
+      evs.reserve(m.p->num_tasks() * 2);
+      std::vector<std::pair<sycl::event, sycl::event>> pairs;
+      pairs.reserve(m.p->num_tasks());
+      gs_pairs = *m.l ? &pairs : nullptr;
+      auto w0 = std::chrono::steady_clock::now();
+      bp::run_per_op(g.q, *m.p, m.b->b, &evs, *m.l).wait();
+      m.wall.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - w0).count());
+      gs_pairs = nullptr;
+      auto t_start = [](const sycl::event& e) { return e.get_profiling_info<sycl::info::event_profiling::command_start>(); };
+      auto t_end = [](const sycl::event& e) { return e.get_profiling_info<sycl::info::event_profiling::command_end>(); };
+      const bool first_gs = !pairs.empty() && m.p->tasks()[0].op == static_cast<uint32_t>(bp::Op::Gemv);
+      const double span = static_cast<double>(t_end(evs.back()) - (first_gs ? t_start(pairs[0].first) : t_start(evs.front())));
+      double sum = 0, gemv = 0;
+      std::map<std::string, double> by;
+      size_t gi = 0;
+      for (size_t i = 0; i < evs.size(); ++i) {
+        const bool is_gemv = m.p->tasks()[i].op == static_cast<uint32_t>(bp::Op::Gemv);
+        const double k = is_gemv && !pairs.empty() ? static_cast<double>(t_end(pairs[gi].second) - t_start(pairs[gi].first))
+                                                   : ns_of(evs[i]);
+        if (is_gemv) ++gi;
+        sum += k;
+        const bp::Task& t = m.p->tasks()[i];
+        if (t.op == static_cast<uint32_t>(bp::Op::Gemv)) {
+          gemv += k;
+          char key[32];
+          std::snprintf(key, sizeof key, "%dx%d", t.K, t.N);
+          by[key] += k;
+        }
+      }
+      if (m.span.empty() || span < vmin(m.span)) {
+        m.gemv_by_shape = by;
+        m.gemv_ns = gemv;
+        m.other_ns = sum - gemv;
+      }
+      m.span.push_back(span);
+      m.sum.push_back(sum);
+      w0 = std::chrono::steady_clock::now();
+      g.q.ext_oneapi_graph(*m.graph).wait();
+      m.gwall.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - w0).count());
+    }
+  }
+  std::printf("\nM=%d, %d layers, %zu tasks, %d reps (modes interleaved); times in us\n", M, layers, p.num_tasks(), reps);
+  std::printf("| mode | eager span min / med | eager wall min / med | graph wall min / med | sum of kernels min | "
+              "GEMV kernels | other kernels |\n|---|---|---|---|---|---|---|\n");
+  for (Mode& m : modes)
+    std::printf("| %s | %.1f / %.1f | %.1f / %.1f | %.1f / %.1f | %.1f | %.1f | %.1f |\n", m.name, vmin(m.span) / 1e3,
+                median(m.span) / 1e3, vmin(m.wall) / 1e3, median(m.wall) / 1e3, vmin(m.gwall) / 1e3,
+                median(m.gwall) / 1e3, vmin(m.sum) / 1e3, m.gemv_ns / 1e3, m.other_ns / 1e3);
+  std::printf("floor: %.1f us of weight reads at 585 GB/s\n", wbytes / 585e3);
+  std::printf("\nGEMV kernel time per step by shape (best eager run, us):\n| shape | count |");
+  for (Mode& m : modes) std::printf(" %s |", m.name);
+  std::printf("\n|---|---|---|---|---|\n");
+  std::map<std::string, int> count;
+  for (const bp::Task& t : p.tasks())
+    if (t.op == static_cast<uint32_t>(bp::Op::Gemv)) {
+      char key[32];
+      std::snprintf(key, sizeof key, "%dx%d", t.K, t.N);
+      ++count[key];
+    }
+  for (auto& [k, n] : count) {
+    std::printf("| %s | %d |", k.c_str(), n);
+    for (Mode& m : modes) std::printf(" %.1f (%.2f each) |", m.gemv_by_shape[k] / 1e3, m.gemv_by_shape[k] / 1e3 / n);
+    std::printf("\n");
+  }
+  return 0;
+}
+
 // Host only (no device is opened): finalize the chain program and print its tasks, to check tile
 // choice and deferred-input binding without a GPU.
 int cmd_plan(int M, int layers, int nwg, int fused, bool defer, int show, int wgs) {
@@ -1281,6 +1534,7 @@ int main(int argc, char** argv) {
     if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0), arg(5, 0) != 0, arg(6, 128));
     if (cmd == "chain")
       return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0), arg(7, 0) != 0, arg(8, 128));
+    if (cmd == "smallchain") return cmd_smallchain(g, arg(2, 1), arg(3, 40), arg(4, 10), arg(5, 0));
     if (cmd == "stats")
       return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0), arg(7, 0) != 0, arg(8, 128));
     std::printf("unknown command %s\n", cmd.c_str());

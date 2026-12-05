@@ -45,6 +45,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -310,8 +311,12 @@ sycl::event run_persistent(sycl::queue& q, const Program& p, const DeviceBuffers
 
 // Baseline: the same tiles, one kernel per task, ordered by the (in-order) queue. Usable inside
 // a SYCL graph recording. Returns the last event; `events` (optional) receives one per task.
+// `gemv` (optional) replaces the GEMV launches: it is called with the host task record (plain
+// device pointers; programs with deferred split-K are not supported) and returns the event of the
+// last kernel it submitted. Used to run the chain with b70::gemv_small.
+using GemvLauncher = std::function<sycl::event(sycl::queue&, const Task&)>;
 sycl::event run_per_op(sycl::queue& q, const Program& p, const DeviceBuffers& b,
-                       std::vector<sycl::event>* events = nullptr);
+                       std::vector<sycl::event>* events = nullptr, const GemvLauncher& gemv = {});
 
 // Spin-loop calibration: one work-group runs exactly `iters` iterations of the dependency spin on
 // counters that never reach their target (then reports a timeout in *ctl, which is expected).

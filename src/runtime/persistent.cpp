@@ -1018,7 +1018,8 @@ struct NopKernel {
 };
 
 template <int M, int WGS>
-sycl::event per_op_impl(sycl::queue& q, const Program& p, const DeviceBuffers& b, std::vector<sycl::event>* events) {
+sycl::event per_op_impl(sycl::queue& q, const Program& p, const DeviceBuffers& b, std::vector<sycl::event>* events,
+                        const GemvLauncher& gemv) {
   const Task* dt = static_cast<const Task*>(b.plan);
   uint32_t* cnt = reinterpret_cast<uint32_t*>(static_cast<char*>(b.state) + p.state_off_cnt());
   sycl::event last;
@@ -1028,6 +1029,10 @@ sycl::event per_op_impl(sycl::queue& q, const Program& p, const DeviceBuffers& b
     const Task* t = dt + i;
     switch (static_cast<Op>(h.op)) {
       case Op::Gemv:
+        if (gemv) {
+          last = gemv(q, h);
+          break;
+        }
         last = q.submit([&](sycl::handler& cg) {
           sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_total(M, WGS)), cg);
           cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(h.ntiles) * WGS, WGS), GemvKernel<M, WGS>{t, cnt, slm});
@@ -1729,10 +1734,14 @@ sycl::event run_persistent(sycl::queue& q, const Program& p, const DeviceBuffers
 }
 
 sycl::event run_per_op(sycl::queue& q, const Program& p, const DeviceBuffers& b,
-                       std::vector<sycl::event>* events) {
+                       std::vector<sycl::event>* events, const GemvLauncher& gemv) {
+  if (gemv)
+    for (const Task& t : p.tasks())
+      if (t.op == static_cast<uint32_t>(Op::Gemv) && (t.flags & kTaskDefer))
+        throw std::runtime_error("run_per_op: a GEMV launcher needs a program without deferred split-K");
   return dispatch_mw(p.M(), p.wgs(), [&](auto mc, auto wc) {
     constexpr int Mv = decltype(mc)::value, W = decltype(wc)::value;
-    return per_op_impl<Mv, W>(q, p, b, events);
+    return per_op_impl<Mv, W>(q, p, b, events, gemv);
   });
 }
 

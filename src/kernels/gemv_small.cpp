@@ -841,16 +841,49 @@ std::string check(const Desc& d, const Config& c) {
 }
 
 Config choose(int M, int K, int N) {
-  // Placeholder until tuned: 256 lanes, 8 rows per lane, 256 columns per work-group.
-  Config c;
-  c.wgs = 256;
-  c.rpl = 8;
-  c.cw = 16;
-  c.bn = N >= 256 ? 256 : N;
+  // XMX path. Exact entries come from the card-0 sweeps (test_gemv_small sweep, M=1 and M=4,
+  // 2026-12-06); everything else uses a heuristic aiming at 64+ work-groups.
+  struct Tuned {
+    int K, N, nc1, kt1, t1, nc4, kt4, t4;
+  };
+  static constexpr Tuned kTuned[] = {
+      {2048, 128, 32, 64, 4, 32, 64, 4},     {2048, 256, 32, 64, 4, 32, 64, 8},
+      {8192, 256, 32, 128, 8, 32, 64, 16},   {256, 8192, 32, 64, 4, 32, 64, 4},
+      {2048, 2048, 32, 128, 16, 32, 128, 16}, {2048, 1024, 32, 128, 16, 32, 128, 16},
+      {512, 2048, 32, 64, 8, 32, 64, 8},     {2048, 6144, 64, 32, 8, 64, 32, 4},
+      {2048, 4608, 64, 32, 8, 64, 32, 4},    {2048, 640, 32, 128, 16, 32, 128, 16},
+  };
   Desc d;
   d.M = M;
   d.K = K;
   d.N = N;
+  Config c;
+  c.xmx = true;
+  for (const Tuned& t : kTuned)
+    if (t.K == K && t.N == N) {
+      c.nc = M == 1 ? t.nc1 : t.nc4;
+      c.kt = M == 1 ? t.kt1 : t.kt4;
+      c.tpw = M == 1 ? t.t1 : t.t4;
+      // With 512+ split-K work-groups (2048x4608, 2048x6144) a separate sum kernel is ~1 us
+      // cheaper than the last arriver; below that the last arriver wins (test_gemv_small reduce).
+      if (k_slices(d, c) > 1 && num_wgs(d, c) >= 512) c.reduce = Reduce::TwoKernel;
+      if (check(d, c).empty()) return c;
+    }
+  c.nc = 32;
+  c.kt = K <= 512 ? 64 : 128;
+  if (N % 32 == 0 && K % c.kt == 0) {
+    const int ncg = N / 32;
+    c.tpw = 16;
+    // Fewer threads along K (more K slices) while there are too few work-groups.
+    while (c.tpw > 1 && (K % (c.kt * c.tpw) != 0 || ncg * (K / (c.kt * c.tpw)) < 64)) c.tpw /= 2;
+    if (check(d, c).empty()) return c;
+  }
+  // SIMT fallback.
+  c = Config();
+  c.wgs = 256;
+  c.rpl = 8;
+  c.cw = 16;
+  c.bn = N >= 256 ? 256 : N;
   while (!check(d, c).empty() && c.rpl > 4) c.rpl /= 2;
   return c;
 }

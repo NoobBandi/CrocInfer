@@ -9,9 +9,13 @@
 //                                        grid), (c) current persistent-runtime tile kernel (best
 //                                        tile), new kernel; eager (device time) and SYCL graph
 //   test_gemv_small sweep [M] [reps]     time every valid config of every shape, print the best
-//   test_gemv_small reduce [M] [reps]    cross-WG reduction variants for the chosen configs
+//   test_gemv_small reduce [M] [reps]    cross-WG reduction variants for the chosen configs, and
+//                                        producer + consumer pairs (last arriver, two-kernel,
+//                                        deferred to the consumer)
 //
-//   B70_SHAPES="KxN,..." limits the shapes; B70_CFG="wgs,rpl,cw,bn" overrides the config (decomp).
+//   Default config: gs::choose() (XMX for the tuned shapes). B70_XMX=0 forces the SIMT path,
+//   B70_XCFG="nc,kt,tpw" sets the XMX tile, B70_CFG="wgs,rpl,cw,bn" the SIMT config;
+//   B70_SWEEP=simt|xmx picks the sweep's path. B70_SHAPES="KxN,..." sets the shapes (any shape).
 //   Timing: weights rotate through ~192 MB of copies, so every kernel reads them from DRAM; x is
 //   L2-resident as in a real step. Production shares the GPU: numbers are noisy, take min/median.
 
@@ -117,14 +121,16 @@ struct Shape {
 std::vector<Shape> shapes_env() {
   std::vector<Shape> all = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 2048},
                             {2048, 1024}, {512, 2048}, {2048, 256},  {2048, 128}};
-  const char* only = std::getenv("B70_SHAPES");
+  const char* only = std::getenv("B70_SHAPES");  // "KxN,..." (any shape, not only the list above)
   if (!only) return all;
   std::vector<Shape> r;
-  const std::string list = std::string(",") + only + ",";
-  for (Shape s : all) {
-    char key[32];
-    std::snprintf(key, sizeof key, ",%dx%d,", s.K, s.N);
-    if (list.find(key) != std::string::npos) r.push_back(s);
+  const std::string list(only);
+  for (size_t pos = 0; pos < list.size();) {
+    size_t end = list.find(',', pos);
+    if (end == std::string::npos) end = list.size();
+    Shape s{};
+    if (std::sscanf(list.substr(pos, end - pos).c_str(), "%dx%d", &s.K, &s.N) == 2) r.push_back(s);
+    pos = end + 1;
   }
   return r;
 }
@@ -316,15 +322,17 @@ std::vector<double> ref_gemv(const Rig& rig, const gs::Desc& d, Shape s) {
   return y;
 }
 
-// Config under test: B70_XMX=1 selects the XMX path (B70_XCFG="nc,kt,tpw"), else choose().
+// Config under test: choose(), which picks the XMX path for the tuned shapes. B70_XMX=0 forces the
+// SIMT path; B70_XCFG="nc,kt,tpw" overrides the XMX tile.
 gs::Config base_cfg(int M, Shape s) {
   gs::Config c = gs::choose(M, s.K, s.N);
-  if (const char* v = std::getenv("B70_XMX"); v && std::atoi(v)) {
+  if (const char* v = std::getenv("B70_XMX"); v && !std::atoi(v)) {
+    c = gs::Config();
+    c.bn = s.N >= 256 ? 256 : s.N;
+  }
+  if (const char* x = std::getenv("B70_XCFG")) {
     c.xmx = true;
-    c.nc = 64;
-    c.kt = 128;
-    c.tpw = 4;
-    if (const char* x = std::getenv("B70_XCFG")) std::sscanf(x, "%d,%d,%d", &c.nc, &c.kt, &c.tpw);
+    std::sscanf(x, "%d,%d,%d", &c.nc, &c.kt, &c.tpw);
   }
   return c;
 }
@@ -955,6 +963,51 @@ int cmd_reduce(Gpu& g, int M, int reps) {
     std::printf("| %dx%d | %s | %d | %.2f / %.2f | %.2f / %.2f | %.2f | %.2f / %.2f |\n", s.K, s.N,
                 gs::describe(c).c_str(), gs::k_slices(d0, c), t[0].ev_med / 1e3, t[0].g_med / 1e3, t[1].ev_med / 1e3,
                 t[1].g_med / 1e3, part / 1e3, t[2].ev_med / 1e3, t[2].g_med / 1e3);
+    std::fflush(stdout);
+  }
+  // Producer + consumer pairs as in the chain: the producer's split-K slices summed by its last
+  // work-group, by a second kernel, or deferred to the consumer (which sums them while loading x).
+  if (!cfg_env(M, {2048, 2048}).xmx) return 0;
+  std::printf("\nM=%d: producer + consumer pair, us per pair (eager span / graph)\n", M);
+  std::printf("| pair | producer config | ks | last-arriver | two-kernel | deferred to consumer |\n|---|---|---|---|---|---|\n");
+  const Shape pairs[][2] = {{{8192, 256}, {256, 8192}}, {{2048, 256}, {256, 2048}}, {{2048, 128}, {128, 2048}}};
+  for (const auto& pr : pairs) {
+    const Shape s1 = pr[0], s2 = pr[1];
+    const gs::Config c1 = cfg_env(M, s1), c2 = cfg_env(M, s2);
+    if (!c1.xmx || !c2.xmx) continue;
+    const int R = std::min(rig.rot(s1), rig.rot(s2));
+    const int ks = gs::k_slices(rig.desc(s1, 0), c1);
+    Timing t[3];
+    for (int v = 0; v < 3; ++v) {
+      gs::Config cv = c1;
+      cv.reduce = v == 0 ? gs::Reduce::LastArriver : v == 1 ? gs::Reduce::TwoKernel : gs::Reduce::Defer;
+      Enq enq = [&rig, s1, s2, cv, c2, R, M, ks](std::vector<std::pair<sycl::event, sycl::event>>* evs) {
+        for (int i = 0; i < R; ++i) {
+          gs::Desc d1 = rig.desc(s1, i), d2 = rig.desc(s2, i);
+          d1.out = rig.res;
+          d1.ldo = s1.N;
+          d2.x = rig.res;
+          d2.ldx = s1.N;
+          if (cv.reduce == gs::Reduce::Defer) {
+            d2.x = nullptr;
+            d2.xp = rig.scratch;
+            d2.xp_parts = ks;
+            d2.xp_stride = static_cast<size_t>(M) * s1.N;
+            d2.xp_round = true;
+          }
+          std::vector<sycl::event> ev;
+          gs::run(rig.g.q, d1, cv, rig.scratch, rig.ctr, evs ? &ev : nullptr);
+          gs::run(rig.g.q, d2, c2, rig.scratch + (1 << 20), rig.ctr + 4096, evs ? &ev : nullptr);
+          if (evs) evs->push_back({ev.front(), ev.back()});
+        }
+      };
+      if (!gs::check(rig.desc(s1, 0), cv).empty()) continue;
+      t[v] = time_eager(g, reps, enq);
+      time_graph(g, reps, R, enq, t[v]);
+    }
+    std::printf("| %dx%d -> %dx%d | %s | %d | %.2f / %.2f | %.2f / %.2f | %.2f / %.2f |\n", s1.K, s1.N, s2.K, s2.N,
+                gs::describe(c1).c_str(), ks, t[0].ev_med / 1e3, t[0].g_med / 1e3, t[1].ev_med / 1e3, t[1].g_med / 1e3,
+                t[2].ev_med / 1e3, t[2].g_med / 1e3);
     std::fflush(stdout);
   }
   return 0;
