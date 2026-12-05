@@ -24,6 +24,7 @@
 //   wgs: work-group size 128 (default), 512 or 1024 (M <= 2); with 512/1024 pass nwg 32 (or 64) for
 //        one (two) work-groups per Xe-core, 0 = the co-resident maximum
 //   B70_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
+//   B70_TUNE_SHAPES="KxN,..." limits tune to these shapes
 //   B70_XMX=1 runs GEMVs as XMX (bf16 DPAS) tiles for M >= 4 (chain, stats, tune, plan)
 //   B70_L2_AHEAD=n prefetches the next n static-schedule items of every WG to L2 (chain, stats, tune)
 //
@@ -788,7 +789,14 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
   std::vector<std::pair<int, int>> shapes = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 4608}, {2048, 2048},
                                              {2048, 1024}, {2048, 640},  {2048, 256},  {2048, 128},  {512, 2048}};
   Bufs bb = alloc_bufs(g, 1 << 20, 1 << 20, size_t(16) << 22);
+  const char* only = std::getenv("B70_TUNE_SHAPES");  // e.g. "2048x128,2048x6144"
   for (auto [K, N] : shapes) {
+    if (only) {
+      char key[32];
+      std::snprintf(key, sizeof key, "%dx%d", K, N);
+      const std::string list = std::string(",") + only + ",";
+      if (list.find(std::string(",") + key + ",") == std::string::npos) continue;
+    }
     std::vector<const GemvP*> copies;
     for (const SetP& st : rig.c.sets)
       for (const GemvP* gp : {&st.hc1d, &st.hc1u, &st.proj_in, &st.proj_side, &st.proj_out, &st.hc2d, &st.hc2u,
