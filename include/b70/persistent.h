@@ -27,7 +27,10 @@
 // Tasks (phase 1a)
 //   * GEMV: y[M, N] = x[M, K] (bf16 or fp32) @ W[K, N] (fp8 e4m3, per 128x128 block fp32 scales),
 //     y bf16 or fp32. Tiled as BN columns x BK rows; split-K partials go to scratch and the last
-//     arriving tile of a column block reduces them in fixed order (deterministic).
+//     arriving tile of a column block reduces them in fixed order (deterministic). A deferred
+//     split-K GEMV (GemvDesc::defer) skips that fixup: every tile completes on its own, y is never
+//     written, and each consumer of y sums the partial slices in the same order while loading its
+//     input -- bit-identical results, one fewer serial step (atomic + reload + store) per GEMV.
 //   * RMSNorm over rows of D (optionally G groups per token row), bf16 in/out, bf16 gamma.
 //   * Residual add, bf16.
 //   * Nop (scheduling microbenchmarks).
@@ -73,6 +76,12 @@ struct GemvDesc {
   float norm_eps = 1e-6f;
   const uint16_t* residual = nullptr;
   int ldr = 0;
+  // Deferred split-K reduction (no effect when the chosen tile has K / bk == 1). The output is
+  // left as fp32 partials in scratch; finalize() rebinds every later task input that reads `out`
+  // (same row stride, column range inside [0, N), 8-element aligned) to those partials, and keeps
+  // the scratch alive until the last such reader. `out` itself is then NOT written: callers must
+  // not read it on the host. Not combinable with `residual`.
+  bool defer = false;
 };
 
 struct RmsNormDesc {
@@ -96,6 +105,24 @@ struct AddDesc {  // out = a + b (out may alias a)
   int D = 0;  // multiple of 2048
 };
 
+// Operand flags.
+constexpr uint32_t kOpRoundBf16 = 1;  // round the sum of the partial slices to bf16
+constexpr uint32_t kOpScratch = 2;    // ptr is a float offset into scratch until upload()
+// Task flags.
+constexpr uint32_t kTaskDefer = 1;    // Gemv: deferred split-K reduction
+
+// Task input: element (m, c) is at ptr + m * ld + c. Inputs produced by a deferred split-K GEMV
+// have parts > 1: the value is the in-order fp32 sum of the slices ptr + q * pstride (q < parts),
+// rounded to bf16 when the producer's output type was bf16.
+struct Operand {
+  const void* ptr;
+  uint64_t pstride;
+  int32_t ld;
+  uint32_t type;   // DType of the stored elements (F32 for partial slices)
+  uint32_t parts;
+  uint32_t flags;  // kOp*
+};
+
 // Device task record. Internal layout, built by Program.
 struct Task {
   uint32_t op;
@@ -104,16 +131,16 @@ struct Task {
   uint32_t ndeps;
   uint32_t dep[kMaxDeps];
   uint32_t dep_units[kMaxDeps];
-  int32_t M, K, N, bn, bk, ld_in, ld_out, ld_b;  // Add: D in N; RmsNorm: D in N, groups in K
-  uint32_t in_type, out_type, cnt_off, norm_d;  // cnt_off: first split-K column counter
-  float eps, fpad[3];                            // Gemv: eps of the fused input norm
-  const void* in;
-  const void* in_b;     // Add: b; RmsNorm and Gemv with fused norm: gamma
-  const void* res;      // Gemv: fused residual (bf16), row stride ld_b
+  int32_t M, K, N, bn, bk, ld_out;  // Add: D in N; RmsNorm: D in N, groups in K
+  uint32_t out_type, cnt_off, norm_d, flags;  // cnt_off: first split-K column counter; flags kTask*
+  float eps, fpad[3];                          // Gemv: eps of the fused input norm
+  Operand x;              // Gemv x, RmsNorm x, Add a
+  Operand y;              // Add b, Gemv fused residual (ptr == nullptr: none)
+  const uint16_t* gamma;  // RmsNorm, Gemv fused norm
   const uint8_t* w;
   const float* scale;
   void* out;
-  float* partial;       // split-K scratch, ks * M * N floats
+  float* partial;         // split-K scratch, ks * M * N floats
 };
 
 struct DeviceBuffers {

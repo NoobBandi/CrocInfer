@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Persistent megakernel runtime: correctness against a CPU reference and benchmarks.
 //
+//   test_persistent plan [M] [layers] [nwg] [fused] [defer] [show]
+//                                            host only: finalize the chain and print its first tasks
 //   test_persistent info                     device facts, co-resident work-groups per M
 //   test_persistent spin                     cost of one dependency-spin iteration (cap calibration)
 //   test_persistent resident [extra]         all-WG barrier at the queried maximum (and max+extra:
 //                                            expected to time out, bounded)
 //   test_persistent micro                    scheduling microbenchmarks with empty tasks
-//   test_persistent chain [M] [layers] [reps] [nwg] [fused]
+//   test_persistent tune [M] [reps] [nwg] [defer]
+//                                            per-op and persistent time of every GEMV tile of every
+//                                            chain shape (defer=1: split-K without the fixup)
+//   test_persistent chain [M] [layers] [reps] [nwg] [fused] [defer]
 //                                            synthetic Qwen4-35B-A3B dense-op chain (TP=2 shapes):
 //                                            check vs CPU, then time persistent static / dynamic,
 //                                            one kernel per op (eager) and the same in a SYCL graph
-//   test_persistent stats [M] [layers] [reps] [nwg] [fused]
+//   test_persistent stats [M] [layers] [reps] [nwg] [fused] [defer]
 //                                            instrumented persistent run (waits per WG)
 //   fused=1: RMSNorm folded into the following GEMVs and residual adds into the GEMV epilogue
 //            (12 instead of 18 tasks per layer)
+//   defer=1: deferred split-K reduction on every bf16 GEMV without fused residual; checked bit for
+//            bit (h, r) against the same tiles without defer
+//   B70_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
 //
 // All device spins are bounded (spin cap); a timeout is reported and GPU work stops.
 
@@ -311,6 +319,11 @@ constexpr int kSets = 8;  // distinct weight sets, reused cyclically: 8 x ~28 MB
 struct Chain {
   int M, layers;
   bool fused = false;  // RMSNorm folded into the next GEMVs, residual adds into the GEMV epilogue
+  bool defer = false;  // deferred split-K reduction on every bf16 GEMV without fused residual
+  // GEMV tiles: explicit list in GEMV creation order (to rebuild a program with the tiles another
+  // finalize() chose), else per-shape overrides from B70_TILES="KxN=BNxBK,...", else automatic.
+  const std::vector<std::pair<int, int>>* tile_list = nullptr;
+  std::map<std::pair<int, int>, std::pair<int, int>> tile_env;
   ActLayout A;
   std::vector<SetP> sets;
   size_t par_bytes = 0;
@@ -419,6 +432,18 @@ struct Chain {
 
   // Emit the task DAG (18 tasks per layer: 10 GEMV, 4 RMSNorm, 4 residual adds).
   void build(bp::Program& p) const {
+    size_t tile_pos = 0;
+    auto tiles = [&](bp::GemvDesc& d) {
+      if (tile_list) {
+        d.bn = (*tile_list)[tile_pos].first;
+        d.bk = (*tile_list)[tile_pos].second;
+        ++tile_pos;
+      } else if (auto it = tile_env.find({d.K, d.N}); it != tile_env.end()) {
+        d.bn = it->second.first;
+        d.bk = it->second.second;
+      }
+      d.defer = defer && d.out_type == bp::DType::BF16 && d.residual == nullptr;
+    };
     auto ap = [&](size_t off) { return reinterpret_cast<uint16_t*>(act_d + off); };
     auto pp = [&](size_t off) { return reinterpret_cast<const uint16_t*>(par_d + off); };
     auto gv = [&](const GemvP& g, size_t xoff, int ldx, size_t ooff, int ldo, std::initializer_list<int> deps,
@@ -433,6 +458,7 @@ struct Chain {
       d.ldo = ldo;
       d.K = g.K;
       d.N = g.N;
+      tiles(d);
       return p.gemv(d, deps);
     };
     auto norm = [&](size_t xoff, int D, int groups, size_t goff, size_t ooff, std::initializer_list<int> deps) {
@@ -476,6 +502,7 @@ struct Chain {
           d.residual = ap(ooff);
           d.ldr = ldo;
         }
+        tiles(d);
         return p.gemv(d, deps);
       };
       for (int l = 0; l < layers; ++l) {
@@ -536,7 +563,11 @@ struct Chain {
     for (const bp::Task& t : p.tasks()) {
       switch (static_cast<bp::Op>(t.op)) {
         case bp::Op::Gemv: {
-          const uint8_t* xin = tr(t.in);
+          if (t.x.parts != 1 || t.y.parts > 1) {
+            std::printf("reference: needs a program without deferred inputs\n");
+            std::exit(4);
+          }
+          const uint8_t* xin = tr(t.x.ptr);
           const uint8_t* w = tr(t.w);
           const float* sc = reinterpret_cast<const float*>(tr(t.scale));
           uint8_t* out = tr(t.out);
@@ -544,12 +575,12 @@ struct Chain {
           std::vector<std::vector<float>> xs(M, std::vector<float>(K));
           for (int m = 0; m < M; ++m)
             for (int k = 0; k < K; ++k) {
-              const size_t i = static_cast<size_t>(m) * t.ld_in + k;
-              xs[m][k] = t.in_type == 1 ? reinterpret_cast<const float*>(xin)[i]
+              const size_t i = static_cast<size_t>(m) * t.x.ld + k;
+              xs[m][k] = t.x.type == 1 ? reinterpret_cast<const float*>(xin)[i]
                                         : bf16f(reinterpret_cast<const uint16_t*>(xin)[i]);
             }
           if (t.norm_d) {  // fused input RMSNorm
-            const uint16_t* gm = reinterpret_cast<const uint16_t*>(tr(t.in_b));
+            const uint16_t* gm = reinterpret_cast<const uint16_t*>(tr(t.gamma));
             const int nd = static_cast<int>(t.norm_d);
             for (int m = 0; m < M; ++m)
               for (int q0 = 0; q0 < K; q0 += nd) {
@@ -559,7 +590,7 @@ struct Chain {
                 for (int k = q0; k < q0 + nd; ++k) xs[m][k] = bf16f(fbf16(xs[m][k] * inv * bf16f(gm[k])));
               }
           }
-          const uint16_t* res = t.res ? reinterpret_cast<const uint16_t*>(tr(t.res)) : nullptr;
+          const uint16_t* res = t.y.ptr ? reinterpret_cast<const uint16_t*>(tr(t.y.ptr)) : nullptr;
           auto work = [&](int n0, int n1) {
             std::vector<double> acc(static_cast<size_t>(M) * (n1 - n0));
             for (int k = 0; k < K; ++k) {
@@ -577,7 +608,7 @@ struct Chain {
                 const size_t i = static_cast<size_t>(m) * t.ld_out + n;
                 if (res)
                   reinterpret_cast<uint16_t*>(out)[i] =
-                      fbf16(bf16f(fbf16(static_cast<float>(v))) + bf16f(res[static_cast<size_t>(m) * t.ld_b + n]));
+                      fbf16(bf16f(fbf16(static_cast<float>(v))) + bf16f(res[static_cast<size_t>(m) * t.y.ld + n]));
                 else if (t.out_type == 1)
                   reinterpret_cast<float*>(out)[i] = static_cast<float>(v);
                 else
@@ -597,8 +628,8 @@ struct Chain {
           const int D = t.N, G = t.K;
           for (int m = 0; m < M; ++m)
             for (int gi = 0; gi < G; ++gi) {
-              const uint16_t* x = reinterpret_cast<const uint16_t*>(tr(t.in)) + static_cast<size_t>(m) * t.ld_in + gi * D;
-              const uint16_t* gm = reinterpret_cast<const uint16_t*>(tr(t.in_b)) + gi * D;
+              const uint16_t* x = reinterpret_cast<const uint16_t*>(tr(t.x.ptr)) + static_cast<size_t>(m) * t.x.ld + gi * D;
+              const uint16_t* gm = reinterpret_cast<const uint16_t*>(tr(t.gamma)) + gi * D;
               uint16_t* y = reinterpret_cast<uint16_t*>(tr(t.out)) + static_cast<size_t>(m) * t.ld_out + gi * D;
               double ss = 0;
               for (int i = 0; i < D; ++i) ss += static_cast<double>(bf16f(x[i])) * bf16f(x[i]);
@@ -611,8 +642,8 @@ struct Chain {
         }
         case bp::Op::Add: {
           for (int m = 0; m < M; ++m) {
-            const uint16_t* a = reinterpret_cast<const uint16_t*>(tr(t.in)) + static_cast<size_t>(m) * t.ld_in;
-            const uint16_t* b = reinterpret_cast<const uint16_t*>(tr(t.in_b)) + static_cast<size_t>(m) * t.ld_b;
+            const uint16_t* a = reinterpret_cast<const uint16_t*>(tr(t.x.ptr)) + static_cast<size_t>(m) * t.x.ld;
+            const uint16_t* b = reinterpret_cast<const uint16_t*>(tr(t.y.ptr)) + static_cast<size_t>(m) * t.y.ld;
             uint16_t* y = reinterpret_cast<uint16_t*>(tr(t.out)) + static_cast<size_t>(m) * t.ld_out;
             for (int i = 0; i < t.N; ++i) y[i] = fbf16(bf16f(a[i]) + bf16f(b[i]));
           }
@@ -656,10 +687,25 @@ struct ChainRig {
   std::vector<uint8_t> act0;  // initial activations
   std::vector<uint8_t> ref;   // reference result
   std::vector<uint8_t> dev0;  // first device result: every mode must match it bit for bit
-  ChainRig(Gpu& gg, int M, int layers, bool fused) : g(gg) {
+  ChainRig(Gpu& gg, int M, int layers, bool fused, bool defer = false) : g(gg) {
     c.M = M;
     c.layers = layers;
     c.fused = fused;
+    c.defer = defer;
+    if (const char* e = std::getenv("B70_TILES")) {  // "KxN=BNxBK,..."
+      std::string v(e);
+      size_t pos = 0;
+      while (pos < v.size()) {
+        size_t end = v.find(',', pos);
+        if (end == std::string::npos) end = v.size();
+        int K, N, bn, bk;
+        if (std::sscanf(v.substr(pos, end - pos).c_str(), "%dx%d=%dx%d", &K, &N, &bn, &bk) == 4) {
+          c.tile_env[{K, N}] = {bn, bk};
+          std::printf("tile override %dx%d: %dx%d\n", K, N, bn, bk);
+        }
+        pos = end + 1;
+      }
+    }
     c.layout();
     c.fill_host(42);
     act0 = c.act_h;
@@ -672,6 +718,9 @@ struct ChainRig {
   // (bit exact after 1 layer, ~1e-3 after 4, ~1e-2 after 12), so the CPU tolerance only applies up
   // to 4 layers (which covers both layer kinds). Deeper chains rely on the bit-exact agreement of
   // all device modes (deterministic split-K order), which a synchronisation bug would break.
+  // With deferred split-K the outputs of deferred GEMVs (hs, s, ...) are never stored, so only h
+  // and r are compared; the reference and the first device result then come from the same program
+  // without defer (same tiles), and the deferred modes must match it bit for bit.
   bool check(const char* what) {
     std::vector<uint8_t> got(c.A.total);
     g.q.memcpy(got.data(), c.act_d, got.size()).wait();
@@ -685,8 +734,10 @@ struct ChainRig {
     };
     std::printf("  check %s:\n", what);
     bool ok = bf(c.A.h, M * 2048, "h");
-    ok = bf(c.A.hs, M * 8192, "hs") && ok;
-    ok = bf(c.A.s, M * 1024, "s") && ok;
+    if (!c.defer) {
+      ok = bf(c.A.hs, M * 8192, "hs") && ok;
+      ok = bf(c.A.s, M * 1024, "s") && ok;
+    }
     Cmp r = compare_f32(reinterpret_cast<const float*>(got.data() + c.A.r), reinterpret_cast<const float*>(ref.data() + c.A.r),
                         M * 256);
     std::printf("    %-3s rel_l2 %.2e  max|err|/rms %.2e%s\n", "r", r.rel_l2, r.max_rel,
@@ -695,6 +746,10 @@ struct ChainRig {
     bool same = true;
     if (dev0.empty()) {
       dev0 = got;
+    } else if (c.defer) {
+      same = std::memcmp(dev0.data() + c.A.h, got.data() + c.A.h, M * 2048 * 2) == 0 &&
+             std::memcmp(dev0.data() + c.A.r, got.data() + c.A.r, M * 256 * 4) == 0;
+      std::printf("    h and r bit-identical to the program without defer: %s\n", same ? "yes" : "NO");
     } else {
       same = std::memcmp(dev0.data(), got.data(), got.size()) == 0;
       std::printf("    bit-identical to the first device mode: %s\n", same ? "yes" : "NO");
@@ -707,7 +762,7 @@ struct ChainRig {
 
 // Per-op GEMV kernel time for every valid tile of every chain shape (weights rotate through all
 // copies of the shape in the 8 weight sets, so reads come from DRAM).
-int cmd_tune(Gpu& g, int M, int reps, int nwg_req) {
+int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
   ChainRig rig(g, M, 1, false);
   const int nwg = nwg_req > 0 ? std::min(nwg_req, bp::max_resident_wgs(g.q, M, false)) : bp::max_resident_wgs(g.q, M, false);
   std::vector<std::pair<int, int>> shapes = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 4608}, {2048, 2048},
@@ -741,6 +796,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req) {
           d.N = N;
           d.bn = bn;
           d.bk = bk;
+          d.defer = defer;  // no consumer here: the time without any split-K fixup
           // chained (each GEMV waits for the previous one), as in a real step
           prev = prev < 0 ? p.gemv(d) : p.gemv(d, {prev});
         }
@@ -782,18 +838,43 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req) {
   return 0;
 }
 
-int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, bool fused) {
+int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, bool fused, bool defer) {
   const int nmax_s = bp::max_resident_wgs(g.q, M, false);
   const int nmax_d = bp::max_resident_wgs(g.q, M, true);
   const int nwg = nwg_req > 0 ? std::min(nwg_req, std::min(nmax_s, nmax_d)) : std::min(nmax_s, nmax_d);
-  ChainRig rig(g, M, layers, fused);
-  bp::Program p(M);
-  rig.c.build(p);
-  p.finalize(nwg);
+  ChainRig rig(g, M, layers, fused, defer);
+  // Deferred: by default the GEMV tiles are the ones chosen without defer, so the difference to a
+  // defer=0 run is the split-K fixup alone (B70_DEFER_OWN_TILES=1: the defer cost model chooses).
+  // The same tiles without defer then give the CPU reference and the golden device result.
+  auto tiles_of = [](const bp::Program& q) {
+    std::vector<std::pair<int, int>> v;
+    for (const bp::Task& t : q.tasks())
+      if (t.op == static_cast<uint32_t>(bp::Op::Gemv)) v.push_back({t.bn, t.bk});
+    return v;
+  };
+  auto make = [&](bool df, const std::vector<std::pair<int, int>>* tl) {
+    rig.c.defer = df;
+    rig.c.tile_list = tl;
+    bp::Program q(M);
+    rig.c.build(q);
+    q.finalize(nwg);
+    rig.c.tile_list = nullptr;
+    rig.c.defer = defer;
+    return q;
+  };
+  bp::Program p = make(false, nullptr);
+  bp::Program pref = p;
+  if (defer) {
+    const char* own = std::getenv("B70_DEFER_OWN_TILES");
+    std::vector<std::pair<int, int>> tl = tiles_of(p);
+    p = (own && std::atoi(own)) ? make(true, nullptr) : make(true, &tl);
+    tl = tiles_of(p);
+    pref = make(false, &tl);
+  }
   const double wbytes = static_cast<double>(p.weight_bytes());
-  std::printf("chain%s: M=%d, %d layers, %zu tasks, %zu items, %d WGs (max co-resident %d), weights %.1f MB/step, "
+  std::printf("chain%s%s: M=%d, %d layers, %zu tasks, %zu items, %d WGs (max co-resident %d), weights %.1f MB/step, "
               "floor at 585 GB/s %.1f us\n",
-              fused ? " (fused norm/residual)" : "", M, layers, p.num_tasks(), p.num_items(), nwg, nmax_s, wbytes / 1e6,
+              fused ? " (fused norm/residual)" : "", defer ? " (deferred split-K)" : "", M, layers, p.num_tasks(), p.num_items(), nwg, nmax_s, wbytes / 1e6,
               wbytes / 585e3);
   {
     std::map<std::string, int> seen;
@@ -819,9 +900,20 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   // reference
   auto t0 = std::chrono::steady_clock::now();
   rig.c.act_h = rig.act0;
-  rig.c.reference(p);
+  rig.c.reference(defer ? pref : p);
   rig.ref = rig.c.act_h;
   std::printf("CPU reference: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  if (defer && !stats_only) {
+    Bufs rb = alloc_bufs(g, pref.plan_bytes(), pref.state_bytes(), pref.scratch_bytes());
+    pref.upload(g.q, rb.b.plan, rb.b.scratch);
+    g.q.memset(rb.b.state, 0, pref.state_bytes()).wait();
+    rig.reset_act();
+    bp::LaunchOptions o;
+    o.spin_cap = kSpinCap;
+    bp::run_persistent(g.q, pref, rb.b, 1, o).wait();
+    if (!check_ctl(g.q, rb.b.state, "reference program")) return 2;
+    if (!rig.check("persistent static, program without defer")) return 1;
+  }
 
   uint32_t ep_s = 0, ep_d = 0;
   bp::LaunchOptions os, od;
@@ -1006,9 +1098,45 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
 
 }  // namespace
 
+// Host only (no device is opened): finalize the chain program and print its tasks, to check tile
+// choice and deferred-input binding without a GPU.
+int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show) {
+  Chain c;
+  c.M = M;
+  c.layers = layers;
+  c.fused = fused;
+  c.defer = defer;
+  c.layout();
+  c.act_d = reinterpret_cast<char*>(uintptr_t(1) << 40);  // fake device addresses, never dereferenced
+  c.par_d = reinterpret_cast<char*>(uintptr_t(1) << 41);
+  bp::Program p(M);
+  c.build(p);
+  p.finalize(nwg);
+  int deferred = 0, bound = 0;
+  for (size_t i = 0; i < p.num_tasks(); ++i) {
+    const bp::Task& t = p.tasks()[i];
+    deferred += (t.flags & bp::kTaskDefer) && t.K / t.bk > 1;
+    bound += (t.x.parts > 1) + (t.y.parts > 1);
+    if (static_cast<int>(i) < show) std::printf("  %s\n", p.describe_task(static_cast<int>(i)).c_str());
+  }
+  std::printf("M=%d %d layers nwg %d%s%s: %zu tasks, %zu items, %d deferred GEMVs, %d inputs bound to partials, "
+              "plan %zu B, state %zu B, scratch %zu B\n",
+              M, layers, nwg, fused ? " fused" : "", defer ? " defer" : "", p.num_tasks(), p.num_items(), deferred, bound,
+              p.plan_bytes(), p.state_bytes(), p.scratch_bytes());
+  return 0;
+}
+
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "info";
   auto arg = [&](int i, int def) { return argc > i ? std::atoi(argv[i]) : def; };
+  if (cmd == "plan") {
+    try {
+      return cmd_plan(arg(2, 1), arg(3, 40), arg(4, 128), arg(5, 0) != 0, arg(6, 0) != 0, arg(7, 40));
+    } catch (const std::exception& e) {
+      std::printf("exception: %s\n", e.what());
+      return 5;
+    }
+  }
   try {
     Gpu g;
     if (cmd != "info") warmup(g.q);
@@ -1016,9 +1144,11 @@ int main(int argc, char** argv) {
     if (cmd == "spin") return cmd_spin(g);
     if (cmd == "resident") return cmd_resident(g, arg(2, 0));
     if (cmd == "micro") return cmd_micro(g);
-    if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0));
-    if (cmd == "chain") return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0) != 0);
-    if (cmd == "stats") return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0) != 0);
+    if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0), arg(5, 0) != 0);
+    if (cmd == "chain")
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0) != 0, arg(7, 0) != 0);
+    if (cmd == "stats")
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0) != 0, arg(7, 0) != 0);
     std::printf("unknown command %s\n", cmd.c_str());
     return 1;
   } catch (const std::exception& e) {

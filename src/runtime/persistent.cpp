@@ -75,6 +75,38 @@ inline uint32_t float_to_bf16(float f) {
 inline uint32_t pack_bf16x2(float lo, float hi) { return float_to_bf16(lo) | (float_to_bf16(hi) << 16); }
 
 inline const sycl::uint4& ld16(const void* p) { return *reinterpret_cast<const sycl::uint4*>(p); }
+inline float round_bf16(float v) { return bf16_to_float(static_cast<uint16_t>(float_to_bf16(v))); }
+
+// Element i (= m * ld + column) of a task input. Partial slices are summed in slice order from 0,
+// exactly as the split-K fixup does, so a deferred input is bit-identical to the stored output.
+inline float op_load(const Operand& o, size_t i) {
+  if (o.parts > 1) {
+    const float* p = static_cast<const float*>(o.ptr) + i;
+    float s = 0.f;
+#pragma unroll 4
+    for (uint32_t q = 0; q < o.parts; ++q) s += p[q * o.pstride];
+    return (o.flags & kOpRoundBf16) ? round_bf16(s) : s;
+  }
+  if (o.type == static_cast<uint32_t>(DType::F32)) return static_cast<const float*>(o.ptr)[i];
+  return bf16_to_float(static_cast<const uint16_t*>(o.ptr)[i]);
+}
+
+// Elements i .. i + 7 (i a multiple of 8, rows 16 B aligned) of a bf16-valued input (bf16, or
+// partial slices of a bf16 producer), packed as bf16 pairs like the stored data.
+inline sycl::uint4 op_load8_bf16(const Operand& o, size_t i) {
+  if (o.parts > 1) {
+    const float* p = static_cast<const float*>(o.ptr) + i;
+    sycl::float4 a(0.f), b(0.f);
+#pragma unroll 4
+    for (uint32_t q = 0; q < o.parts; ++q) {
+      a += *reinterpret_cast<const sycl::float4*>(p + q * o.pstride);
+      b += *reinterpret_cast<const sycl::float4*>(p + q * o.pstride + 4);
+    }
+    return sycl::uint4(pack_bf16x2(a[0], a[1]), pack_bf16x2(a[2], a[3]), pack_bf16x2(b[0], b[1]),
+                       pack_bf16x2(b[2], b[3]));
+  }
+  return ld16(static_cast<const uint16_t*>(o.ptr) + i);
+}
 
 // Fences as raw LSC instructions. sycl::atomic_fence(device) also emits an SLM fence and an
 // atomic with release/acq_rel order adds one more fence before the RMW; the hot path uses:
@@ -156,9 +188,8 @@ inline bool spin_task(const sycl::sub_group& sg, const uint32_t* sub, uint32_t u
 
 inline void store_out(const Task& t, int m, int n, float v) {
   const size_t i = static_cast<size_t>(m) * t.ld_out + n;
-  if (t.res != nullptr) {  // fused residual add, numerics of gemv -> bf16 -> add -> bf16
-    v = bf16_to_float(static_cast<uint16_t>(float_to_bf16(v))) +
-        bf16_to_float(static_cast<const uint16_t*>(t.res)[static_cast<size_t>(m) * t.ld_b + n]);
+  if (t.y.ptr != nullptr) {  // fused residual add, numerics of gemv -> bf16 -> add -> bf16
+    v = round_bf16(v) + op_load(t.y, static_cast<size_t>(m) * t.y.ld + n);
     static_cast<uint16_t*>(t.out)[i] = static_cast<uint16_t>(float_to_bf16(v));
   } else if (t.out_type == static_cast<uint32_t>(DType::F32))
     static_cast<float*>(t.out)[i] = v;
@@ -233,7 +264,6 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
   const int n0 = g.nbi * BN;
   const int sN = N >> 7;
   const bool split = g.ks > 1;
-  const bool in_f32 = t.in_type == static_cast<uint32_t>(DType::F32);
   const int nd = static_cast<int>(t.norm_d);
   const bool has_norm = nd != 0;
   constexpr int NPRE = kNPre(M);
@@ -260,7 +290,7 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
         const int q = c * 8 / nd;
 #pragma unroll
         for (int mm = 0; mm < MB; ++mm) {
-          const sycl::uint4 v = ld16(static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m0 + mm) * t.ld_in + c * 8);
+          const sycl::uint4 v = op_load8_bf16(t.x, static_cast<size_t>(m0 + mm) * t.x.ld + c * 8);
           float a = 0.f;
 #pragma unroll
           for (int i = 0; i < 4; ++i) a += bf16_lo(v[i]) * bf16_lo(v[i]) + bf16_hi(v[i]) * bf16_hi(v[i]);
@@ -287,18 +317,15 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
       }
       sycl::group_barrier(grp);
     }
-    for (int e = lid; e < ncb * MB * BK; e += kWg) {
-      const int kk = e % BK, rest = e / BK, mm = rest % MB, cb = rest / MB;
+    // xs[cb][mm][kk]: x loaded (and normalised) once per element, one scaled copy per block.
+    for (int e = lid; e < MB * BK; e += kWg) {
+      const int kk = e % BK, mm = e / BK;
       const int k = g.ksi * BK + kk;
-      const size_t xi = static_cast<size_t>(m0 + mm) * t.ld_in + k;
-      float xv = (B70_DBG_SKIP & 2) ? 0.5f * kk
-                 : in_f32 ? static_cast<const float*>(t.in)[xi]
-                          : bf16_to_float(static_cast<const uint16_t*>(t.in)[xi]);
-      if (has_norm) {
-        const float gm = bf16_to_float(static_cast<const uint16_t*>(t.in_b)[k]);
-        xv = bf16_to_float(static_cast<uint16_t>(float_to_bf16(xv * invs[mm * 4 + k / nd] * gm)));
-      }
-      slm[e] = (B70_DBG_SKIP & 2) ? xv : xv * t.scale[static_cast<size_t>(k >> 7) * sN + (n0 >> 7) + cb] * 256.0f;
+      float xv = (B70_DBG_SKIP & 2) ? 0.5f * kk : op_load(t.x, static_cast<size_t>(m0 + mm) * t.x.ld + k);
+      if (has_norm) xv = round_bf16(xv * invs[mm * 4 + k / nd] * bf16_to_float(t.gamma[k]));
+      const float* srow = t.scale + static_cast<size_t>(k >> 7) * sN + (n0 >> 7);
+      for (int cb = 0; cb < ncb; ++cb)
+        slm[(cb * MB + mm) * BK + kk] = (B70_DBG_SKIP & 2) ? xv : xv * srow[cb] * 256.0f;
     }
     sycl::group_barrier(grp);
 
@@ -381,7 +408,8 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
         store_out(t, m, n, s);
     }
   }
-  if (!split || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
+  // Without split-K, or deferred (consumers sum the partials), the tile is a done unit by itself.
+  if (!split || (t.flags & kTaskDefer) || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
 
   // Split-K: the last tile of this column block to arrive sums the partials in slice order.
   release_lanes();
@@ -413,8 +441,8 @@ inline bool rmsnorm_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t til
   const int lid = static_cast<int>(it.get_local_id(0));
   const int D = t.N, G = t.K;
   const int m = static_cast<int>(tile) / G, gi = static_cast<int>(tile) % G;
-  const uint16_t* x = static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m) * t.ld_in + gi * D;
-  const uint16_t* gam = static_cast<const uint16_t*>(t.in_b) + gi * D;
+  const size_t x0 = static_cast<size_t>(m) * t.x.ld + gi * D;
+  const uint16_t* gam = t.gamma + gi * D;
   uint16_t* y = static_cast<uint16_t*>(t.out) + static_cast<size_t>(m) * t.ld_out + gi * D;
   const int nch = D / (kWg * 8);
   sycl::uint4 v[kMaxChunks];
@@ -422,7 +450,7 @@ inline bool rmsnorm_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t til
 #pragma unroll
   for (int c = 0; c < kMaxChunks; ++c) {
     if (c < nch) {
-      v[c] = ld16(x + (c * kWg + lid) * 8);
+      v[c] = op_load8_bf16(t.x, x0 + (c * kWg + lid) * 8);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const float a = bf16_lo(v[c][i]), b = bf16_hi(v[c][i]);
@@ -453,10 +481,10 @@ inline bool add_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile) {
   const int tpr = t.N / 2048;
   const int m = static_cast<int>(tile) / tpr, part = static_cast<int>(tile) % tpr;
   const int off = part * 2048 + lid * 16;
-  const uint16_t* a = static_cast<const uint16_t*>(t.in) + static_cast<size_t>(m) * t.ld_in + off;
-  const uint16_t* b = static_cast<const uint16_t*>(t.in_b) + static_cast<size_t>(m) * t.ld_b + off;
+  const size_t ai = static_cast<size_t>(m) * t.x.ld + off, bi = static_cast<size_t>(m) * t.y.ld + off;
   uint16_t* y = static_cast<uint16_t*>(t.out) + static_cast<size_t>(m) * t.ld_out + off;
-  const sycl::uint4 a0 = ld16(a), a1 = ld16(a + 8), b0 = ld16(b), b1 = ld16(b + 8);
+  const sycl::uint4 a0 = op_load8_bf16(t.x, ai), a1 = op_load8_bf16(t.x, ai + 8);
+  const sycl::uint4 b0 = op_load8_bf16(t.y, bi), b1 = op_load8_bf16(t.y, bi + 8);
   sycl::uint4 o0, o1;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -703,6 +731,17 @@ size_t align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 // ---- Program -------------------------------------------------------------------------------
 
+namespace {
+Operand plain_operand(const void* p, int ld, DType type) {
+  Operand o{};
+  o.ptr = p;
+  o.ld = ld;
+  o.type = static_cast<uint32_t>(type);
+  o.parts = 1;
+  return o;
+}
+}  // namespace
+
 Program::Program(int M) : M_(M) {
   if (!(M >= 1 && M <= 4) && M != 8) throw std::runtime_error("persistent: M must be 1..4 or 8");
 }
@@ -729,11 +768,9 @@ int Program::gemv(const GemvDesc& d, std::initializer_list<int> deps) {
   t.N = d.N;
   t.bn = d.bn;
   t.bk = d.bk;
-  t.ld_in = d.ldx ? d.ldx : d.K;
   t.ld_out = d.ldo ? d.ldo : d.N;
-  t.in_type = static_cast<uint32_t>(d.x_type);
   t.out_type = static_cast<uint32_t>(d.out_type);
-  t.in = d.x;
+  t.x = plain_operand(d.x, d.ldx ? d.ldx : d.K, d.x_type);
   t.w = d.w;
   t.scale = d.scale;
   t.out = d.out;
@@ -742,15 +779,16 @@ int Program::gemv(const GemvDesc& d, std::initializer_list<int> deps) {
   if (d.norm_gamma) {
     if (d.x_type != DType::BF16 || d.norm_d <= 0 || d.norm_d % 1024 || d.K % d.norm_d || d.K / d.norm_d > 4)
       throw std::runtime_error("persistent: gemv fused norm needs bf16 x, norm_d % 1024 == 0, K / norm_d <= 4");
-    t.in_b = d.norm_gamma;
+    t.gamma = d.norm_gamma;
     t.norm_d = static_cast<uint32_t>(d.norm_d);
     t.eps = d.norm_eps;
   }
   if (d.residual) {
     if (d.out_type != DType::BF16) throw std::runtime_error("persistent: gemv fused residual needs bf16 out");
-    t.res = d.residual;
-    t.ld_b = d.ldr ? d.ldr : d.N;
+    if (d.defer) throw std::runtime_error("persistent: gemv defer cannot be combined with a fused residual");
+    t.y = plain_operand(d.residual, d.ldr ? d.ldr : d.N, DType::BF16);
   }
+  if (d.defer) t.flags |= kTaskDefer;
   return add_task(t, deps);
 }
 
@@ -759,10 +797,9 @@ int Program::rmsnorm(const RmsNormDesc& d, std::initializer_list<int> deps) {
   t.op = static_cast<uint32_t>(Op::RmsNorm);
   t.N = d.D;
   t.K = d.groups;
-  t.ld_in = d.ldx ? d.ldx : d.D * d.groups;
   t.ld_out = d.ldo ? d.ldo : d.D * d.groups;
-  t.in = d.x;
-  t.in_b = d.gamma;
+  t.x = plain_operand(d.x, d.ldx ? d.ldx : d.D * d.groups, DType::BF16);
+  t.gamma = d.gamma;
   t.out = d.out;
   t.eps = d.eps;
   if (d.D % (kWg * 8) || d.D > 4096 || d.groups < 1) throw std::runtime_error("persistent: rmsnorm D");
@@ -773,11 +810,9 @@ int Program::add(const AddDesc& d, std::initializer_list<int> deps) {
   Task t{};
   t.op = static_cast<uint32_t>(Op::Add);
   t.N = d.D;
-  t.ld_in = d.lda ? d.lda : d.D;
-  t.ld_b = d.ldb ? d.ldb : d.D;
   t.ld_out = d.ldo ? d.ldo : d.D;
-  t.in = d.a;
-  t.in_b = d.b;
+  t.x = plain_operand(d.a, d.lda ? d.lda : d.D, DType::BF16);
+  t.y = plain_operand(d.b, d.ldb ? d.ldb : d.D, DType::BF16);
   t.out = d.out;
   if (d.D % 2048) throw std::runtime_error("persistent: add D must be a multiple of 2048");
   return add_task(t, deps);
@@ -801,13 +836,19 @@ bool gemv_tile_ok(int K, int N, int bn, int bk) {
 
 // Rough cost model (ns) to pick a GEMV tile for nwg work-groups: waves of tiles, each paying a
 // fixed latency plus its bytes at the per-WG share of DRAM bandwidth, plus the split-K fixup.
-double gemv_cost(int M, int K, int N, int bn, int bk, int nwg) {
+// A deferred split-K GEMV has no fixup; instead each consumer load sums ks fp32 slices from L2,
+// charged B70_DEFER_PART_NS per slice (a guess until measured; tile overrides bypass the model).
+#ifndef B70_DEFER_PART_NS
+#define B70_DEFER_PART_NS 60.0
+#endif
+double gemv_cost(int M, int K, int N, int bn, int bk, int nwg, bool defer) {
   const double tiles = static_cast<double>(N / bn) * (K / bk);
   const double waves = std::ceil(tiles / nwg);
   const double bw_wg = 585.0 / std::min<double>(nwg, tiles);  // bytes per ns per WG
   const double t_tile = 700.0 + static_cast<double>(bn) * bk / bw_wg + 40.0 * (bk / (kWg / (bn / 16)) / 8);
   const int ks = K / bk;
-  const double fix = ks > 1 ? 900.0 + ks * (bn * 4.0 * M) / 64.0 : 0.0;
+  double fix = 0.0;
+  if (ks > 1) fix = defer ? B70_DEFER_PART_NS * ks : 900.0 + ks * (bn * 4.0 * M) / 64.0;
   return waves * t_tile + fix;
 }
 }  // namespace
@@ -819,11 +860,63 @@ void Program::finalize(int nwg, size_t scratch_floats) {
   scratch_floats_ = scratch_floats;
   ncnt_ = 0;
   const int T = static_cast<int>(tasks_.size());
-  // ancestors, for the scratch reuse check
+  // ancestors, for the scratch reuse and deferred-input checks
   const int words = (T + 63) / 64;
   std::vector<uint64_t> anc(static_cast<size_t>(T) * words, 0);
-  struct Region { int task; size_t lo, hi; };
+  auto is_anc = [&](int i, int j) { return ((anc[static_cast<size_t>(i) * words + j / 64] >> (j % 64)) & 1) != 0; };
+  // Split-K scratch regions in a ring. A region dies when a later region overlaps it; that later
+  // task must be ordered (by the DAG) after the region's producer and after every task that reads
+  // the region as a deferred input.
+  struct Region { int task; size_t lo, hi; bool dead; std::vector<int> readers; };
   std::vector<Region> regions;
+  std::vector<int> region_of(T, -1);
+  // Outputs written so far, in program order (element (m, c) at base + (m * ld + c) * esize).
+  struct Write { int task; uintptr_t base; int ld, cols, esize; };
+  std::vector<Write> writes;
+  auto esize_of = [](uint32_t type) { return type == static_cast<uint32_t>(DType::F32) ? 4 : 2; };
+  // Bind input `o` (cols per row) of task i: if its latest writer is a deferred split-K GEMV,
+  // point it at that GEMV's partial slices.
+  auto bind = [&](int i, Operand& o, int cols) {
+    if (o.ptr == nullptr) return;
+    const int es = esize_of(o.type);
+    const uintptr_t rb = reinterpret_cast<uintptr_t>(o.ptr);
+    const uintptr_t re = rb + (static_cast<size_t>(M_ - 1) * o.ld + cols) * es;
+    bool partial_regular = false;  // a newer regular writer covers part of the range
+    for (size_t k = writes.size(); k-- > 0;) {
+      const Write& w = writes[k];
+      const uintptr_t we = w.base + (static_cast<size_t>(M_ - 1) * w.ld + w.cols) * w.esize;
+      if (!(rb < we && w.base < re)) continue;
+      const bool contained = w.ld == o.ld && w.esize == es && rb >= w.base && (rb - w.base) % es == 0 &&
+                             (rb - w.base) / es + cols <= static_cast<uintptr_t>(w.cols);
+      const Task& pt = tasks_[w.task];
+      const bool deferred = region_of[w.task] >= 0 && (pt.flags & kTaskDefer) != 0;
+      if (!deferred) {
+        if (contained) return;  // real data
+        partial_regular = true;
+        continue;
+      }
+      if (!contained || partial_regular)
+        throw std::runtime_error("persistent: " + describe_task(i) + " reads part of the deferred output of " +
+                                 describe_task(w.task) + " (needs the same row stride and a column range inside it)");
+      if (!is_anc(i, w.task))
+        throw std::runtime_error("persistent: " + describe_task(i) + " reads the deferred output of " +
+                                 describe_task(w.task) + " without depending on it");
+      Region& r = regions[region_of[w.task]];
+      if (r.dead)
+        throw std::runtime_error("persistent: deferred partials of " + describe_task(w.task) +
+                                 " overwritten before " + describe_task(i) + " reads them (grow the ring)");
+      const size_t off = (rb - w.base) / es;
+      if (off % 8) throw std::runtime_error("persistent: deferred input of " + describe_task(i) + " not 8-aligned");
+      o.ptr = reinterpret_cast<const void*>(r.lo + off);  // scratch offset until upload()
+      o.ld = pt.N;
+      o.pstride = static_cast<uint64_t>(M_) * pt.N;
+      o.parts = static_cast<uint32_t>(pt.K / pt.bk);
+      o.flags = kOpScratch | (pt.out_type == static_cast<uint32_t>(DType::BF16) ? kOpRoundBf16 : 0u);
+      o.type = static_cast<uint32_t>(DType::F32);
+      if (r.readers.empty() || r.readers.back() != i) r.readers.push_back(i);
+      return;
+    }
+  };
   size_t cursor = 0;
   for (int i = 0; i < T; ++i) {
     Task& t = tasks_[i];
@@ -833,13 +926,26 @@ void Program::finalize(int nwg, size_t scratch_floats) {
       anc[static_cast<size_t>(i) * words + dj / 64] |= uint64_t(1) << (dj % 64);
     }
     switch (static_cast<Op>(t.op)) {
+      case Op::Gemv:
+        bind(i, t.x, t.K);
+        bind(i, t.y, t.N);
+        break;
+      case Op::RmsNorm: bind(i, t.x, t.N * t.K); break;
+      case Op::Add:
+        bind(i, t.x, t.N);
+        bind(i, t.y, t.N);
+        break;
+      default: break;
+    }
+    switch (static_cast<Op>(t.op)) {
       case Op::Gemv: {
+        const bool defer = (t.flags & kTaskDefer) != 0;
         if (t.bn == 0 || t.bk == 0) {
           double best = 1e30;
           for (int bn : {128, 256, 512, 1024})
             for (int bk = 64; bk <= t.K; bk += 64)
               if (gemv_tile_ok(t.K, t.N, bn, bk)) {
-                const double c = gemv_cost(M_, t.K, t.N, bn, bk, nwg);
+                const double c = gemv_cost(M_, t.K, t.N, bn, bk, nwg, defer);
                 if (c < best) {
                   best = c;
                   t.bn = bn;
@@ -853,36 +959,46 @@ void Program::finalize(int nwg, size_t scratch_floats) {
         const int nb = t.N / t.bn, ks = t.K / t.bk;
         t.ntiles = static_cast<uint32_t>(nb * ks);
         if (ks > 1) {
-          t.units = static_cast<uint32_t>(nb);
-          t.cnt_off = ncnt_;
-          ncnt_ += static_cast<uint32_t>(nb);
+          if (defer) {
+            t.units = t.ntiles;  // every tile completes on its own
+          } else {
+            t.units = static_cast<uint32_t>(nb);
+            t.cnt_off = ncnt_;
+            ncnt_ += static_cast<uint32_t>(nb);
+          }
           const size_t need = align_up(static_cast<size_t>(ks) * M_ * t.N, 64);
           if (need > scratch_floats) throw std::runtime_error("persistent: scratch ring too small");
           if (cursor + need > scratch_floats) cursor = 0;
           const size_t lo = cursor, hi = cursor + need;
-          for (const Region& r : regions)
-            if (r.lo < hi && lo < r.hi) {
-              const bool ordered = (anc[static_cast<size_t>(i) * words + r.task / 64] >> (r.task % 64)) & 1;
+          for (Region& r : regions)
+            if (!r.dead && r.lo < hi && lo < r.hi) {
+              bool ordered = is_anc(i, r.task);
+              for (int rd : r.readers) ordered = ordered && is_anc(i, rd);
               if (!ordered)
                 throw std::runtime_error("persistent: scratch ring reuse not ordered by the DAG at " + describe_task(i) +
                                          " (grow the ring)");
+              r.dead = true;
             }
-          regions.push_back({i, lo, hi});
+          region_of[i] = static_cast<int>(regions.size());
+          regions.push_back({i, lo, hi, false, {}});
           t.partial = reinterpret_cast<float*>(lo);  // offset until upload()
           cursor = hi;
         } else {
           t.units = t.ntiles;
           t.partial = nullptr;
         }
+        writes.push_back({i, reinterpret_cast<uintptr_t>(t.out), t.ld_out, t.N, esize_of(t.out_type)});
         break;
       }
       case Op::RmsNorm:
         t.ntiles = static_cast<uint32_t>(M_ * t.K);
         t.units = t.ntiles;
+        writes.push_back({i, reinterpret_cast<uintptr_t>(t.out), t.ld_out, t.N * t.K, 2});
         break;
       case Op::Add:
         t.ntiles = static_cast<uint32_t>(M_ * (t.N / 2048));
         t.units = t.ntiles;
+        writes.push_back({i, reinterpret_cast<uintptr_t>(t.out), t.ld_out, t.N, 2});
         break;
       default:
         if (t.ntiles < 1) throw std::runtime_error("persistent: nop needs tiles");
@@ -940,9 +1056,15 @@ void Program::upload(sycl::queue& q, void* plan_dev, float* scratch_dev) {
   if (!finalized_) throw std::runtime_error("persistent: upload before finalize");
   std::vector<uint8_t> blob(plan_bytes(), 0);
   std::vector<Task> dev_tasks = tasks_;
-  for (Task& t : dev_tasks)
+  for (Task& t : dev_tasks) {
     if (t.op == static_cast<uint32_t>(Op::Gemv) && t.K / t.bk > 1)
       t.partial = scratch_dev + reinterpret_cast<size_t>(t.partial);
+    for (Operand* o : {&t.x, &t.y})
+      if (o->flags & kOpScratch) {
+        o->ptr = scratch_dev + reinterpret_cast<size_t>(o->ptr);
+        o->flags &= ~kOpScratch;
+      }
+  }
   std::memcpy(blob.data(), dev_tasks.data(), dev_tasks.size() * sizeof(Task));
   std::memcpy(blob.data() + off_items(), items_.data(), items_.size() * 4);
   std::memcpy(blob.data() + off_sched_off(), sched_off_.data(), sched_off_.size() * 4);
@@ -960,16 +1082,21 @@ uint64_t Program::weight_bytes() const {
 
 std::string Program::describe_task(int i) const {
   const Task& t = tasks_[i];
-  char buf[160];
+  char buf[200];
   switch (static_cast<Op>(t.op)) {
     case Op::Gemv:
-      std::snprintf(buf, sizeof buf, "#%d gemv K=%d N=%d tile %dx%d tiles=%u", i, t.K, t.N, t.bn, t.bk, t.ntiles);
+      std::snprintf(buf, sizeof buf, "#%d gemv K=%d N=%d tile %dx%d tiles=%u%s", i, t.K, t.N, t.bn, t.bk, t.ntiles,
+                    (t.flags & kTaskDefer) && t.bk && t.K / t.bk > 1 ? " deferred" : "");
       break;
     case Op::RmsNorm: std::snprintf(buf, sizeof buf, "#%d rmsnorm D=%d groups=%d", i, t.N, t.K); break;
     case Op::Add: std::snprintf(buf, sizeof buf, "#%d add D=%d", i, t.N); break;
     default: std::snprintf(buf, sizeof buf, "#%d nop tiles=%u", i, t.ntiles); break;
   }
-  return buf;
+  std::string r = buf;
+  if (t.x.parts > 1) r += " [x: sum of " + std::to_string(t.x.parts) + " partials]";
+  if (t.y.parts > 1) r += " [" + std::string(t.op == static_cast<uint32_t>(Op::Add) ? "b" : "residual") + ": sum of " +
+                          std::to_string(t.y.parts) + " partials]";
+  return r;
 }
 
 // ---- launches ------------------------------------------------------------------------------
