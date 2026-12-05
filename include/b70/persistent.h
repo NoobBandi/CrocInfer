@@ -84,6 +84,14 @@ struct GemvDesc {
   // the scratch alive until the last such reader. `out` itself is then NOT written: callers must
   // not read it on the host. Not combinable with `residual`.
   bool defer = false;
+  // Deferred input norm (requires norm_gamma; SIMT tiles only): instead of normalising x before
+  // the GEMV, a tile computes sum_k (x_k * gamma_k) W_k over its K slice together with the slice's
+  // sum of x^2, and 1/rms (per token row and norm group) multiplies the slice results where the
+  // split-K partials are summed (fixup, or the consumer of a deferred GEMV). A tile then needs only
+  // its own K slice of x, not the whole vector. Numerics: x * gamma is not rounded to bf16 and
+  // 1/rms is applied to fp32 sums, so results differ from norm_gamma alone at rounding level.
+  // Tiles are chosen with norm_d % bk == 0 (every slice inside one norm group).
+  bool norm_defer = false;
 };
 
 struct RmsNormDesc {
@@ -104,19 +112,25 @@ struct AddDesc {  // out = a + b (out may alias a)
   int ldb = 0;
   uint16_t* out = nullptr;
   int ldo = 0;
-  int D = 0;  // multiple of 2048
+  int D = 0;     // multiple of the tile width
+  int tile = 0;  // columns per tile (per token row): 256, 512, 1024 or 2048 (0 = 2048)
 };
 
 // Operand flags.
 constexpr uint32_t kOpRoundBf16 = 1;  // round the sum of the partial slices to bf16
 constexpr uint32_t kOpScratch = 2;    // ptr is a float offset into scratch until upload()
+constexpr uint32_t kOpNormW = 4;      // partial slices weighted by a deferred norm's 1/rms (ss)
 // Task flags.
 constexpr uint32_t kTaskDefer = 1;    // Gemv: deferred split-K reduction
 constexpr uint32_t kTaskXmx = 2;      // Gemv: XMX (bf16 DPAS) tile, M >= 4
+constexpr uint32_t kTaskNormDefer = 4;  // Gemv: deferred input norm (GemvDesc::norm_defer)
 
 // Task input: element (m, c) is at ptr + m * ld + c. Inputs produced by a deferred split-K GEMV
 // have parts > 1: the value is the in-order fp32 sum of the slices ptr + q * pstride (q < parts),
 // rounded to bf16 when the producer's output type was bf16.
+// With kOpNormW (producer had a deferred input norm) slice q is weighted by 1/rms of its norm
+// group: rsqrt(sum of ss over the group's slices / nd + eps), ss = per-slice sums of x^2 laid out
+// [parts][pnb][M] (pnb column blocks of pbn columns; this operand starts at producer column coff).
 struct Operand {
   const void* ptr;
   uint64_t pstride;
@@ -124,6 +138,11 @@ struct Operand {
   uint32_t type;   // DType of the stored elements (F32 for partial slices)
   uint32_t parts;
   uint32_t flags;  // kOp*
+  const float* ss;
+  int32_t pnb, pbn, coff, groups;
+  int32_t nd, pm;
+  float eps;
+  uint32_t opad;
 };
 
 // Device task record. Internal layout, built by Program.
@@ -137,6 +156,10 @@ struct Task {
   int32_t M, K, N, bn, bk, ld_out;  // Add: D in N; RmsNorm: D in N, groups in K
   uint32_t out_type, cnt_off, norm_d, flags;  // cnt_off: first split-K column counter; flags kTask*
   float eps, fpad[3];                          // Gemv: eps of the fused input norm
+  // Dataflow mode: output column blocks (GEMV: bn columns, norm: one group, add: one tile width),
+  // each with a done counter at blk_off + b that reaches blk_target per launch; the counter at
+  // blk_off + nblk counts completed blocks (task complete at nblk per launch).
+  uint32_t nblk, blk_off, blk_target, bpad;
   Operand x;              // Gemv x, RmsNorm x, Add a
   Operand y;              // Add b, Gemv fused residual (ptr == nullptr: none)
   const uint16_t* gamma;  // RmsNorm, Gemv fused norm
@@ -144,6 +167,7 @@ struct Task {
   const float* scale;
   void* out;
   float* partial;         // split-K scratch, ks * M * N floats
+  float* ssbuf;           // deferred norm with split-K: slice sums of x^2 [ks][N / bn][M]
 };
 
 struct DeviceBuffers {
@@ -194,6 +218,15 @@ class Program {
   // in the order of fp32 additions.
   void set_xmx(bool on) { xmx_ = on; }
 
+  // Dataflow scheduling (call before finalize()). Dependencies are derived from the data instead
+  // of the declared task edges: a tile waits only for the producer column blocks that hold the
+  // input columns it reads (a GEMV tile: its K slice of x), plus whole-task waits for write-after-
+  // read / write-after-write hazards and scratch reuse. Declared edges that are not data producers
+  // stay whole-task waits. Updating a buffer in place therefore waits for all its readers; rotate
+  // buffers to avoid that.
+  void set_dataflow(bool on) { dataflow_ = on; }
+  bool dataflow() const { return dataflow_; }
+
   // Static schedule override: item order per work-group (for microbenchmarks). Each list must be
   // a subsequence of the global item order; together they must cover every item once.
   void set_static_schedule(const std::vector<std::vector<uint32_t>>& per_wg);
@@ -225,6 +258,7 @@ class Program {
   int nwg_ = 0;
   int wgs_ = kWg;
   bool xmx_ = false;
+  bool dataflow_ = false;
   bool finalized_ = false;
   size_t scratch_floats_ = 0;
   uint32_t ncnt_ = 0;
@@ -232,6 +266,19 @@ class Program {
   std::vector<uint32_t> items_;      // global order, (task << 16) | tile
   std::vector<uint32_t> sched_off_;  // nwg + 1
   std::vector<uint32_t> sched_;      // static per-WG lists, concatenated
+  // dataflow: wait entries (counter index, target per launch) and per item (off << 8 | count)
+  std::vector<uint32_t> entries_;
+  std::vector<uint32_t> item_deps_;   // by global item
+  std::vector<uint32_t> sched_deps_;  // by static schedule position
+  uint32_t ndfc_ = 0;                 // dataflow counters
+ public:
+  size_t off_entries() const;
+  size_t off_item_deps() const;
+  size_t off_sched_deps() const;
+  size_t state_off_dfc() const;
+  size_t num_wait_entries() const { return entries_.size() / 2; }
+  // Dataflow: what item `item` (global order) waits for, as text ("t12:b3" block, "t5:all").
+  std::string describe_waits(size_t item) const;
 };
 
 // True when (bn, bk) is a GEMV tile the kernels support for this K x N and work-group size (xmx:

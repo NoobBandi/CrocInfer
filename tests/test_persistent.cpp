@@ -17,6 +17,8 @@
 //                                            one kernel per op (eager) and the same in a SYCL graph
 //   test_persistent stats [M] [layers] [reps] [nwg] [fused] [defer] [wgs]
 //                                            instrumented persistent run (waits per WG)
+//   fused=2: dataflow (Program::set_dataflow): tile-level waits derived from the data, deferred input
+//            norms, B70_ADD_TILE-column residual adds (default 256), activations in ring buffers
 //   fused=1: RMSNorm folded into the following GEMVs and residual adds into the GEMV epilogue
 //            (12 instead of 18 tasks per layer)
 //   defer=1: deferred split-K reduction on every bf16 GEMV without fused residual; checked bit for
@@ -327,15 +329,18 @@ struct SetP {
   size_t g_hs1, g_h1, g_hs2, g_h2;
   GemvP hc1d, hc1u, hc2d, hc2u, proj_in, proj_side, proj_out, router, shgu, shdown;
 };
+constexpr int kRing = 8;  // dataflow layout: every activation rotates through kRing buffers
 struct ActLayout {
   size_t h, hs, hsn, d, x, q, ba, o, s, r, total;
+  size_t hr[kRing], hsr[kRing], dr[kRing], qr[kRing], bar[kRing], orr[kRing], sr[kRing];
 };
 
 constexpr int kSets = 8;  // distinct weight sets, reused cyclically: 8 x ~28 MB >> 24 MB L2
 
 struct Chain {
   int M, layers;
-  bool fused = false;  // RMSNorm folded into the next GEMVs, residual adds into the GEMV epilogue
+  int fused = 0;  // 1: RMSNorm folded into the next GEMVs, residual adds into the GEMV epilogue; 2: dataflow
+  int add_tile = 256;  // dataflow layout: residual add columns per tile
   bool defer = false;  // deferred split-K reduction on every bf16 GEMV without fused residual
   // GEMV tiles: explicit list in GEMV creation order (to rebuild a program with the tiles another
   // finalize() chose), else per-shape overrides from B70_TILES="KxN=BNxBK,...", else automatic.
@@ -364,6 +369,15 @@ struct Chain {
     A.o = take(M * 2048 * 2);
     A.s = take(M * 1024 * 2);
     A.r = take(M * 256 * 4);
+    for (int i = 0; i < kRing; ++i) {
+      A.hr[i] = take(M * 2048 * 2);
+      A.hsr[i] = take(M * 8192 * 2);
+      A.dr[i] = take(M * 256 * 2);
+      A.qr[i] = take(M * 6144 * 2);
+      A.bar[i] = take(M * 640 * 2);
+      A.orr[i] = take(M * 2048 * 2);
+      A.sr[i] = take(M * 1024 * 2);
+    }
     A.total = off;
     size_t p = 0;
     auto ptake = [&](size_t bytes) {
@@ -497,6 +511,67 @@ struct Chain {
       return p.add(d, deps);
     };
     int last = -1;
+    if (fused == 2) {
+      // Dataflow layout (Program::set_dataflow): 14 tasks per layer, no declared edges, no norm
+      // tasks (every norm is a deferred input norm of the GEMVs that read it), 4 residual adds of
+      // add_tile columns per tile, and every activation in a ring of kRing buffers so that no
+      // write has to wait for recent readers.
+      auto gvd = [&](const GemvP& g, size_t xoff, int ldx, size_t ooff, int ldo, size_t gamma, int nd,
+                     bp::DType ot = bp::DType::BF16) {
+        bp::GemvDesc d;
+        d.x = act_d + xoff;
+        d.ldx = ldx;
+        d.w = reinterpret_cast<const uint8_t*>(par_d + g.w);
+        d.scale = reinterpret_cast<const float*>(par_d + g.s);
+        d.out = act_d + ooff;
+        d.out_type = ot;
+        d.ldo = ldo;
+        d.K = g.K;
+        d.N = g.N;
+        if (nd) {
+          d.norm_gamma = pp(gamma);
+          d.norm_d = nd;
+          d.norm_defer = true;
+        }
+        tiles(d);
+        return p.gemv(d);
+      };
+      auto addd = [&](size_t aoff, size_t boff, int ldb, size_t ooff) {
+        bp::AddDesc d;
+        d.a = ap(aoff);
+        d.b = ap(boff);
+        d.ldb = ldb;
+        d.out = ap(ooff);
+        d.D = 2048;
+        d.tile = add_tile;
+        return p.add(d);
+      };
+      int ring = 0;
+      size_t h = A.h, hs = A.hs;
+      for (int l = 0; l < layers; ++l) {
+        const SetP& st = sets[l % kSets];
+        const int pin = st.proj_in.N;
+        const int r0 = ring, r1 = (ring + 1) % kRing, r2 = (ring + 2) % kRing, r3 = (ring + 3) % kRing;
+        ring = (ring + 4) % kRing;
+        gvd(st.hc1d, hs, 8192, A.dr[r0], 256, st.g_hs1, 2048);
+        gvd(st.hc1u, A.dr[r0], 256, A.hsr[r0], 8192, 0, 0);
+        addd(h, A.hsr[r0], 8192, A.hr[r0]);
+        gvd(st.proj_in, A.hr[r0], 2048, A.qr[r0], pin, st.g_h1, 2048);
+        gvd(st.proj_side, A.hr[r0], 2048, A.bar[r0], st.proj_side.N, st.g_h1, 2048);
+        gvd(st.proj_out, A.qr[r0], pin, A.orr[r0], 2048, 0, 0);
+        addd(A.hr[r0], A.orr[r0], 2048, A.hr[r1]);
+        gvd(st.hc2d, A.hsr[r0], 8192, A.dr[r1], 256, st.g_hs2, 2048);
+        gvd(st.hc2u, A.dr[r1], 256, A.hsr[r1], 8192, 0, 0);
+        addd(A.hr[r1], A.hsr[r1], 8192, A.hr[r2]);
+        gvd(st.router, A.hr[r2], 2048, A.r, 256, st.g_h2, 2048, bp::DType::F32);
+        gvd(st.shgu, A.hr[r2], 2048, A.sr[r0], 1024, st.g_h2, 2048);
+        gvd(st.shdown, A.sr[r0], 1024, A.orr[r1], 2048, 0, 0);
+        h = l + 1 == layers ? A.h : A.hr[r3];  // the result lands in A.h for the checks
+        addd(A.hr[r2], A.orr[r1], 2048, h);
+        hs = A.hsr[r1];
+      }
+      return;
+    }
     if (fused) {
       // 12 tasks per layer: 10 GEMV (6 with fused input norm, 2 with fused residual), 2 adds.
       auto gvf = [&](const GemvP& g, size_t xoff, int ldx, size_t ooff, int ldo, std::initializer_list<int> deps,
@@ -596,15 +671,18 @@ struct Chain {
               xs[m][k] = t.x.type == 1 ? reinterpret_cast<const float*>(xin)[i]
                                         : bf16f(reinterpret_cast<const uint16_t*>(xin)[i]);
             }
-          if (t.norm_d) {  // fused input RMSNorm
+          if (t.norm_d) {  // fused input RMSNorm (deferred: the normalised x is not rounded to bf16)
             const uint16_t* gm = reinterpret_cast<const uint16_t*>(tr(t.gamma));
             const int nd = static_cast<int>(t.norm_d);
+            const bool ndefer = (t.flags & bp::kTaskNormDefer) != 0;
             for (int m = 0; m < M; ++m)
               for (int q0 = 0; q0 < K; q0 += nd) {
                 double ss = 0;
                 for (int k = q0; k < q0 + nd; ++k) ss += static_cast<double>(xs[m][k]) * xs[m][k];
-                const float inv = static_cast<float>(1.0 / std::sqrt(ss / nd + t.eps));
-                for (int k = q0; k < q0 + nd; ++k) xs[m][k] = bf16f(fbf16(xs[m][k] * inv * bf16f(gm[k])));
+                const double inv = 1.0 / std::sqrt(ss / nd + t.eps);
+                for (int k = q0; k < q0 + nd; ++k)
+                  xs[m][k] = ndefer ? static_cast<float>(xs[m][k] * inv * bf16f(gm[k]))
+                                    : bf16f(fbf16(xs[m][k] * static_cast<float>(inv) * bf16f(gm[k])));
               }
           }
           const uint16_t* res = t.y.ptr ? reinterpret_cast<const uint16_t*>(tr(t.y.ptr)) : nullptr;
@@ -704,11 +782,12 @@ struct ChainRig {
   std::vector<uint8_t> act0;  // initial activations
   std::vector<uint8_t> ref;   // reference result
   std::vector<uint8_t> dev0;  // first device result: every mode must match it bit for bit
-  ChainRig(Gpu& gg, int M, int layers, bool fused, bool defer = false) : g(gg) {
+  ChainRig(Gpu& gg, int M, int layers, int fused, bool defer = false) : g(gg) {
     c.M = M;
     c.layers = layers;
     c.fused = fused;
     c.defer = defer;
+    c.add_tile = env_int("B70_ADD_TILE", 256);
     if (const char* e = std::getenv("B70_TILES")) {  // "KxN=BNxBK,..."
       std::string v(e);
       size_t pos = 0;
@@ -750,6 +829,13 @@ struct ChainRig {
       return !cpu_gate || r.rel_l2 < 1e-2;
     };
     std::printf("  check %s:\n", what);
+    if (env_int("B70_CMP_ALL", 0) && c.fused == 2 && !c.defer) {  // debug: every intermediate of layer 0/1
+      struct R { const char* n; size_t off; int cols; } rs[] = {
+          {"d0", c.A.dr[0], 256},  {"hs0", c.A.hsr[0], 8192}, {"h0", c.A.hr[0], 2048}, {"q0", c.A.qr[0], 6144},
+          {"ba0", c.A.bar[0], 128}, {"o0", c.A.orr[0], 2048}, {"h1", c.A.hr[1], 2048},  {"d1", c.A.dr[1], 256},
+          {"hs1", c.A.hsr[1], 8192}, {"h2", c.A.hr[2], 2048}, {"s0", c.A.sr[0], 1024},  {"o1", c.A.orr[1], 2048}};
+      for (const R& r : rs) bf(r.off, static_cast<size_t>(M) * r.cols, r.n);
+    }
     bool ok = bf(c.A.h, M * 2048, "h");
     if (!c.defer) {
       ok = bf(c.A.hs, M * 8192, "hs") && ok;
@@ -870,7 +956,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
   return 0;
 }
 
-int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, bool fused, bool defer, int wgs) {
+int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, int fused, bool defer, int wgs) {
   const int nmax_s = bp::max_resident_wgs(g.q, M, false, wgs);
   const int nmax_d = bp::max_resident_wgs(g.q, M, true, wgs);
   const int nwg = nwg_req > 0 ? std::min(nwg_req, std::min(nmax_s, nmax_d)) : std::min(nmax_s, nmax_d);
@@ -890,6 +976,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
     bp::Program q(M);
     rig.c.build(q);
     q.set_xmx(xmx_env());
+    q.set_dataflow(fused == 2);
     q.finalize(nwg, size_t(4) << 20, wgs);
     rig.c.tile_list = nullptr;
     rig.c.defer = defer;
@@ -907,7 +994,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   const double wbytes = static_cast<double>(p.weight_bytes());
   std::printf("chain%s%s: M=%d, %d layers, %zu tasks, %zu items, %d WGs (max co-resident %d), weights %.1f MB/step, "
               "floor at 585 GB/s %.1f us\n",
-              fused ? " (fused norm/residual)" : "", defer ? " (deferred split-K)" : "", M, layers, p.num_tasks(), p.num_items(), nwg, nmax_s, wbytes / 1e6,
+              fused == 2 ? " (dataflow)" : fused ? " (fused norm/residual)" : "", defer ? " (deferred split-K)" : "", M, layers, p.num_tasks(), p.num_items(), nwg, nmax_s, wbytes / 1e6,
               wbytes / 585e3);
   {
     std::map<std::string, int> seen;
@@ -1136,7 +1223,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
 
 // Host only (no device is opened): finalize the chain program and print its tasks, to check tile
 // choice and deferred-input binding without a GPU.
-int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show, int wgs) {
+int cmd_plan(int M, int layers, int nwg, int fused, bool defer, int show, int wgs) {
   Chain c;
   c.M = M;
   c.layers = layers;
@@ -1148,17 +1235,27 @@ int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show, int w
   bp::Program p(M);
   c.build(p);
   p.set_xmx(xmx_env());
+  p.set_dataflow(fused == 2);
   p.finalize(nwg, size_t(4) << 20, wgs);
   int deferred = 0, bound = 0;
   for (size_t i = 0; i < p.num_tasks(); ++i) {
     const bp::Task& t = p.tasks()[i];
     deferred += (t.flags & bp::kTaskDefer) && t.K / t.bk > 1;
     bound += (t.x.parts > 1) + (t.y.parts > 1);
-    if (static_cast<int>(i) < show) std::printf("  %s\n", p.describe_task(static_cast<int>(i)).c_str());
+    if (static_cast<int>(i) < show) {
+      std::printf("  %s\n", p.describe_task(static_cast<int>(i)).c_str());
+      if (p.dataflow()) {  // waits of the first and last tile
+        size_t first = 0;
+        for (size_t j = 0; j < i; ++j) first += p.tasks()[j].ntiles;
+        std::printf("      tile 0 waits:%s\n", p.describe_waits(first).c_str());
+        if (t.ntiles > 1) std::printf("      tile %u waits:%s\n", t.ntiles - 1, p.describe_waits(first + t.ntiles - 1).c_str());
+      }
+    }
   }
-  std::printf("M=%d %d layers nwg %d x %d lanes%s%s: %zu tasks, %zu items, %d deferred GEMVs, %d inputs bound to partials, "
+  std::printf("M=%d %d layers nwg %d x %d lanes%s%s: %zu tasks, %zu wait entries, %zu items, %d deferred GEMVs, %d inputs bound to partials, "
               "plan %zu B, state %zu B, scratch %zu B\n",
-              M, layers, nwg, wgs, fused ? " fused" : "", defer ? " defer" : "", p.num_tasks(), p.num_items(), deferred, bound,
+              M, layers, nwg, wgs, fused == 2 ? " dataflow" : fused ? " fused" : "", defer ? " defer" : "", p.num_tasks(),
+              p.num_wait_entries(), p.num_items(), deferred, bound,
               p.plan_bytes(), p.state_bytes(), p.scratch_bytes());
   return 0;
 }
@@ -1168,7 +1265,7 @@ int main(int argc, char** argv) {
   auto arg = [&](int i, int def) { return argc > i ? std::atoi(argv[i]) : def; };
   if (cmd == "plan") {
     try {
-      return cmd_plan(arg(2, 1), arg(3, 40), arg(4, 128), arg(5, 0) != 0, arg(6, 0) != 0, arg(7, 40), arg(8, 128));
+      return cmd_plan(arg(2, 1), arg(3, 40), arg(4, 128), arg(5, 0), arg(6, 0) != 0, arg(7, 40), arg(8, 128));
     } catch (const std::exception& e) {
       std::printf("exception: %s\n", e.what());
       return 5;
@@ -1183,9 +1280,9 @@ int main(int argc, char** argv) {
     if (cmd == "micro") return cmd_micro(g);
     if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0), arg(5, 0) != 0, arg(6, 128));
     if (cmd == "chain")
-      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0) != 0, arg(7, 0) != 0, arg(8, 128));
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0), arg(7, 0) != 0, arg(8, 128));
     if (cmd == "stats")
-      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0) != 0, arg(7, 0) != 0, arg(8, 128));
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0), arg(7, 0) != 0, arg(8, 128));
     std::printf("unknown command %s\n", cmd.c_str());
     return 1;
   } catch (const std::exception& e) {
