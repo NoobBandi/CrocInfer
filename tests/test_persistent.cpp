@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // Persistent megakernel runtime: correctness against a CPU reference and benchmarks.
 //
-//   test_persistent plan [M] [layers] [nwg] [fused] [defer] [show]
+//   test_persistent plan [M] [layers] [nwg] [fused] [defer] [show] [wgs]
 //                                            host only: finalize the chain and print its first tasks
 //   test_persistent info                     device facts, co-resident work-groups per M
 //   test_persistent spin                     cost of one dependency-spin iteration (cap calibration)
 //   test_persistent resident [extra]         all-WG barrier at the queried maximum (and max+extra:
 //                                            expected to time out, bounded)
 //   test_persistent micro                    scheduling microbenchmarks with empty tasks
-//   test_persistent tune [M] [reps] [nwg] [defer]
+//   test_persistent tune [M] [reps] [nwg] [defer] [wgs]
 //                                            per-op and persistent time of every GEMV tile of every
 //                                            chain shape (defer=1: split-K without the fixup)
-//   test_persistent chain [M] [layers] [reps] [nwg] [fused] [defer]
+//   test_persistent chain [M] [layers] [reps] [nwg] [fused] [defer] [wgs]
 //                                            synthetic Qwen4-35B-A3B dense-op chain (TP=2 shapes):
 //                                            check vs CPU, then time persistent static / dynamic,
 //                                            one kernel per op (eager) and the same in a SYCL graph
-//   test_persistent stats [M] [layers] [reps] [nwg] [fused] [defer]
+//   test_persistent stats [M] [layers] [reps] [nwg] [fused] [defer] [wgs]
 //                                            instrumented persistent run (waits per WG)
 //   fused=1: RMSNorm folded into the following GEMVs and residual adds into the GEMV epilogue
 //            (12 instead of 18 tasks per layer)
 //   defer=1: deferred split-K reduction on every bf16 GEMV without fused residual; checked bit for
 //            bit (h, r) against the same tiles without defer
+//   wgs: work-group size 128 (default), 512 or 1024 (M <= 2); with 512/1024 pass nwg 32 (or 64) for
+//        one (two) work-groups per Xe-core, 0 = the co-resident maximum
 //   B70_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
+//   B70_L2_AHEAD=n prefetches the next n static-schedule items of every WG to L2 (chain, stats, tune)
 //
 // All device spins are bounded (spin cap); a timeout is reported and GPU work stops.
 
@@ -138,7 +141,14 @@ void warmup(sycl::queue& q) {
   sycl::free(sink, q);
 }
 
-constexpr uint32_t kSpinCap = 1u << 16;  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
+constexpr uint32_t kSpinCap = 1u << 16;
+
+int env_int(const char* name, int def) {
+  const char* v = std::getenv(name);
+  return v ? std::atoi(v) : def;
+}
+// B70_L2_AHEAD=n: static-schedule items per WG prefetched to L2 (LaunchOptions::l2_ahead).
+uint32_t l2_ahead_env() { return static_cast<uint32_t>(env_int("B70_L2_AHEAD", 0)); }  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
 
 // ---- info / spin / resident ------------------------------------------------------------------
 
@@ -149,8 +159,11 @@ int cmd_info(Gpu& g) {
               d.get_info<sycl::info::device::max_compute_units>(), d.get_info<sycl::info::device::max_work_group_size>(),
               d.get_info<sycl::info::device::local_mem_size>() / 1024, bp::device_has_clock(d) ? 1 : 0);
   for (int M : {1, 2, 3, 4, 8})
-    std::printf("M=%d: max co-resident WGs (128 lanes): static %d, dynamic %d\n", M, bp::max_resident_wgs(g.q, M, false),
-                bp::max_resident_wgs(g.q, M, true));
+    for (int w : {128, 512, 1024}) {
+      if (w == 1024 && M > 2) continue;
+      std::printf("M=%d: max co-resident WGs (%4d lanes): static %d, dynamic %d\n", M, w,
+                  bp::max_resident_wgs(g.q, M, false, w), bp::max_resident_wgs(g.q, M, true, w));
+    }
   return 0;
 }
 
@@ -762,9 +775,11 @@ struct ChainRig {
 
 // Per-op GEMV kernel time for every valid tile of every chain shape (weights rotate through all
 // copies of the shape in the 8 weight sets, so reads come from DRAM).
-int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
+int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
   ChainRig rig(g, M, 1, false);
-  const int nwg = nwg_req > 0 ? std::min(nwg_req, bp::max_resident_wgs(g.q, M, false)) : bp::max_resident_wgs(g.q, M, false);
+  const int nmax = bp::max_resident_wgs(g.q, M, false, wgs);
+  const int nwg = nwg_req > 0 ? std::min(nwg_req, nmax) : nmax;
+  std::printf("tune M=%d, %d WGs of %d lanes, defer %d, l2_ahead %u\n", M, nwg, wgs, defer ? 1 : 0, l2_ahead_env());
   std::vector<std::pair<int, int>> shapes = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 4608}, {2048, 2048},
                                              {2048, 1024}, {2048, 640},  {2048, 256},  {2048, 128},  {512, 2048}};
   Bufs bb = alloc_bufs(g, 1 << 20, 1 << 20, size_t(16) << 22);
@@ -779,7 +794,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
     std::vector<R> res;
     for (int bn : {128, 256, 512, 1024})
       for (int bk = 64; bk <= K; bk *= 2) {
-        if (!bp::gemv_tile_valid(K, N, bn, bk)) continue;
+        if (!bp::gemv_tile_valid(K, N, bn, bk, wgs)) continue;
         const int tiles = (N / bn) * (K / bk);
         if (tiles > 4096) continue;
         bp::Program p(M);
@@ -801,7 +816,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
           prev = prev < 0 ? p.gemv(d) : p.gemv(d, {prev});
         }
         try {
-          p.finalize(nwg, size_t(16) << 20);
+          p.finalize(nwg, size_t(16) << 20, wgs);
         } catch (const std::exception&) {
           continue;
         }
@@ -820,7 +835,10 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
         }
         double pers = 1e30;
         for (int r = 0; r < reps; ++r) {
-          auto e = bp::run_persistent(g.q, p, bb.b, static_cast<uint32_t>(r + 1));
+          bp::LaunchOptions o;
+          o.spin_cap = kSpinCap;
+          o.l2_ahead = l2_ahead_env();
+          auto e = bp::run_persistent(g.q, p, bb.b, static_cast<uint32_t>(r + 1), o);
           e.wait();
           pers = std::min(pers, ns_of(e) / copies.size());
         }
@@ -838,9 +856,9 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer) {
   return 0;
 }
 
-int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, bool fused, bool defer) {
-  const int nmax_s = bp::max_resident_wgs(g.q, M, false);
-  const int nmax_d = bp::max_resident_wgs(g.q, M, true);
+int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only, bool fused, bool defer, int wgs) {
+  const int nmax_s = bp::max_resident_wgs(g.q, M, false, wgs);
+  const int nmax_d = bp::max_resident_wgs(g.q, M, true, wgs);
   const int nwg = nwg_req > 0 ? std::min(nwg_req, std::min(nmax_s, nmax_d)) : std::min(nmax_s, nmax_d);
   ChainRig rig(g, M, layers, fused, defer);
   // Deferred: by default the GEMV tiles are the ones chosen without defer, so the difference to a
@@ -857,7 +875,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
     rig.c.tile_list = tl;
     bp::Program q(M);
     rig.c.build(q);
-    q.finalize(nwg);
+    q.finalize(nwg, size_t(4) << 20, wgs);
     rig.c.tile_list = nullptr;
     rig.c.defer = defer;
     return q;
@@ -910,6 +928,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
     rig.reset_act();
     bp::LaunchOptions o;
     o.spin_cap = kSpinCap;
+    o.l2_ahead = l2_ahead_env();
     bp::run_persistent(g.q, pref, rb.b, 1, o).wait();
     if (!check_ctl(g.q, rb.b.state, "reference program")) return 2;
     if (!rig.check("persistent static, program without defer")) return 1;
@@ -918,6 +937,8 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   uint32_t ep_s = 0, ep_d = 0;
   bp::LaunchOptions os, od;
   os.spin_cap = od.spin_cap = kSpinCap;
+  os.l2_ahead = l2_ahead_env();
+  std::printf("work-groups of %d lanes, static schedule L2 lookahead %u items\n", wgs, os.l2_ahead);
   od.dynamic = true;
   if (const char* r = std::getenv("B70_ORDINARY_LAUNCH"); r && std::atoi(r)) os.cooperative = od.cooperative = false;
 
@@ -1100,7 +1121,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
 
 // Host only (no device is opened): finalize the chain program and print its tasks, to check tile
 // choice and deferred-input binding without a GPU.
-int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show) {
+int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show, int wgs) {
   Chain c;
   c.M = M;
   c.layers = layers;
@@ -1111,7 +1132,7 @@ int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show) {
   c.par_d = reinterpret_cast<char*>(uintptr_t(1) << 41);
   bp::Program p(M);
   c.build(p);
-  p.finalize(nwg);
+  p.finalize(nwg, size_t(4) << 20, wgs);
   int deferred = 0, bound = 0;
   for (size_t i = 0; i < p.num_tasks(); ++i) {
     const bp::Task& t = p.tasks()[i];
@@ -1119,9 +1140,9 @@ int cmd_plan(int M, int layers, int nwg, bool fused, bool defer, int show) {
     bound += (t.x.parts > 1) + (t.y.parts > 1);
     if (static_cast<int>(i) < show) std::printf("  %s\n", p.describe_task(static_cast<int>(i)).c_str());
   }
-  std::printf("M=%d %d layers nwg %d%s%s: %zu tasks, %zu items, %d deferred GEMVs, %d inputs bound to partials, "
+  std::printf("M=%d %d layers nwg %d x %d lanes%s%s: %zu tasks, %zu items, %d deferred GEMVs, %d inputs bound to partials, "
               "plan %zu B, state %zu B, scratch %zu B\n",
-              M, layers, nwg, fused ? " fused" : "", defer ? " defer" : "", p.num_tasks(), p.num_items(), deferred, bound,
+              M, layers, nwg, wgs, fused ? " fused" : "", defer ? " defer" : "", p.num_tasks(), p.num_items(), deferred, bound,
               p.plan_bytes(), p.state_bytes(), p.scratch_bytes());
   return 0;
 }
@@ -1131,7 +1152,7 @@ int main(int argc, char** argv) {
   auto arg = [&](int i, int def) { return argc > i ? std::atoi(argv[i]) : def; };
   if (cmd == "plan") {
     try {
-      return cmd_plan(arg(2, 1), arg(3, 40), arg(4, 128), arg(5, 0) != 0, arg(6, 0) != 0, arg(7, 40));
+      return cmd_plan(arg(2, 1), arg(3, 40), arg(4, 128), arg(5, 0) != 0, arg(6, 0) != 0, arg(7, 40), arg(8, 128));
     } catch (const std::exception& e) {
       std::printf("exception: %s\n", e.what());
       return 5;
@@ -1144,11 +1165,11 @@ int main(int argc, char** argv) {
     if (cmd == "spin") return cmd_spin(g);
     if (cmd == "resident") return cmd_resident(g, arg(2, 0));
     if (cmd == "micro") return cmd_micro(g);
-    if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0), arg(5, 0) != 0);
+    if (cmd == "tune") return cmd_tune(g, arg(2, 1), arg(3, 5), arg(4, 0), arg(5, 0) != 0, arg(6, 128));
     if (cmd == "chain")
-      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0) != 0, arg(7, 0) != 0);
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 20), arg(5, 0), false, arg(6, 0) != 0, arg(7, 0) != 0, arg(8, 128));
     if (cmd == "stats")
-      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0) != 0, arg(7, 0) != 0);
+      return cmd_chain(g, arg(2, 1), arg(3, 40), arg(4, 5), arg(5, 0), true, arg(6, 0) != 0, arg(7, 0) != 0, arg(8, 128));
     std::printf("unknown command %s\n", cmd.c_str());
     return 1;
   } catch (const std::exception& e) {

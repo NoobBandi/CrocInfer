@@ -49,7 +49,7 @@
 
 namespace b70::persistent {
 
-constexpr int kWg = 128;      // work-items per work-group (8 sub-groups of 16)
+constexpr int kWg = 128;      // default work-items per work-group (8 sub-groups of 16); see finalize()
 constexpr int kMaxDeps = 4;   // per task; join more through a Nop task
 
 enum class Op : uint32_t { Nop = 0, Gemv = 1, RmsNorm = 2, Add = 3 };
@@ -178,9 +178,13 @@ class Program {
   int add(const AddDesc& d, std::initializer_list<int> deps = {});
   int nop(int tiles, std::initializer_list<int> deps = {});
 
-  // Choose GEMV tiles for nwg work-groups, place split-K scratch (ring of `scratch_floats`, reuse
-  // checked against the DAG) and build both schedules. Throws std::runtime_error on bad input.
-  void finalize(int nwg, size_t scratch_floats = size_t(4) << 20);
+  // Choose GEMV tiles for nwg work-groups of `wgs` lanes, place split-K scratch (ring of
+  // `scratch_floats`, reuse checked against the DAG) and build both schedules. Throws
+  // std::runtime_error on bad input.
+  // wgs: 128 (several work-groups per Xe-core), 512 or 1024 (1024: M <= 2 only). A 1024-lane group
+  // fills an Xe-core: one dependency poller per core, larger tiles, x staged once per core.
+  // RMSNorm and add tiles keep their 128-lane shapes (the extra lanes idle).
+  void finalize(int nwg, size_t scratch_floats = size_t(4) << 20, int wgs = kWg);
 
   // Static schedule override: item order per work-group (for microbenchmarks). Each list must be
   // a subsequence of the global item order; together they must cover every item once.
@@ -193,6 +197,7 @@ class Program {
 
   int M() const { return M_; }
   int nwg() const { return nwg_; }
+  int wgs() const { return wgs_; }
   size_t num_tasks() const { return tasks_.size(); }
   size_t num_items() const { return items_.size(); }
   const std::vector<Task>& tasks() const { return tasks_; }
@@ -210,6 +215,7 @@ class Program {
   int add_task(Task t, std::initializer_list<int> deps);
   int M_;
   int nwg_ = 0;
+  int wgs_ = kWg;
   bool finalized_ = false;
   size_t scratch_floats_ = 0;
   uint32_t ncnt_ = 0;
@@ -219,12 +225,12 @@ class Program {
   std::vector<uint32_t> sched_;      // static per-WG lists, concatenated
 };
 
-// True when (bn, bk) is a GEMV tile the kernels support for this K x N.
-bool gemv_tile_valid(int K, int N, int bn, int bk);
+// True when (bn, bk) is a GEMV tile the kernels support for this K x N and work-group size.
+bool gemv_tile_valid(int K, int N, int bn, int bk, int wgs = kWg);
 
-// Largest number of co-resident work-groups for the persistent kernel of this M (Level Zero
-// max-cooperative-group-count query through sycl_ext_oneapi_launch_queries).
-int max_resident_wgs(sycl::queue& q, int M, bool dynamic);
+// Largest number of co-resident work-groups for the persistent kernel of this M and work-group
+// size (Level Zero max-cooperative-group-count query through sycl_ext_oneapi_launch_queries).
+int max_resident_wgs(sycl::queue& q, int M, bool dynamic, int wgs = kWg);
 
 struct LaunchOptions {
   bool dynamic = false;
@@ -234,6 +240,10 @@ struct LaunchOptions {
   // launch that guarantees all work-groups run concurrently. An ordinary launch of fewer WGs than
   // the device holds still hung (64-192 of 256), so false is for experiments only.
   bool cooperative = true;
+  // Static schedule: every work-group keeps the GEMV tiles (weights and scales) of its next
+  // `l2_ahead` items in flight towards L2 with destination-less loads, so DRAM streams ahead of
+  // the dependency chain. 0 = off. L2 is 24 MB: keep l2_ahead * nwg * tile bytes well below.
+  uint32_t l2_ahead = 0;
 };
 
 // One persistent launch of the whole program on q. epoch = 1, 2, ... for successive launches with
