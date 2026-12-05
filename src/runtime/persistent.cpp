@@ -877,10 +877,13 @@ struct GemvKernel {
     gemv_tile<M, WGS>(it, *t, tile, slm, nullptr, cnt);
   }
 };
-struct NormKernel {  // norm and add kernels stay at 128 lanes in every variant
+// Same work-group size as the persistent kernel: the sum of squares is reduced over the group,
+// so a different size changes its rounding (and breaks bit-identity across modes).
+template <int WGS>
+struct NormKernel {
   const Task* t;
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    rmsnorm_tile<kWg>(it, *t, static_cast<uint32_t>(it.get_group(0)));
+    rmsnorm_tile<WGS>(it, *t, static_cast<uint32_t>(it.get_group(0)));
   }
 };
 struct AddKernel {
@@ -909,7 +912,9 @@ sycl::event per_op_impl(sycl::queue& q, const Program& p, const DeviceBuffers& b
           cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(h.ntiles) * WGS, WGS), GemvKernel<M, WGS>{t, cnt, slm});
         });
         break;
-      case Op::RmsNorm: last = q.parallel_for(r, NormKernel{t}); break;
+      case Op::RmsNorm:
+        last = q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(h.ntiles) * WGS, WGS), NormKernel<WGS>{t});
+        break;
       case Op::Add: last = q.parallel_for(r, AddKernel{t}); break;
       default: last = q.parallel_for(r, NopKernel{}); break;
     }
