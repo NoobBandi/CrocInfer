@@ -9,3 +9,8 @@ probes/*
 bench/baselines/cache-scaler/
 bench/baselines/ov-venv/
 bench/baselines/*.log
+
+# spec-prune simulator: recorded traces stay local
+sim/spec_prune/traces/
+*.npz
+__pycache__/
