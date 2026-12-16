@@ -15,3 +15,7 @@ sim/spec_prune/traces/
 *.npz
 __pycache__/
 build-*/
+
+# local references and oracle dumps
+ref/hf_qwen4/
+ref/dumps/

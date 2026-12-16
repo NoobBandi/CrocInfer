@@ -1,0 +1,60 @@
+# b70-engine roadmap (restarted 2026-12-16)
+
+A standalone inference engine for Intel Arc Pro B70 (Xe2, BMG-G31). No vLLM, llama.cpp or PyTorch at run time.
+Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two cards.
+
+## Model facts the engine must implement (from the HF reference, ref/hf_qwen4, and config.json)
+
+- hidden 2048, residual is a hyper-connection stream of hc_count 4 -> 8192 wide; 40 layers.
+- Layer types: 30 Gated DeltaNet (linear attention: in_proj_qkv/z/a/b, causal conv1d k=4, recurrent gated delta
+  rule with fp32 state, gated RMSNorm with sigmoid output gate, out_proj) and 10 full attention (every 4th layer:
+  16 q heads / 2 kv heads, head 256, q/k RMSNorm, partial RoPE 25% with interleaved mrope [11,11,10], theta 1e7,
+  gated output) with a QSA indexer (4 heads x 128 + 1 key head, keys mean-pooled over blocks of 4, relu scores,
+  top 512 blocks = 2048 token budget, plus the incomplete tail block).
+- Every layer: attn and mlp GatedResidual (grouped RMSNorm over 4x2048, down 8192->256, silu, up 256->8192,
+  sigmoid, mean over streams; inject 8192->4, 2*sigmoid) around the mixer.
+- MoE: 256 experts top 8, expert intermediate 512, shared expert 512 with sigmoid gate. FP8 block weights.
+- PLE on layer index 1 only: n-gram (2,3) hashed embedding, 16 heads x 128, table ~20.5 GB FP8 kept in host
+  memory; key/value projections, sqrt-signed gate, dilated depthwise conv (k=4, dilation 3) with state.
+- Final hyper_connection_mixer (no combine) -> lm_head 248320 x 2048 BF16. MTP: one extra layer (mtp.*).
+- Tokenizer: tiktoken BPE (tiktoken.model + tokenization_qwen4.py), chat template / parsers in qwen4_detector.py.
+
+## What we found wrong in existing stacks, and what the engine builds instead
+
+| # | Problem (measured) | Engine component |
+|---|---|---|
+| 1 | Small dense GEMMs latency-bound: 445 calls/token, 11.8 us avg in oneDNN | gemv_small (done: 1.69x on the 40-layer chain) for every M<=8 projection |
+| 2 | oneCCL all-reduce 40 us eager, broadcast hangs, rank skew 2.2-2.5 ms/token | one process, one context, both cards; host-USM LL all-reduce (probe: 7 us @ 2 KiB) |
+| 3 | MoE grouped GEMM 82 us/layer (ideal ~20); verify batches gather the same experts repeatedly | moe_decode (done: 33.8 us) + expert-deduplicated verify kernel |
+| 4 | XPU flash attention ignores block stride / skips non-contiguous out; SDPA NaN at <=32 keys | own paged decode attention + QSA sparse attention |
+| 5 | QSA indexer 1.2-1.4 ms/token in Triton | fused indexer: pooled-key cache updated incrementally, top-k on device |
+| 6 | 62 unexplained M2D copies/token (1.56 ms); profiler hangs under graphs | static memory plan, no hidden copies; built-in per-kernel timing |
+| 7 | vLLM speculative budget uses stale confidences; adaptive verify blocked for Qwen4 | device-side adaptive draft count with MTP (sim: +15-22%) |
+| 8 | Nobody uses int4 DPAS (734 TOPS) or s8xs4 (361); prefill is bf16 at 183 TFLOPS | prefill GEMM path on ESIMD xmx::dpas int8/int4 |
+| 9 | Prefill all-reduce 0.6 s of 1.7 s per 4K chunk at TP=2 | compressed (fp8) or overlapped prefill all-reduce |
+| 10 | PyTorch pinned allocator rounds to 2^n (19 GiB -> 32 GiB refused) | own host-USM allocator for the PLE table |
+| 11 | llama.cpp: ~1000 launches/token, graph inert; vLLM: no fusion for this model | per-step SYCL graph of fused kernels (HC mix+norm, norm+GEMV, gate/up) |
+
+## Phases and gates
+
+- P1 correctness. Loader + packer, tokenizer, every op with a CPU reference test, single-card-per-layer
+  forward on TP=2, prefill token by token then chunked. Gate C: greedy tokens identical to the oracle for 3
+  prompts (en/zh/code) x 128 tokens, final logits within bf16 noise.
+- P2 parity. Graph-captured decode step, gemv_small + moe_decode + LL all-reduce. Gate G1: >= 95 tok/s
+  no-spec (the vLLM plugin does 94.8).
+- P3 speed. Fusions, QSA indexer, rank-skew removal. Gate G2: >= 130 tok/s no-spec (go/no-go).
+- P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
+  (en/zh/code) by >= 15%.
+- P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with
+  int8/int4 DPAS. Gate G4: replaces the qwen4-35b-a3b-fp8 llama-swap entry.
+
+## Oracle
+
+ref/oracle: layer-streaming run of the HF modules on one card (weights dequantized per layer), dumping
+per-layer activations, indexer selections, router choices and logits to ref/dumps (local only).
+
+## Rules
+
+- Development runs with production stopped (llama-swap and ComfyUI down since 2026-12-16).
+- Every GPU spin is bounded well under 1 s (xe job timeout is 5 s; a timeout resets the queue).
+- Never commit weights, dumps, local paths or keys. SPDX header on every source file.
