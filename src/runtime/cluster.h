@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+// Two-card runtime foundation: one SYCL context over both B70s, one in-order queue per card, pack
+// upload into device USM, the host-resident tensors (PLE n-gram table) in host USM, and the
+// cross-card all-reduce through host USM.
+//
+// Everything runs in ONE process. No oneCCL, no IPC: both cards read and write the same host USM
+// allocation (PCIe 4.0 x8 per card here). There are no PCIe atomics to the CPU on this board, so the
+// all-reduce uses plain stores + system-scope LSC fences + per-work-group flags (probes/usm_allreduce:
+// 7.1 us at 2 KiB, bit-exact).
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "io/pack_reader.h"
+
+namespace b70::rt {
+
+inline constexpr int kWorld = 2;
+
+struct Cluster {
+  std::vector<sycl::device> dev;  // dev[r] serves tensor-parallel rank r
+  sycl::context ctx;
+  std::vector<sycl::queue> q;     // in-order, one per rank
+
+  // Takes the first `world` Level Zero GPUs (ONEAPI_DEVICE_SELECTOR decides which are visible).
+  explicit Cluster(int world = kWorld, bool profiling = false);
+  int world() const { return static_cast<int>(dev.size()); }
+};
+
+// A tensor resident in device (or host) USM, with the pack metadata that describes it.
+struct Tensor {
+  const io::PackTensor* meta = nullptr;
+  void* ptr = nullptr;
+  template <typename T>
+  T* as() const { return static_cast<T*>(ptr); }
+};
+
+// All tensors of one pack file, uploaded to one rank's device memory (or, for the host pack, copied
+// into host USM visible to both cards). Pointers stay valid for the lifetime of this object.
+class Weights {
+ public:
+  // Device pack: uploads every tensor to cluster.dev[rank]. Host pack: rank = -1, host USM.
+  Weights(Cluster& cluster, const std::string& pack_path, int rank);
+  ~Weights();
+  Weights(const Weights&) = delete;
+  Weights& operator=(const Weights&) = delete;
+
+  const io::PackFile& pack() const { return *pack_; }
+  bool has(std::string_view name) const { return by_name_.count(std::string(name)) != 0; }
+  const Tensor& get(std::string_view name) const;
+  const Tensor& get(std::string_view name, pack::Layout layout, io::DType dtype) const;
+  uint64_t bytes() const { return bytes_; }
+  double upload_seconds() const { return upload_s_; }
+
+ private:
+  Cluster& cl_;
+  int rank_;
+  std::unique_ptr<io::PackFile> pack_;
+  void* arena_ = nullptr;  // one allocation, tensors at their pack-relative offsets
+  uint64_t bytes_ = 0;
+  double upload_s_ = 0;
+  std::unordered_map<std::string, Tensor> by_name_;
+};
+
+// Cross-card all-reduce of fp32 partial sums (row-parallel projection outputs).
+//
+// Graph-safe: a call's kernel arguments never change between steps. Every call site in a decode step
+// has its own exchange slot (`site`, 0..max_sites-1) and the step number comes from a per-rank device
+// counter that end_step() increments on the device, so a captured SYCL graph can be replayed as is.
+// Ordering argument: rank r can reach site s of step t+1 only after passing every later site of step
+// t, each of which waits for the peer, and the peer publishes those only after reading slot s of step
+// t (in-order queue). So one buffer per site suffices and the peer's flag is always t or t+1.
+//
+// Spins are bounded (max_spins, ~0.1-0.5 s) so a lost peer can never run into the xe job timeout; a
+// timeout writes an error record that check() reports.
+class AllReduce {
+ public:
+  AllReduce(Cluster& cluster, int max_elems = 8 * 2048, int max_sites = 128);
+  ~AllReduce();
+  AllReduce(const AllReduce&) = delete;
+  AllReduce& operator=(const AllReduce&) = delete;
+
+  // Sums `in` (fp32, n elements, n % 4 == 0) over both ranks. Writes the fp32 sum to out_f32 and/or
+  // the bf16-rounded sum (round to nearest even) to out_bf16; either may be null. `in` may alias
+  // out_f32. Must be called for both ranks with the same site.
+  sycl::event run(int rank, int site, const float* in, float* out_f32, uint16_t* out_bf16, int n,
+                  const std::vector<sycl::event>& deps = {});
+  // Increments the rank's device step counter; call once per decode step after the last run().
+  sycl::event end_step(int rank, const std::vector<sycl::event>& deps = {});
+  // Throws if any rank recorded a spin timeout.
+  void check() const;
+  void set_max_spins(uint32_t s) { max_spins_ = s; }
+
+  int max_elems() const { return max_elems_; }
+
+ private:
+  Cluster& cl_;
+  int max_elems_, max_sites_, groups_max_;
+  uint32_t max_spins_ = 1u << 20;
+  float* data_ = nullptr;       // host USM [site][rank][max_elems]
+  uint32_t* flags_ = nullptr;   // host USM [site][rank][groups][16]
+  uint32_t* error_ = nullptr;   // host USM [rank][16]
+  uint32_t* step_[kWorld] = {};  // device USM, one counter per rank
+};
+
+}  // namespace b70::rt

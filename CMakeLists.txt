@@ -66,3 +66,9 @@ foreach(t rmsnorm hyper_connection attention qsa ple oracle_layers)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} b70_layers)
 endforeach()
+
+# ---- two-card runtime: context, pack upload, host-USM all-reduce ------------------------------------
+add_library(b70_rt STATIC src/runtime/cluster.cpp)
+target_link_libraries(b70_rt PUBLIC b70_io b70_sycl)
+add_executable(test_cluster tests/test_cluster.cpp)
+target_link_libraries(test_cluster b70_rt)
