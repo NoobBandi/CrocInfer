@@ -104,15 +104,107 @@ attention reads kv head h / 8 (`repeat_kv`), so contiguous halves keep every dep
 | tag | value | meaning | consumer |
 |---|---:|---|---|
 | `row_major` | 0 | source orientation, C order | norms, conv weights, embeddings, buffers, the n-gram table |
-| `kn` | 1 | nn.Linear weight transposed: W[K, N] row major, y = x @ W | gemv_small (`Desc::w` is [K, N] fp8; the BF16 KN weights of this checkpoint need a bf16 variant or the FP8 conversion option) |
-| `kn_block_scale` | 2 | F32 [K/128, N/128] scales of an FP8 KN weight | gemv_small `Desc::scale` (unused: no FP8 dense weights yet) |
+| `kn` | 1 | nn.Linear weight transposed: W[K, N] row major, y = x @ W | BF16: gemv_kn (include/b70/gemv_kn.h); FP8 (`--dense-fp8`): gemv_small with `scale_per_col` |
+| `kn_block_scale` | 2 | F32 [K/128, N/128] scales of an FP8 KN weight | gemv_small `Desc::scale` (unused: the checkpoint has no block-FP8 dense weights) |
 | `ekn` | 3 | expert stack [E, K, N] row major | moe_decode `w13` [E, K, N2], `w2` [E, N2/2, H] |
 | `ekn_block_scale` | 4 | F32 [E, K/128, N/128] | moe_decode `s13`, `s2` |
+| `kn_col_scale` | 5 | F32 [N] per-output-column scales of an FP8 KN weight, named `<weight>_scale` | gemv_small `Desc::scale` with `scale_per_col` (`--dense-fp8` packs only) |
 
 FP8 bytes are the source e4m3fn bytes unchanged. Scales are the checkpoint's `weight_scale_inv` values
 unchanged, i.e. the dequantisation multipliers (w = fp8 * scale); the kernels' 2^-8 decode trick
-multiplies by 256 internally. BF16 stays BF16 (an FP8 conversion of the dense projections can come
-later as an option, with `kn_block_scale` tensors next to the weights).
+multiplies by 256 internally. BF16 stays BF16 unless the pack is written with `--dense-fp8` (below).
+The runtime picks the kernel per projection from the entry's dtype: BF16 `kn` -> gemv_kn, F8_E4M3 `kn`
+(+ `<name>_scale`, `kn_col_scale`) -> gemv_small; metadata `dense_fp8` records the options used.
+
+### Why KN for BF16 too (gemv_kn vs row_gemv, measured 2026-12-16)
+
+Every BF16 projection is stored KN. The alternative, the source orientation [N, K] read by `row_gemv`
+(include/b70/gemv_bf16.h, used by the HC and PLE layer kernels on checkpoint tensors), was measured
+against gemv_kn on the same bytes for every per-rank dense shape at M = 1, 4 and 8 (`test_gemv_kn
+bench`, card 1, weights streamed from DRAM, graph time per call): KN is faster on every shape at every
+M (1.2-2.7x; the gap grows with M because row_gemv's SIMT FMAs scale with M while gemv_kn's bf16 DPAS
+does not), and row_gemv cannot run K = 256 (HC up, shared-expert down). There is no `nk` layout. The HC
+and PLE kernels have to move their down / inject / key / value GEMVs to gemv_kn on the pack tensors
+(row_gemv's HC-down epilogue becomes an epilogue on the gemv_kn output).
+
+"% floor" = (weight bytes / 585 GB/s) / time; 585 GB/s is the measured streaming read rate (peak 608),
+so the 508 MB lm_head slightly exceeds it. The small shapes are latency bound (~1.5-2 us per launch in a
+graph whatever the size).
+
+| K x N | role (calls/token/rank) | BF16 MB | KN BF16 us (M=1/4/8) | KN % floor (M=1/4/8) | row_gemv [N,K] us (M=1/4/8) | FP8 gemv_small us (M=1/4/8) | FP8 % floor (M=1/4/8) |
+|---|---|---:|---|---|---|---|---|
+| 2048x4096 | in_proj_qkv (30), q_proj (10) (40) | 16.777 | 31.54 / 33.12 / 33.70 | 91 / 87 / 85 | 43.25 / 55.77 / 71.69 | 17.76 / 19.95 / 24.03 | 81 / 72 / 60 |
+| 2048x2048 | in_proj_z, out_proj (30 each), o_proj (10), ple value (1) (81) | 8.389 | 16.38 / 17.74 / 17.24 | 88 / 81 / 83 | 23.25 / 31.69 / 38.12 | 9.63 / 11.08 / 13.91 | 75 / 65 / 52 |
+| 2048x16 | in_proj_a, in_proj_b (30 each) (60) | 0.066 | 2.15 / 2.48 / 2.88 | 5 / 4 / 4 | 2.68 / 3.66 / 4.94 | stays BF16 | |
+| 2048x32 | fused in_proj_a + b (not packed) | 0.131 | 2.07 / 2.37 / 2.66 | 11 / 10 / 8 | 3.19 / 4.13 / 5.22 | stays BF16 | |
+| 2048x256 | k/v_proj (20), router (40), shared gate/up (80) (140) | 1.049 | 3.63 / 3.88 / 4.05 | 49 / 46 / 44 | 4.68 / 5.44 / 6.47 | 2.93 / 3.23 / 4.10 (router stays BF16) | 31 / 28 / 22 |
+| 2048x512 | fused shared gate + up, or k + v (not packed) | 2.097 | 5.37 / 5.66 / 5.75 | 67 / 63 / 62 | 6.91 / 9.16 / 11.50 | 4.22 / 4.99 / 7.23 | 43 / 36 / 25 |
+| 2048x640 | QSA index_qk_proj (10) | 2.621 | 6.53 / 6.84 / 7.18 | 69 / 66 / 62 | 8.45 / 11.61 / 15.28 | 4.41 / 5.36 / 7.67 | 51 / 42 / 29 |
+| 8192x256 | HC input_mix down (81) | 4.194 | 9.52 / 10.00 / 10.42 | 75 / 72 / 69 | 13.41 / 17.75 / 22.67 | 6.14 / 7.11 / 8.44 | 58 / 50 / 42 |
+| 256x8192 | HC input_mix up (81) | 4.194 | 8.63 / 9.18 / 9.09 | 83 / 78 / 79 | n/a (K % 512) | 5.23 / 5.95 / 7.76 | 70 / 61 / 47 |
+| 8192x4 | HC block_inject (80) | 0.066 | 2.32 / 2.39 / 2.54 | 5 / 5 / 4 | 3.57 / 5.53 / 6.77 | stays BF16 | |
+| 2048x1 | shared_expert_gate (40) | 0.004 | 1.40 / 1.67 / 1.81 | 0 / 0 / 0 | 2.50 / 3.49 / 4.79 | stays BF16 | |
+| 256x2048 | shared_expert down (40) | 1.049 | 3.06 / 3.24 / 3.32 | 59 / 55 / 54 | n/a (K % 512) | 2.34 / 2.67 / 3.11 | 39 / 34 / 29 |
+| 2048x8192 | ple key_proj (1) | 33.554 | 61.43 / 66.13 / 63.81 | 93 / 87 / 90 | 79.56 / 102.70 / 130.29 | 34.27 / 39.44 / 45.80 | 84 / 73 / 63 |
+| 2048x124160 | lm_head (vocab half) (1) | 508.559 | 850.99 / 868.78 / 873.20 | 102 / 100 / 100 | 1091.55 / 1412.71 / 1839.05 | 444.63 / 499.15 / 575.27 | 98 / 87 / 76 |
+
+Summed over a decode step (calls x time, these shapes only): BF16 KN 6.04 / 6.40 / 6.48 ms per rank at
+M = 1 / 4 / 8 against a 4.78 ms read floor; dense FP8 3.81 / 4.31 / 5.25 ms against 2.41 ms. Fusing
+in_proj_a + b into one 2048 x 32 tensor would save another ~2 us per linear-attention layer; the
+skinny shapes (2048x16, 8192x4, 2048x1: 180 calls) cost ~0.4 ms per token at any M.
+
+## Dense FP8 option (`--dense-fp8`)
+
+`b70-pack ... --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]` stores every BF16 KN
+projection that passes the filters as F8_E4M3 `kn` under its usual name plus `<name>_scale`, F32 [N],
+layout `kn_col_scale` (w[k, n] = fp8[k, n] * scale[n]), which is gemv_small's `scale_per_col` input.
+The conversion is the vLLM plugin's dense_fp8.py, bit for bit (checked against torch's float8_e4m3fn
+cast by `tests/pack_check.py --synthetic --dense-fp8`): scale[n] = max(amax_k |w[n, k]|, 1e-12) / 448
+over this rank's K slice (row-split tensors: each rank scales its own half), fp8 = round-to-nearest-even
+of clamp(w / scale, +-448). The plugin ran the same conversion in production with NLL on fixed text
+en/zh/code 1.926/1.266/0.881 (BF16) -> 1.934/1.261/0.877 (FP8).
+
+Filters (src/tools/pack_plan.h `PlanOptions`):
+- shape: gemv_small's per-column XMX rule (`gemv_small::check`, `choose`): N >= 64, N % 16 == 0,
+  K % 32 == 0. in_proj_a / in_proj_b (N = 16), block_inject (N = 4) and shared_expert_gate (N = 1)
+  stay BF16 for gemv_kn.
+- `--dense-fp8-skip` (searched regex on the pack name), default
+  `(^|\.)mlp\.gate\.weight$|shared_expert_gate\.weight$|^mtp\.`: the MoE router (routing precision,
+  the plugin's default skip) and MTP (the plugin kept it BF16 in the measurement above).
+- `--dense-fp8-min-numel` (per-rank K * N), default 0: everything else is converted, as in the
+  deployed plugin (QWEN4_XPU_GEMV_MIN_NUMEL=0).
+
+Real packs (`test_gemv_kn pack BF16PACK FP8PACK`, 17 tensors of layers 0, 1, 3 and lm_head): gemv_small
+on the FP8 pack matches the dequantised reference to ~1e-7 rel_l2 (the scale convention is right), and
+the FP8 output differs from the BF16 one by 2.1-2.8% rel_l2 (e4m3's 3-bit mantissa).
+
+Result: 425 projections per rank converted, rank file 18.997 GB instead of 20.322 GB (1513 tensors instead of 1088) (host file
+unchanged: write it from the BF16 run or reuse it, `--ranks 0,1`).
+
+## Decode weight reads per token
+
+Bytes one rank reads per decode token (M = 1, main model; experts at 8 of 256 active, all four expert
+tensors scaled by 8/256; embed_tokens one row; norms and conv weights included; the n-gram table is
+read from host memory and not counted), from `b70-pack --plan`:
+
+| part | BF16 pack MB | dense-FP8 pack MB |
+|---|---:|---:|
+| gated deltanet (30 layers) | 1011.56 | 509.22 |
+| full attention (10 layers) | 272.64 | 136.59 |
+| QSA indexer | 26.22 | 13.14 |
+| hyper-connections (81, replicated) | 686.05 | 349.05 |
+| shared expert | 125.83 | 63.32 |
+| router + shared-expert gate | 42.11 | 42.11 |
+| routed experts (8 of 256) | 503.44 | 503.44 |
+| PLE (device part) | 42.06 | 21.13 |
+| lm_head (vocab half) | 508.56 | 254.78 |
+| **total per token** | **3218.5** | **1892.8** |
+| weight-read floor at 585 GB/s | 5.502 ms | 3.236 ms |
+| floor without lm_head (MTP draft steps) | 4.632 ms | 2.800 ms |
+
+MTP (one layer, 88.8 MB per draft step in either pack: it stays BF16 by default) is extra. The floor is
+per rank; both ranks read in parallel, so it is also the per-token floor of the TP = 2 step (dense
+FP8: ~309 tok/s if nothing but weight reads took time).
 
 ## File format (version 1)
 
@@ -183,9 +275,11 @@ config.json verbatim, so the runtime needs no other file for the dimensions).
 scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx && cmake --build build"
 B70_DOCKER_ARGS="-v $MODEL:/model:ro" scripts/run.sh build/b70-pack --model /model --plan       # dry run
 B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT:/out" scripts/run.sh "build/b70-pack --model /model --out /out && build/b70-pack --verify /out/*.b70pack"
+B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT8:/out" scripts/run.sh "build/b70-pack --model /model --out /out --ranks 0,1 --dense-fp8"
 tests/pack_check.py --synthetic                          # tiny random checkpoint, every tensor vs numpy
-tests/pack_check.py --real $MODEL --pack-dir $OUT        # spot check of the real packs vs numpy
-build/test_io                                            # JSON, CRC-32C, safetensors reader
+tests/pack_check.py --synthetic --dense-fp8              # same with --dense-fp8: FP8 bytes and scales vs torch
+tests/pack_check.py --real $MODEL --pack-dir $OUT        # spot check of the real packs vs numpy (either kind)
+build/test_io                                            # JSON, CRC-32C, safetensors reader, e4m3 encoder
 ```
 
 The packer refuses to write when any non-vision source tensor is not consumed by the plan, and checks

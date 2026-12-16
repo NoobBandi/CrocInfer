@@ -79,4 +79,4 @@ target_link_libraries(test_cluster b70_rt)
 
 # BF16 KN GEMV vs gemv_small (FP8) vs row_gemv ([N, K]) on the real per-rank dense shapes.
 add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
-target_link_libraries(test_gemv_kn b70_kernels b70_layers)
+target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)

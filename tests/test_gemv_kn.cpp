@@ -9,6 +9,12 @@
 //                                      [N, K] (b70/gemv_bf16.h), and gemv_small (FP8, per-column
 //                                      scales): time and % of the 585 GB/s read floor
 //   test_gemv_kn sweep [M] [reps]    time every valid config per shape, print the best three
+//   test_gemv_kn pack BF16PACK FP8PACK [M]
+//                                      real weights: each dense projection of layers 0 and 3 (and
+//                                      lm_head) from a BF16 pack through gemv_kn and, when the
+//                                      --dense-fp8 pack holds it as FP8, through gemv_small with its
+//                                      kn_col_scale scales; both vs a CPU reference, plus the FP8
+//                                      quantisation error of the output (FP8 vs BF16 result)
 //
 //   B70_SHAPES="KxN,..." restricts the shapes; B70_XCFG="nc,kt,tpw" forces an XMX tile,
 //   B70_SCFG="wgs,rpl" the SIMT path. Timing: every batch streams >= 128 MB of distinct weight
@@ -22,6 +28,8 @@
 #include "b70/gemv_bf16.h"  // row_gemv: BF16 weights in source orientation [N, K]
 #include "b70/gemv_kn.h"
 #include "b70/gemv_small.h"
+#include "io/fp8.h"
+#include "io/pack_reader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -121,9 +129,9 @@ const std::vector<Shape> kAll = {
     {2048, 4096, 40, "in_proj_qkv (30), q_proj (10)"},
     {2048, 2048, 81, "in_proj_z, out_proj (30 each), o_proj (10), ple value (1)"},
     {2048, 16, 60, "in_proj_a, in_proj_b (30 each)"},
-    {2048, 32, 0, "fused in_proj_a | b"},
+    {2048, 32, 0, "fused in_proj_a + b"},
     {2048, 256, 140, "k/v_proj (20), router (40), shared gate/up (80)"},
-    {2048, 512, 0, "fused shared gate | up, or k | v"},
+    {2048, 512, 0, "fused shared gate + up, or k + v"},
     {2048, 640, 10, "QSA index_qk_proj"},
     {8192, 256, 81, "HC input_mix down"},
     {256, 8192, 81, "HC input_mix up"},
@@ -590,11 +598,117 @@ int cmd_sweep(Gpu& g, int M, int reps) {
   return 0;
 }
 
+// ---- real pack weights ---------------------------------------------------------------------
+
+int cmd_pack(Gpu& g, const std::string& bf_path, const std::string& f8_path, int M) {
+  using b70::io::DType;
+  using b70::pack::Layout;
+  b70::io::PackFile bf(bf_path), f8(f8_path);
+  Rig rig(g);
+  std::printf("pack check M=%d: %s vs %s (fp32 out; rel_l2 vs a double CPU reference)\n", M, bf_path.c_str(),
+              f8_path.c_str());
+  const std::vector<std::string> names = {
+      "layers.0.linear_attn.in_proj_qkv.weight", "layers.0.linear_attn.in_proj_z.weight",
+      "layers.0.linear_attn.in_proj_a.weight", "layers.0.linear_attn.out_proj.weight",
+      "layers.3.self_attn.q_proj.weight", "layers.3.self_attn.k_proj.weight", "layers.3.self_attn.o_proj.weight",
+      "layers.3.self_attn.indexer.index_qk_proj.weight", "layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+      "layers.0.attn_hyper_connection.input_mix_weight_up.weight", "layers.0.attn_hyper_connection.block_inject_weight.weight",
+      "layers.0.mlp.gate.weight", "layers.0.mlp.shared_expert_gate.weight", "layers.0.mlp.shared_expert.up_proj.weight",
+      "layers.0.mlp.shared_expert.down_proj.weight", "layers.1.ple.key_proj.weight", "lm_head.weight"};
+  uint8_t* wd = static_cast<uint8_t*>(g.alloc(Rig::kBig));
+  float* sd = static_cast<float*>(g.alloc(124160 * 4));
+  Rng rng(99);
+  bool all = true;
+  for (const std::string& n : names) {
+    const auto& tb = bf.get(n, Layout::KN, DType::BF16);
+    const int K = static_cast<int>(tb.dim(0)), N = static_cast<int>(tb.dim(1));
+    std::vector<uint16_t> x_h(static_cast<size_t>(M) * K);
+    for (auto& v : x_h) v = fbf16(rng.uni(-2.f, 2.f));
+    g.q.memcpy(rig.x, x_h.data(), x_h.size() * 2).wait();
+    std::vector<uint16_t> w_h(reinterpret_cast<const uint16_t*>(tb.data),
+                              reinterpret_cast<const uint16_t*>(tb.data) + tb.nbytes / 2);
+    const std::vector<double> ref = ref_gemv(w_h, x_h, M, K, N);
+    g.q.memcpy(wd, tb.data, tb.nbytes).wait();
+    gb::Desc d;
+    d.M = M;
+    d.K = K;
+    d.N = N;
+    d.x = rig.x;
+    d.ldx = K;
+    d.w = reinterpret_cast<const uint16_t*>(wd);
+    d.out = rig.out;
+    d.out_f32 = true;
+    d.ldo = N;
+    const gb::Config c = gb::choose(M, K, N);
+    gb::run(g.q, d, c, rig.scratch, rig.ctr).wait();
+    std::vector<float> y_bf(static_cast<size_t>(M) * N);
+    g.q.memcpy(y_bf.data(), rig.out, y_bf.size() * 4).wait();
+    auto rel = [](const std::vector<float>& a, const std::vector<double>& r) {
+      double num = 0, den = 0;
+      for (size_t i = 0; i < r.size(); ++i) {
+        const double e = std::isfinite(a[i]) ? a[i] - r[i] : 1e30;
+        num += e * e;
+        den += r[i] * r[i];
+      }
+      return std::sqrt(num / std::max(den, 1e-30));
+    };
+    const double e_bf = rel(y_bf, ref);
+    bool ok = e_bf < 2e-6;
+    std::printf("  %-62s %6dx%-6d gemv_kn %-14s %.1e", n.c_str(), K, N, gb::describe(c).c_str(), e_bf);
+    const auto* tq = f8.find(n);
+    if (tq && tq->dtype == DType::F8_E4M3) {
+      const auto& tsc = f8.get(n + "_scale", Layout::KNColScale, DType::F32);
+      const bool shape_ok = tq->layout == Layout::KN && tq->dim(0) == K && tq->dim(1) == N && tsc.dim(0) == N;
+      g.q.memcpy(wd, tq->data, tq->nbytes).wait();
+      g.q.memcpy(sd, tsc.data, tsc.nbytes).wait();
+      gs::Desc fd;
+      fd.M = M;
+      fd.K = K;
+      fd.N = N;
+      fd.x = rig.x;
+      fd.ldx = K;
+      fd.w = wd;
+      fd.scale = sd;
+      fd.scale_per_col = true;
+      fd.out = rig.out;
+      fd.out_f32 = true;
+      fd.ldo = N;
+      const gs::Config fc = gs::choose(M, K, N);
+      gs::run(g.q, fd, fc, rig.scratch, rig.ctr).wait();
+      std::vector<float> y8(static_cast<size_t>(M) * N);
+      g.q.memcpy(y8.data(), rig.out, y8.size() * 4).wait();
+      // reference on the dequantised FP8 weight
+      const float* sc = reinterpret_cast<const float*>(tsc.data);
+      std::vector<double> r8(static_cast<size_t>(M) * N, 0.0);
+      float lut[256];
+      for (int b = 0; b < 256; ++b) lut[b] = b70::fp8::e4m3_to_float(static_cast<uint8_t>(b));
+      for (int k = 0; k < K; ++k) {
+        const uint8_t* row = tq->data + static_cast<size_t>(k) * N;
+        for (int m = 0; m < M; ++m) {
+          const double xv = bf16f(x_h[static_cast<size_t>(m) * K + k]);
+          double* yr = r8.data() + static_cast<size_t>(m) * N;
+          for (int nn = 0; nn < N; ++nn) yr[nn] += xv * (static_cast<double>(lut[row[nn]]) * sc[nn]);
+        }
+      }
+      const double e8 = rel(y8, r8), eq = rel(y8, ref);
+      ok = ok && shape_ok && e8 < 2e-6 && eq < 0.1;
+      std::printf(" | FP8 gemv_small %-14s %.1e | FP8 vs BF16 output %.2e", gs::describe(fc).c_str(), e8, eq);
+    } else {
+      std::printf(" | stays BF16 in the FP8 pack%s", tq && tq->dtype == DType::BF16 ? "" : " (MISSING)");
+      ok = ok && tq && tq->dtype == DType::BF16 && f8.find(n + "_scale") == nullptr;
+    }
+    std::printf("  %s\n", ok ? "ok" : "FAIL");
+    all &= ok;
+  }
+  std::printf("%s\n", all ? "ALL OK" : "SOME FAILED");
+  return all ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "check";
-  const int M = argc > 2 ? std::atoi(argv[2]) : 1;
+  const int M = argc > 2 && cmd != "pack" ? std::atoi(argv[2]) : 1;
   const int reps = argc > 3 ? std::atoi(argv[3]) : 7;
   Gpu g;
   std::printf("device: %s\n", g.q.get_device().get_info<sycl::info::device::name>().c_str());
@@ -602,6 +716,7 @@ int main(int argc, char** argv) {
   if (cmd == "check") return cmd_check(g, M);
   if (cmd == "bench") return cmd_bench(g, M, reps);
   if (cmd == "sweep") return cmd_sweep(g, M, reps);
+  if (cmd == "pack" && argc > 3) return cmd_pack(g, argv[2], argv[3], argc > 4 ? std::atoi(argv[4]) : 2);
   std::printf("unknown command %s\n", cmd.c_str());
   return 2;
 }
