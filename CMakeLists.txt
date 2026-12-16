@@ -5,18 +5,23 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-# Ahead-of-time compile for Battlemage G31 (Arc Pro B70) only.
-add_compile_options(-fsycl -fsycl-targets=spir64_gen -Wall)
-add_link_options(-fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
+add_compile_options(-Wall)
+# SYCL targets link b70_sycl: ahead-of-time compile for Battlemage G31 (Arc Pro B70) only. Host-only
+# code (loader, packer, tokenizer) is built without -fsycl.
+add_library(b70_sycl INTERFACE)
+target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
 add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp)
 target_include_directories(b70_kernels PUBLIC include)
+target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
 
 add_library(b70_runtime STATIC src/runtime/persistent.cpp)
 target_include_directories(b70_runtime PUBLIC include)
+target_link_libraries(b70_runtime PUBLIC b70_sycl)
 
 add_executable(test_persistent tests/test_persistent.cpp)
 target_link_libraries(test_persistent b70_kernels b70_runtime)
@@ -28,7 +33,27 @@ target_link_libraries(test_gemv_small b70_kernels b70_runtime)
 # (position independent) so the device code is linked into the .so itself; libsycl stays dynamic.
 add_library(b70_gemv_c SHARED src/capi/gemv_c.cpp src/kernels/gemv_small.cpp)
 target_include_directories(b70_gemv_c PRIVATE include)
+target_link_libraries(b70_gemv_c PRIVATE b70_sycl)
 set_target_properties(b70_gemv_c PROPERTIES OUTPUT_NAME b70_gemv POSITION_INDEPENDENT_CODE ON
                       CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 # Intel math / compiler runtime (libsvml, libimf, libirng, libintlc) linked in statically.
 target_link_options(b70_gemv_c PRIVATE -static-intel)
+
+# ---- host side: model files and tokenizer (no SYCL) ------------------------------------------------
+find_package(Threads REQUIRED)
+add_library(b70_io STATIC src/io/json.cpp src/io/crc32c.cpp src/io/safetensors.cpp src/io/pack_reader.cpp)
+target_include_directories(b70_io PUBLIC src)
+target_link_libraries(b70_io PUBLIC Threads::Threads)
+
+add_executable(b70-pack src/tools/pack.cpp src/tools/pack_plan.cpp)
+target_link_libraries(b70-pack b70_io)
+
+add_library(b70_tokenizer STATIC src/tokenizer/pretokenize.cpp src/tokenizer/tokenizer.cpp
+            src/tokenizer/chat_template.cpp)
+target_link_libraries(b70_tokenizer PUBLIC b70_io)
+
+add_executable(b70-tokenize src/tools/tokenize.cpp)
+target_link_libraries(b70-tokenize b70_tokenizer)
+
+add_executable(test_io tests/test_io.cpp)
+target_link_libraries(test_io b70_io)
