@@ -12,7 +12,7 @@ add_library(b70_sycl INTERFACE)
 target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
-add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp)
+add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gemv_kn.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -72,3 +72,7 @@ add_library(b70_rt STATIC src/runtime/cluster.cpp)
 target_link_libraries(b70_rt PUBLIC b70_io b70_sycl)
 add_executable(test_cluster tests/test_cluster.cpp)
 target_link_libraries(test_cluster b70_rt)
+
+# BF16 KN GEMV vs gemv_small (FP8) vs row_gemv ([N, K]) on the real per-rank dense shapes.
+add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
+target_link_libraries(test_gemv_kn b70_kernels b70_layers)
