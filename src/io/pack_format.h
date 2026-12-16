@@ -30,6 +30,7 @@ enum class Layout : uint8_t {
   KNBlockScale = 2,   // fp32 [K/128, N/128] block scales of an FP8 KN weight
   EKN = 3,            // expert-stacked weights [E, K, N] row major (moe_decode w13 / w2)
   EKNBlockScale = 4,  // fp32 [E, K/128, N/128] block scales of an EKN weight
+  KNColScale = 5,     // fp32 [N] per-output-column scales of an FP8 KN weight: w[k, n] = fp8 * scale[n]
 };
 
 // How the tensor relates to the unsplit model tensor.

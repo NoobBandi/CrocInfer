@@ -3,10 +3,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <thread>
+
+#include "io/fp8.h"
 
 namespace b70::pack {
 namespace {
@@ -82,6 +86,68 @@ void kn_pack(uint8_t* dst, const std::vector<Piece>& pieces, int64_t K_total, in
   });
 }
 
+// ---- dense FP8 (--dense-fp8) ----------------------------------------------------------------
+
+inline float bf16_bits_to_float(uint16_t b) {
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+// Per-output-column scales of the KN [kc, sum(rows)] matrix the pieces form: amax over the rank's K
+// slice of the BF16 source row / 448, clamped at 1e-12 (fp32 arithmetic, as torch does it).
+std::vector<float> fp8_col_scales(const std::vector<Piece>& pieces, int64_t K_total, int64_t k0, int64_t kc, int threads) {
+  int64_t n_out = 0;
+  for (const auto& p : pieces) n_out += p.rows;
+  std::vector<float> sc(static_cast<size_t>(n_out));
+  std::vector<std::pair<const Piece*, int64_t>> rows;  // (piece, row in piece) per output column
+  for (const auto& p : pieces)
+    for (int64_t j = 0; j < p.rows; ++j) rows.push_back({&p, j});
+  parallel_for((n_out + 255) / 256, threads, [&](int64_t blk) {
+    for (int64_t n = blk * 256; n < std::min(n_out, blk * 256 + 256); ++n) {
+      const Piece& p = *rows[n].first;
+      const uint16_t* r = reinterpret_cast<const uint16_t*>(p.src) + (p.row_begin + rows[n].second) * K_total + k0;
+      float amax = 0.f;
+      for (int64_t k = 0; k < kc; ++k) amax = std::max(amax, std::fabs(bf16_bits_to_float(r[k])));
+      sc[n] = std::max(amax, 1e-12f) / fp8::kE4M3Max;
+    }
+  });
+  return sc;
+}
+
+// dst[k, n] = e4m3(clamp(w[n, k0 + k] / scale[n], +-448)), KN [kc, n_out] row major.
+void fp8_kn_pack(uint8_t* dst, const std::vector<Piece>& pieces, int64_t K_total, int64_t k0, int64_t kc, int threads) {
+  const std::vector<float> sc = fp8_col_scales(pieces, K_total, k0, kc, threads);
+  int64_t n_out = 0;
+  for (const auto& p : pieces) n_out += p.rows;
+  const int64_t chunks = threads > 1 ? std::min<int64_t>(threads * 4, (kc + 31) / 32) : 1;
+  const int64_t per = (kc + chunks - 1) / chunks;
+  parallel_for(chunks, threads, [&](int64_t c) {
+    const int64_t kb = c * per, ke = std::min(kc, kb + per);
+    constexpr int64_t TB = 32;
+    int64_t noff = 0;
+    for (const auto& p : pieces) {
+      const uint16_t* s = reinterpret_cast<const uint16_t*>(p.src);
+      for (int64_t k1 = kb; k1 < ke; k1 += TB) {
+        const int64_t k2 = std::min(ke, k1 + TB);
+        for (int64_t j1 = 0; j1 < p.rows; j1 += TB) {
+          const int64_t j2 = std::min(p.rows, j1 + TB);
+          for (int64_t k = k1; k < k2; ++k) {
+            uint8_t* d = dst + k * n_out + noff;
+            for (int64_t j = j1; j < j2; ++j) {
+              float v = bf16_bits_to_float(s[(p.row_begin + j) * K_total + k0 + k]) / sc[noff + j];
+              v = std::min(fp8::kE4M3Max, std::max(-fp8::kE4M3Max, v));
+              d[j] = fp8::e4m3_from_float(v);
+            }
+          }
+        }
+      }
+      noff += p.rows;
+    }
+  });
+}
+
 std::string shape_str(const std::vector<int64_t>& s) {
   std::string o = "[";
   for (size_t i = 0; i < s.size(); ++i) o += (i ? ", " : "") + std::to_string(s[i]);
@@ -90,8 +156,8 @@ std::string shape_str(const std::vector<int64_t>& s) {
 
 class Planner {
  public:
-  Planner(const io::SafetensorsModel& m, const ModelDims& d, int rank, int world, int threads)
-      : m_(m), d_(d), r_(rank), w_(world), threads_(threads) {}
+  Planner(const io::SafetensorsModel& m, const ModelDims& d, int rank, int world, int threads, const PlanOptions& opt)
+      : m_(m), d_(d), r_(rank), w_(world), threads_(threads), opt_(opt), skip_(opt.dense_fp8_skip) {}
 
   std::vector<PlanEntry> out;
 
@@ -169,11 +235,32 @@ class Planner {
     }
     const int64_t k0 = in_cols.first, kc = in_cols.second;
     if (k0 < 0 || k0 + kc > K) throw std::runtime_error("kn: column range out of bounds for " + s);
+    const int th = threads_;
+    if (dense_fp8(dst, t.dtype, kc, n_out)) {
+      // FP8 KN weight under the same name, per-column scales next to it (gemv_small scale_per_col)
+      auto& e = add(dst, DType::F8_E4M3, Layout::KN, split, {kc, n_out}, cat);
+      e.sources = {s};
+      e.fill = [pieces, K, k0, kc, th](uint8_t* d) { fp8_kn_pack(d, pieces, K, k0, kc, th); };
+      auto& sc = add(dst + "_scale", DType::F32, Layout::KNColScale, split, {n_out}, cat);
+      sc.sources = {s};
+      sc.fill = [pieces, K, k0, kc, th](uint8_t* d) {
+        const std::vector<float> v = fp8_col_scales(pieces, K, k0, kc, th);
+        std::memcpy(d, v.data(), v.size() * 4);
+      };
+      return;
+    }
     auto& e = add(dst, t.dtype, Layout::KN, split, {kc, n_out}, cat);
     e.sources = {s};
     const size_t es = io::dtype_size(t.dtype);
-    const int th = threads_;
     e.fill = [pieces, K, k0, kc, es, th](uint8_t* d) { kn_pack(d, pieces, K, k0, kc, es, th); };
+  }
+
+  // --dense-fp8 filter for a KN projection of this rank: BF16, a shape gemv_small runs with
+  // per-column scales, at least the minimum size, not on the skip list.
+  bool dense_fp8(const std::string& dst, DType dt, int64_t K, int64_t N) const {
+    if (!opt_.dense_fp8 || dt != DType::BF16) return false;
+    if (!dense_fp8_shape_ok(K, N) || K * N < opt_.dense_fp8_min_numel) return false;
+    return !std::regex_search(dst, skip_);
   }
 
   // Whole-matrix helpers.
@@ -431,6 +518,8 @@ class Planner {
   const io::SafetensorsModel& m_;
   const ModelDims& d_;
   int r_, w_, threads_;
+  PlanOptions opt_;
+  std::regex skip_;
 };
 
 int geti(const json::Value& c, const char* k) { return static_cast<int>(c.at(k).as_int()); }
@@ -489,9 +578,9 @@ ModelDims read_dims(const json::Value& config, const io::SafetensorsModel& model
 }
 
 std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const ModelDims& dims, int rank, int world,
-                                  int threads) {
+                                  int threads, const PlanOptions& opt) {
   if (world < 1 || (rank != kHostRank && (rank < 0 || rank >= world))) throw std::runtime_error("bad rank/world");
-  Planner p(model, dims, rank, world, threads);
+  Planner p(model, dims, rank, world, threads, opt);
   p.run();
   std::set<std::string> names;
   for (const auto& e : p.out)

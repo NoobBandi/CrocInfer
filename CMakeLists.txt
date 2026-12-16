@@ -47,6 +47,9 @@ target_link_libraries(b70_io PUBLIC Threads::Threads)
 
 add_executable(b70-pack src/tools/pack.cpp src/tools/pack_plan.cpp)
 target_link_libraries(b70-pack b70_io)
+# icpx defaults to -fp-model=fast (division by reciprocal multiply): the --dense-fp8 scales and FP8
+# bytes must be IEEE-exact to match torch's conversion bit for bit.
+target_compile_options(b70-pack PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 add_library(b70_tokenizer STATIC src/tokenizer/pretokenize.cpp src/tokenizer/tokenizer.cpp
             src/tokenizer/chat_template.cpp)
@@ -57,6 +60,7 @@ target_link_libraries(b70-tokenize b70_tokenizer)
 
 add_executable(test_io tests/test_io.cpp)
 target_link_libraries(test_io b70_io)
+target_compile_options(test_io PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 # Layer kernels (norms, hyper-connections, PLE, attention, QSA) with CPU-reference tests.
 add_library(b70_layers STATIC src/kernels/rmsnorm.cpp src/kernels/gemv_bf16.cpp src/kernels/hyper_connection.cpp src/kernels/attention.cpp src/kernels/qsa.cpp src/kernels/ple.cpp)

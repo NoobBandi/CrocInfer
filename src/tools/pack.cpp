@@ -6,6 +6,9 @@
 //   b70-pack --model DIR --plan                 the pack plan of every output file and a byte summary
 //   b70-pack --model DIR --out DIR [--ranks 0,1,host] [--threads N]
 //                                               write <out>/<prefix>.rank{0,1}.b70pack, <prefix>.host.b70pack
+//   --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]
+//                                               store the BF16 dense projections as FP8 e4m3 KN with
+//                                               per-column scales (tools/pack_plan.h PlanOptions)
 //   b70-pack --verify FILE...                   re-check header, directory and every tensor CRC
 //
 // Every source tensor except the vision tower must be consumed by some output file; the run fails
@@ -47,12 +50,13 @@ struct Args {
   int threads = 0;
   bool inventory = false, plan = false, verify = false;
   std::vector<std::string> verify_files;
+  pack::PlanOptions opt;
 };
 
 [[noreturn]] void usage() {
   std::fprintf(stderr,
                "usage: b70-pack --model DIR (--inventory | --plan | --out DIR [--ranks 0,1,host] [--prefix NAME])\n"
-               "                [--world 2] [--threads N]\n"
+               "                [--world 2] [--threads N] [--dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]]\n"
                "       b70-pack --verify FILE...\n");
   std::exit(2);
 }
@@ -74,6 +78,9 @@ Args parse_args(int argc, char** argv) {
     else if (s == "--inventory") a.inventory = true;
     else if (s == "--plan") a.plan = true;
     else if (s == "--verify") a.verify = true;
+    else if (s == "--dense-fp8") a.opt.dense_fp8 = true;
+    else if (s == "--dense-fp8-min-numel") a.opt.dense_fp8_min_numel = std::stoll(next());
+    else if (s == "--dense-fp8-skip") a.opt.dense_fp8_skip = next();
     else if (s == "--ranks") {
       ranks_given = true;
       std::string v = next();
@@ -219,6 +226,17 @@ std::string make_meta(const Args& a, int rank, const pack::ModelDims& d, const j
   m.set("format", json::Value::make_string("b70pack"));
   m.set("version", json::Value::make_int(pack::kVersion));
   m.set("packer", json::Value::make_string("b70-pack 1"));
+  // Dense projection precision; the runtime picks gemv_kn (BF16) or gemv_small (FP8, per-column
+  // scales) per tensor from its dtype, the scale tensor being `<name>_scale` (kn_col_scale).
+  json::Value fp8 = json::Value::make_object();
+  fp8.set("enabled", json::Value::make_bool(a.opt.dense_fp8));
+  if (a.opt.dense_fp8) {
+    fp8.set("min_numel", json::Value::make_int(a.opt.dense_fp8_min_numel));
+    fp8.set("skip", json::Value::make_string(a.opt.dense_fp8_skip));
+    fp8.set("shape_rule", json::Value::make_string("N >= 64, N % 16 == 0, K % 32 == 0 (gemv_small per-column scales)"));
+    fp8.set("scale", json::Value::make_string("fp32 [N] = max(amax_k |w|, 1e-12) / 448; fp8 = rne(clamp(w / scale, +-448))"));
+  }
+  m.set("dense_fp8", fp8);
   m.set("model", json::Value::make_string(fs::path(a.model).lexically_normal().filename().string()));
   m.set("rank", json::Value::make_int(rank));
   m.set("world", json::Value::make_int(a.world));
@@ -363,8 +381,8 @@ int main(int argc, char** argv) {
     // Coverage is checked on the full set of outputs (rank 0 and the host file cover every tensor).
     {
       std::vector<std::vector<pack::PlanEntry>> all;
-      for (int r = 0; r < a.world; ++r) all.push_back(pack::build_plan(model, dims, r, a.world, a.threads));
-      all.push_back(pack::build_plan(model, dims, pack::kHostRank, a.world, a.threads));
+      for (int r = 0; r < a.world; ++r) all.push_back(pack::build_plan(model, dims, r, a.world, a.threads, a.opt));
+      all.push_back(pack::build_plan(model, dims, pack::kHostRank, a.world, a.threads, a.opt));
       check_coverage(model, all);
       if (a.plan) {
         std::vector<int> ranks;
@@ -376,7 +394,7 @@ int main(int argc, char** argv) {
     }
     fs::create_directories(a.out);
     for (int r : a.ranks) {
-      auto plan = pack::build_plan(model, dims, r, a.world, a.threads);
+      auto plan = pack::build_plan(model, dims, r, a.world, a.threads, a.opt);
       const std::string path = (fs::path(a.out) / (a.prefix + "." + file_label(r) + ".b70pack")).string();
       write_pack(a, r, plan, make_meta(a, r, dims, config, plan.size()), path);
     }

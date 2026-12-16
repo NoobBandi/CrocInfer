@@ -21,6 +21,7 @@ const char* layout_name(Layout l) {
     case Layout::KNBlockScale: return "kn_block_scale";
     case Layout::EKN: return "ekn";
     case Layout::EKNBlockScale: return "ekn_block_scale";
+    case Layout::KNColScale: return "kn_col_scale";
   }
   return "?";
 }

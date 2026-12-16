@@ -45,10 +45,27 @@ struct PlanEntry {
   std::string category;  // for the summary table
 };
 
+// Packing options. dense_fp8: every BF16 KN projection that passes the filters below is stored as
+// FP8 e4m3 KN (same name) plus `<name>_scale`, fp32 [N] per-output-column scales (layout
+// kn_col_scale, w = fp8 * scale), the layout gemv_small reads with Desc::scale_per_col. Scales are
+// amax over the rank's K slice / 448 (clamped at 1e-12), the weight w / scale clamped to +-448
+// and rounded to nearest even -- the vLLM plugin's dense_fp8.py conversion.
+struct PlanOptions {
+  bool dense_fp8 = false;
+  int64_t dense_fp8_min_numel = 0;  // per-rank K * N below this stays BF16
+  // Pack names (regex, searched) that stay BF16: the MoE router and the shared-expert gate (routing
+  // precision), MTP (the plugin's quality measurement kept it BF16).
+  std::string dense_fp8_skip = R"((^|\.)mlp\.gate\.weight$|shared_expert_gate\.weight$|^mtp\.)";
+};
+
+// Shapes gemv_small runs with per-column scales (gemv_small::check / choose, XMX path): N >= 64,
+// N % 16 == 0, K % 32 == 0. Skinnier projections stay BF16 (gemv_kn).
+inline bool dense_fp8_shape_ok(int64_t K, int64_t N) { return N >= 64 && N % 16 == 0 && K % 32 == 0; }
+
 // rank in [0, world) for a device file, kHostRank for the host file. world must be 2 for now (the
 // split factors are fixed); the code is written for any world that divides the head/expert counts.
 std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const ModelDims& dims, int rank, int world,
-                                  int threads);
+                                  int threads, const PlanOptions& opt = {});
 
 // Source tensors no plan consumes on purpose (vision tower).
 bool ignored_source(const std::string& name);
