@@ -36,7 +36,7 @@ enum class Reduce : int { LastArriver = 0, TwoKernel = 1 };
 
 struct Desc {
   int M = 1, K = 0, N = 0;
-  const uint16_t* x = nullptr;  // [M, K] bf16, row stride ldx (elements, even)
+  const uint16_t* x = nullptr;  // [M, K] bf16, row stride ldx (elements, multiple of 8), 16 B aligned
   int ldx = 0;
   const uint16_t* w = nullptr;  // [K, N] bf16 row major, 64 B aligned
   void* out = nullptr;          // [M, N], row stride ldo
@@ -53,7 +53,7 @@ struct Config {
   Reduce reduce = Reduce::LastArriver;
   // SIMT skinny path
   int wgs = 128;  // lanes per work-group: 64, 128, 256 or 512
-  int rpl = 4;    // 16-byte chunks per lane: 1, 2, 4 or 8
+  int rpl = 2;    // 16-byte chunks per lane: 1, 2 or 4
 };
 
 // Empty string when the pair is supported, else the reason.

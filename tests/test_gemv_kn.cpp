@@ -5,16 +5,21 @@
 //
 //   test_gemv_kn check [M]           every shape: default config, bf16 and fp32 out, both XMX
 //                                      reductions, vs a double CPU reference; bit-exact reruns
-//   test_gemv_kn bench [M] [reps]    per shape: BF16 GEMV and gemv_small (FP8, per-column
-//                                      scales) time, GB/s and % of the 585 GB/s floor
+//   test_gemv_kn bench [M] [reps]    per shape: KN BF16 GEMV, row_gemv on the same bytes as
+//                                      [N, K] (b70/gemv_bf16.h), and gemv_small (FP8, per-column
+//                                      scales): time and % of the 585 GB/s read floor
 //   test_gemv_kn sweep [M] [reps]    time every valid config per shape, print the best three
 //
 //   B70_SHAPES="KxN,..." restricts the shapes; B70_XCFG="nc,kt,tpw" forces an XMX tile,
-//   B70_SCFG="wgs,rpl" the SIMT path. Timing: weights rotate through ~256 MB of copies so every
-//   call reads them from DRAM (lm_head: one 508 MB copy); x stays L2-resident as in a real step.
-//   eager = device time of one call (event), graph = wall time per call of a graph of R calls.
-//   Card 1 is shared with other jobs: take min / median.
+//   B70_SCFG="wgs,rpl" the SIMT path. Timing: every batch streams >= 128 MB of distinct weight
+//   copies from a 256 MB arena (lm_head: one 508 MB copy), so weights come from DRAM, not L2 (which
+//   holds 16 .. 32 MB: a batch of 4 copies of a 4 MB matrix measured 1.4-1.9 TB/s); x stays
+//   L2-resident as in a real step. eager = device time of one call (event), graph = wall time per
+//   call of a graph of R calls. Card 1 is shared with other jobs: take min / median.
+//   Experiments: B70_FILL=bits|full (incompressible weight bit patterns; same timings), B70_R=n
+//   (calls per batch), B70_ROTN=n (distinct copies), B70_CHECK_LAST=1 (check the last copy).
 
+#include "b70/gemv_bf16.h"  // row_gemv: BF16 weights in source orientation [N, K]
 #include "b70/gemv_kn.h"
 #include "b70/gemv_small.h"
 
@@ -194,10 +199,25 @@ struct Rig {
   // pattern is arbitrary, which only matters to the timing of gemv_small: it does not).
   void fill(uint8_t* dst, size_t n, uint64_t seed) {
     Rng rng(seed);
+    const char* fe = std::getenv("B70_FILL");
+    const bool raw_bits = fe && std::string(fe) == "bits";
+    const bool full_bits = fe && std::string(fe) == "full";
     std::vector<uint16_t> chunk(size_t(8) << 20);
     for (size_t off = 0; off < n; off += chunk.size() * 2) {
       const size_t b = std::min(n - off, chunk.size() * 2);
-      for (size_t i = 0; i < b / 2; ++i) chunk[i] = fbf16(rng.uni(-0.05f, 0.05f));
+      if (full_bits)  // all 16 bits random (exponent 0xFF, Inf / NaN, remapped)
+        for (size_t i = 0; i < b / 2; ++i) {
+          uint16_t r = static_cast<uint16_t>(rng.next() >> 32);
+          if ((r & 0x7F80u) == 0x7F80u) r ^= 0x4000u;
+          chunk[i] = r;
+        }
+      else if (raw_bits)  // random sign / mantissa, exponent field 0x70 .. 0x7F
+        for (size_t i = 0; i < b / 2; ++i) {
+          const uint16_t r = static_cast<uint16_t>(rng.next() >> 32);
+          chunk[i] = static_cast<uint16_t>((r & 0x807Fu) | (0x3800u + (r & 0x0780u)));
+        }
+      else
+        for (size_t i = 0; i < b / 2; ++i) chunk[i] = fbf16(rng.uni(-0.05f, 0.05f));
       g.q.memcpy(dst + off, chunk.data(), b).wait();
     }
   }
@@ -222,13 +242,14 @@ struct Rig {
     }
     ensure_arena();
     const size_t stride = (bytes + 4095) / 4096 * 4096;
-    const size_t n = kArena / stride;
+    size_t n = kArena / stride;
+    if (const char* r = std::getenv("B70_ROTN")) n = std::min<size_t>(n, std::atoi(r));  // B70_ROTN=1: one copy (L2 bound)
     return arena + (static_cast<size_t>(i) % n) * stride;
   }
   int rot(size_t bytes) const {
     if (bytes > kArena / 2) return 1;
     const size_t stride = (bytes + 4095) / 4096 * 4096;
-    return static_cast<int>(std::max<size_t>(1, std::min<size_t>(kArena / stride, 1024)));
+    return static_cast<int>(std::max<size_t>(1, std::min<size_t>(kArena / stride, 4096)));
   }
 };
 
@@ -263,6 +284,8 @@ int cmd_check(Gpu& g, int M) {
     const float a = 1.7f / std::sqrt(static_cast<float>(s.K));
     for (size_t i = 0; i < wn; ++i) w_h[i] = fbf16(rng.uni(-a, a) * ((i % s.N) % 97 == 5 ? 8.f : 1.f));
     uint8_t* wd = static_cast<uint8_t*>(wn * 2 > Rig::kArena / 2 ? (rig.ensure_big(), rig.big) : (rig.ensure_arena(), rig.arena));
+    if (wd == rig.arena && std::getenv("B70_CHECK_LAST"))  // the last rotating copy instead of the first
+      wd = const_cast<uint8_t*>(rig.wcopy(wn * 2, rig.rot(wn * 2) - 1));
     g.q.memcpy(wd, w_h.data(), wn * 2).wait();
     std::vector<uint16_t> x_h(rig.x_h.begin(), rig.x_h.begin() + static_cast<size_t>(M) * s.K);
     g.q.memcpy(rig.x, x_h.data(), x_h.size() * 2).wait();
@@ -391,13 +414,15 @@ Timing time_calls(Gpu& g, int reps, int R, const Enq& enq) {
   return T;
 }
 
-// Calls per timed batch: about 2 ms of GPU work (every spin stays far below 1 s), 4 .. 128 calls,
-// at most the number of distinct weight copies.
+// Calls per timed batch: enough distinct weight copies to stream >= 128 MB per batch (L2 is between
+// 16 and 32 MB: fewer copies would be measured from L2), 4 .. 256 calls, at most ~20 ms of GPU work
+// per batch (every spin stays far below 1 s), at most the number of distinct copies.
 int calls_for(size_t bytes, int rot) {
-  const double est_ns = bytes / 0.5 + 4000.0;
-  int R = static_cast<int>(2e6 / est_ns);
-  R = std::max(4, std::min(R, 128));
-  return rot == 1 ? std::min(R, 4) : std::min(R, std::max(rot, 4));
+  int R = static_cast<int>(((size_t(128) << 20) + bytes - 1) / bytes);
+  R = std::max(4, std::min(R, 256));
+  R = std::min(R, std::max(4, static_cast<int>(20e6 / (bytes / 500.0 + 3000.0))));
+  if (const char* e = std::getenv("B70_R")) R = std::atoi(e);  // experiment: calls per batch
+  return rot == 1 ? std::min(R, 4) : std::min(R, rot);
 }
 
 Enq enq_bf16(Rig& rig, int M, const Shape& s, const gb::Config& c, bool f32) {
@@ -434,23 +459,51 @@ gs::Desc fp8_desc(Rig& rig, int M, const Shape& s, int i) {
 
 int cmd_bench(Gpu& g, int M, int reps) {
   Rig rig(g);
-  std::printf("bench M=%d, %d reps; us per call (eager = device time, graph = wall per call in a graph); "
-              "%% of floor = (weight bytes / 585 GB/s) / graph median\n\n",
+  std::printf("bench M=%d, %d reps; us per call: eager = device time (event), graph = wall per call in a graph; "
+              "%% floor = (weight bytes / 585 GB/s) / graph time. row_gemv reads the BF16 weight as [N, K] "
+              "(needs K %% 512 == 0); FP8 = gemv_small with per-column scales on the --dense-fp8 weight.\n\n",
               M, reps);
-  std::printf("| K x N | role (calls/token/rank) | BF16 MB | BF16 config | eager us | graph us | GB/s | %% floor "
-              "| FP8 gemv_small config | eager us | graph us | %% floor |\n|---|---|---:|---|---:|---:|---:|---:|---|---:|---:|---:|\n");
-  double tot_bf = 0, tot_f8 = 0, tot_bf_floor = 0, tot_f8_floor = 0;
+  std::printf("| K x N | role (calls/token/rank) | BF16 MB | KN config | KN eager | KN graph | KN %% floor "
+              "| row_gemv graph | row_gemv %% floor | FP8 config | FP8 graph | FP8 %% floor |\n"
+              "|---|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|\n");
+  double tot_kn = 0, tot_best = 0, tot_f8 = 0, tot_floor = 0, tot_f8_floor = 0;
   for (const Shape& s : shapes_env()) {
     const size_t bytes = static_cast<size_t>(s.K) * s.N * 2;
     const gb::Config c = cfg_env(M, s);
     const bool lm = s.N > 65536;
     const int R = calls_for(bytes, rig.rot(bytes));
-    const Timing t = time_calls(g, reps, R, enq_bf16(rig, M, s, c, lm));
+    const Timing t = time_calls(g, reps, R, enq_bf16(rig, M, s, c, false));
     const double floor_ns = bytes / kFloorGBs;
-    std::printf("| %dx%d | %s (%d) | %.3f | %s | %.2f | %.2f | %.0f | %.1f |", s.K, s.N, s.what, s.calls, bytes / 1e6,
-                gb::describe(c).c_str(), t.ev_med / 1e3, t.g_med / 1e3, bytes / t.g_med, 100.0 * floor_ns / t.g_med);
-    tot_bf += s.calls * t.g_med;
-    tot_bf_floor += s.calls * floor_ns;
+    std::printf("| %dx%d | %s (%d) | %.3f | %s | %.2f | %.2f | %.1f |", s.K, s.N, s.what, s.calls, bytes / 1e6,
+                gb::describe(c).c_str(), t.ev_med / 1e3, t.g_med / 1e3, 100.0 * floor_ns / t.g_med);
+    tot_kn += s.calls * t.g_med;
+    tot_floor += s.calls * floor_ns;
+    // row_gemv on the same bytes read as [N, K]
+    b70::RowGemvDesc rd;
+    rd.M = M;
+    rd.K = s.K;
+    rd.N = s.N;
+    rd.x = rig.x;
+    rd.ldx = s.K;
+    rd.w = reinterpret_cast<const uint16_t*>(rig.wcopy(bytes, 0));
+    rd.n_split = s.N;
+    rd.out = static_cast<uint16_t*>(rig.out);
+    rd.ldo = s.N;
+    double best = t.g_med;
+    if (*b70::row_gemv_check(rd) == '\0' && b70::row_gemv_part_floats(rd) <= Rig::kScratch &&
+        b70::row_gemv_counter_words(rd) * 4 <= (4u << 20)) {
+      const Timing r = time_calls(g, reps, R, [&rig, rd, bytes](int i, std::vector<sycl::event>* evs) {
+        b70::RowGemvDesc d = rd;
+        d.w = reinterpret_cast<const uint16_t*>(rig.wcopy(bytes, i));
+        sycl::event e = b70::row_gemv(rig.g.q, d, rig.scratch, rig.ctr);
+        if (evs) evs->push_back(e);
+      });
+      std::printf(" %.2f | %.1f |", r.g_med / 1e3, 100.0 * floor_ns / r.g_med);
+      best = std::min(best, r.g_med);
+    } else {
+      std::printf(" n/a | |");
+    }
+    tot_best += s.calls * best;
     // gemv_small on the FP8-converted weight (shapes it supports)
     gs::Config fc = gs::choose(M, s.K, s.N);
     gs::Desc fd = fp8_desc(rig, M, s, 0);
@@ -458,25 +511,24 @@ int cmd_bench(Gpu& g, int M, int reps) {
     const std::string why = gs::check(fd, fc);
     const size_t fbytes = static_cast<size_t>(s.K) * s.N + static_cast<size_t>(s.N) * 4;
     if (!why.empty() || gs::scratch_floats(fd, fc) > Rig::kScratch) {
-      std::printf(" (stays BF16) | | | |\n");
-      tot_f8 += s.calls * t.g_med;
+      std::printf(" (stays BF16) | | |\n");
+      tot_f8 += s.calls * best;
       tot_f8_floor += s.calls * floor_ns;
       continue;
     }
-    const int R8 = calls_for(fbytes, rig.rot(static_cast<size_t>(s.K) * s.N));
+    const int R8 = calls_for(static_cast<size_t>(s.K) * s.N, rig.rot(static_cast<size_t>(s.K) * s.N));
     const Timing f = time_calls(g, reps, R8, [&rig, M, s, fc, lm](int i, std::vector<sycl::event>* evs) {
       gs::Desc d = fp8_desc(rig, M, s, i);
       d.out_f32 = lm;
       gs::run(rig.g.q, d, fc, rig.scratch, rig.ctr, evs);
     });
-    std::printf(" %s | %.2f | %.2f | %.1f |\n", gs::describe(fc).c_str(), f.ev_med / 1e3, f.g_med / 1e3,
-                100.0 * (fbytes / kFloorGBs) / f.g_med);
+    std::printf(" %s | %.2f | %.1f |\n", gs::describe(fc).c_str(), f.g_med / 1e3, 100.0 * (fbytes / kFloorGBs) / f.g_med);
     tot_f8 += s.calls * f.g_med;
     tot_f8_floor += s.calls * fbytes / kFloorGBs;
   }
-  std::printf("\nper decode token per rank (calls x graph time, listed shapes, fused rows not counted): "
-              "BF16 %.3f ms (floor %.3f), dense-FP8 %.3f ms (floor %.3f)\n",
-              tot_bf / 1e6, tot_bf_floor / 1e6, tot_f8 / 1e6, tot_f8_floor / 1e6);
+  std::printf("\nper decode token per rank, sum of calls x graph time over the listed shapes (fused rows have 0 calls): "
+              "KN BF16 %.3f ms, best BF16 layout %.3f ms (read floor %.3f); dense FP8 %.3f ms (floor %.3f)\n",
+              tot_kn / 1e6, tot_best / 1e6, tot_floor / 1e6, tot_f8 / 1e6, tot_f8_floor / 1e6);
   return 0;
 }
 

@@ -300,14 +300,44 @@ struct SParams {
   float* part;
   uint32_t* cnt;
   size_t chunks;  // K * N / 8
-  int ldx, ldo, out_f32, N, lgN, Mr, nwg;
+  int ldx, ldo, out_f32, Mr, nwg;
 };
+
+// Halving butterfly over a 16-lane sub-group (transpose-reduce): at the step with xor distance X a
+// lane keeps one half of its V values (the upper half when lane & X) and adds the partner's copy of
+// that half, so the vector halves every step; once one value is left, later steps add it whole.
+// Afterwards the lane holds the sums of elements base .. base + max(1, V >> steps) - 1. Every
+// element is added in the same order on every run (deterministic).
+template <int V, int X>
+inline void tr_reduce(const sycl::sub_group& sg, int lane, float* v, int& base) {
+  if constexpr (X < 16) {
+    if constexpr (V >= 2) {
+      constexpr int H = V / 2;
+      const bool up = (lane & X) != 0;
+      float nv[H];
+#pragma unroll
+      for (int i = 0; i < H; ++i) {
+        const float keep = up ? v[H + i] : v[i];
+        const float send = up ? v[i] : v[H + i];
+        nv[i] = keep + sycl::permute_group_by_xor(sg, send, X);
+      }
+#pragma unroll
+      for (int i = 0; i < H; ++i) v[i] = nv[i];
+      if (up) base += H;
+      tr_reduce<H, 2 * X>(sg, lane, v, base);
+    } else {
+      v[0] += sycl::permute_group_by_xor(sg, v[0], X);
+      tr_reduce<1, 2 * X>(sg, lane, v, base);
+    }
+  }
+}
+constexpr int ilog2c(int n) { return n <= 1 ? 0 : 1 + ilog2c(n / 2); }
 
 // The weight as a flat array of 8-element (16 B) chunks: chunk c covers elements 8c .. 8c + 7, i.e.
 // rows (8c + j) / N, columns (8c + j) % N. Lane lid of a work-group of WGS lanes reads chunks
 // base + i * WGS + lid; WGS * 8 is a multiple of N, so a lane's columns never change: element j is
-// column 8 * (lid % (N / 8)) + j for N >= 8 (NN = 0), column j % NN for N = NN < 8.
-template <int M, int NN, int RPL>
+// column 8 * (lid % (N / 8)) + j for N >= 8, column j % N for N < 8 (folded first).
+template <int M, int N, int RPL>
 struct SkinnyKernel {
   SParams p;
   sycl::local_accessor<float, 1> slm_acc;
@@ -320,8 +350,8 @@ struct SkinnyKernel {
     const int WGS = static_cast<int>(it.get_local_range(0));
     const int wg = static_cast<int>(it.get_group(0));
     const size_t base = static_cast<size_t>(wg) * RPL * WGS + lid;
-    constexpr int RPC = NN > 0 ? 8 / NN : 1;  // token-row elements of x per chunk
-    // 1. all weight loads, then the x values they need
+    constexpr int RPC = N < 8 ? 8 / N : 1;  // x values (rows) per chunk
+    // 1. all weight loads, then the x values they need (one vector load per token row and chunk)
     sycl::uint4 wv[RPL];
 #pragma unroll
     for (int i = 0; i < RPL; ++i) {
@@ -336,12 +366,32 @@ struct SkinnyKernel {
 #pragma unroll
       for (int i = 0; i < RPL; ++i) {
         const size_t ch = base + static_cast<size_t>(i) * WGS;
-        const size_t row0 = (ch * 8) >> p.lgN;
+        const size_t c = ch < p.chunks ? ch : 0;
+        const uint16_t* xp = xr + c * 8 / N;
+        if constexpr (RPC == 8) {
+          const sycl::uint4 t = *reinterpret_cast<const sycl::uint4*>(xp);
 #pragma unroll
-        for (int r = 0; r < RPC; ++r) xv[m][i][r] = ch < p.chunks ? bf16_to_float(xr[row0 + r]) : 0.f;
+          for (int e = 0; e < 4; ++e) {
+            xv[m][i][2 * e] = bf16_lo(t[e]);
+            xv[m][i][2 * e + 1] = bf16_hi(t[e]);
+          }
+        } else if constexpr (RPC == 4) {
+          const sycl::uint2 t = *reinterpret_cast<const sycl::uint2*>(xp);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            xv[m][i][2 * e] = bf16_lo(t[e]);
+            xv[m][i][2 * e + 1] = bf16_hi(t[e]);
+          }
+        } else if constexpr (RPC == 2) {
+          const uint32_t t = *reinterpret_cast<const uint32_t*>(xp);
+          xv[m][i][0] = bf16_lo(t);
+          xv[m][i][1] = bf16_hi(t);
+        } else {
+          xv[m][i][0] = bf16_to_float(*xp);
+        }
       }
     }
-    // 2. products in fp32, element order fixed
+    // 2. products in fp32, element order fixed (out-of-range chunks have zero weights)
     float acc[M][8];
 #pragma unroll
     for (int m = 0; m < M; ++m)
@@ -358,41 +408,46 @@ struct SkinnyKernel {
 #pragma unroll
       for (int m = 0; m < M; ++m)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[m][j] = sycl::fma(wf[j], xv[m][i][NN > 0 ? j / NN : 0], acc[m][j]);
+        for (int j = 0; j < 8; ++j) acc[m][j] = sycl::fma(wf[j], xv[m][i][N < 8 ? j / N : 0], acc[m][j]);
     }
-    constexpr int W = NN > 0 ? NN : 8;  // valid accumulator slots per lane
-    if constexpr (NN > 0) {
+    // 3. fold to W columns per token row, then reduce over the lanes that share them
+    constexpr int W = N < 8 ? N : 8;
+    constexpr int G = N < 8 ? 1 : N / 8;  // lanes per column period (lid % G picks the columns)
+    float v[M * W];
 #pragma unroll
-      for (int m = 0; m < M; ++m)
+    for (int m = 0; m < M; ++m)
 #pragma unroll
-        for (int j = NN; j < 8; ++j) acc[m][j % NN] += acc[m][j];
-    }
-    // 3. lanes with the same columns: butterfly over lid bits >= G inside the sub-group
-    const int G = NN > 0 ? 1 : (p.N >> 3);  // lanes per column period (<= 8)
-    for (int x = G; x < 16; x <<= 1)
+      for (int j = 0; j < W; ++j) {
+        float a = acc[m][j];
 #pragma unroll
-      for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int j = 0; j < W; ++j) acc[m][j] += sycl::permute_group_by_xor(sg, acc[m][j], x);
-    const int NW = NN > 0 ? NN : p.N;  // outputs per token row
-    const int S = WGS / 16, sgi = static_cast<int>(sg.get_group_linear_id());
+        for (int q = j + W; q < 8; q += W) a += acc[m][q];
+        v[m * W + j] = a;
+      }
     const int sgl = static_cast<int>(sg.get_local_linear_id());
-    if (sgl < G) {
-      const int col0 = NN > 0 ? 0 : 8 * sgl;
+    int ebase = 0;
+    tr_reduce<M * W, G>(sg, sgl, v, ebase);
+    // lanes whose copies are duplicates (steps after the vector reached one value) do not write
+    constexpr int STEPS = ilog2c(16 / G), HALV = ilog2c(M * W) < STEPS ? ilog2c(M * W) : STEPS;
+    constexpr int VF = (M * W) >> HALV;
+    constexpr int DUP = 15 & ~((G << HALV) - 1);
+    const int S = WGS / 16, sgi = static_cast<int>(sg.get_group_linear_id());
+    constexpr int O = M * N;  // outputs of the work-group
+    if ((sgl & DUP) == 0) {
+      const int col0 = N >= 8 ? 8 * (sgl % G) : 0;
 #pragma unroll
-      for (int m = 0; m < M; ++m)
-#pragma unroll
-        for (int j = 0; j < W; ++j) slm[(sgi * M + m) * NW + col0 + j] = acc[m][j];
+      for (int i = 0; i < VF; ++i) {
+        const int e = ebase + i, m = e / W, j = e % W;
+        slm[sgi * O + m * N + col0 + j] = v[i];
+      }
     }
     sycl::group_barrier(grp);
-    // 4. sub-group sets in order; one work-group: store, else slice + last arriver
-    const int O = M * NW;
+    // 4. sub-groups in order; one work-group: store, else slice + last arriver
     for (int o = lid; o < O; o += WGS) {
       float s = 0.f;
       for (int q = 0; q < S; ++q) s += slm[q * O + o];
       if (p.nwg == 1) {
-        if (o / NW < p.Mr) {
-          const size_t idx = static_cast<size_t>(o / NW) * p.ldo + o % NW;
+        if (o / N < p.Mr) {
+          const size_t idx = static_cast<size_t>(o / N) * p.ldo + o % N;
           if (p.out_f32) static_cast<float*>(p.out)[idx] = s;
           else static_cast<uint16_t*>(p.out)[idx] = static_cast<uint16_t>(float_to_bf16(s));
         }
@@ -415,51 +470,46 @@ struct SkinnyKernel {
     if (sgi == 0) acquire_l1();
     sycl::group_barrier(grp);
     for (int o = lid; o < O; o += WGS) {
-      if (o / NW >= p.Mr) continue;
+      if (o / N >= p.Mr) continue;
       float s = 0.f;
       int q = 0;
       for (; q + 8 <= p.nwg; q += 8) {
-        float v[8];
+        float t[8];
 #pragma unroll
-        for (int u = 0; u < 8; ++u) v[u] = p.part[static_cast<size_t>(q + u) * O + o];
+        for (int u = 0; u < 8; ++u) t[u] = p.part[static_cast<size_t>(q + u) * O + o];
 #pragma unroll
-        for (int u = 0; u < 8; ++u) s += v[u];
+        for (int u = 0; u < 8; ++u) s += t[u];
       }
       for (; q < p.nwg; ++q) s += p.part[static_cast<size_t>(q) * O + o];
-      const size_t idx = static_cast<size_t>(o / NW) * p.ldo + o % NW;
+      const size_t idx = static_cast<size_t>(o / N) * p.ldo + o % N;
       if (p.out_f32) static_cast<float*>(p.out)[idx] = s;
       else static_cast<uint16_t*>(p.out)[idx] = static_cast<uint16_t>(float_to_bf16(s));
     }
   }
 };
 
-int ilog2(int n) {
-  int l = 0;
-  while ((1 << l) < n) ++l;
-  return l;
-}
 bool pow2(int n) { return n > 0 && (n & (n - 1)) == 0; }
 int simt_outputs(const Desc& d) { return padded_m(d.M) * d.N; }
 size_t simt_slm_floats(const Desc& d, const Config& c) { return static_cast<size_t>(c.wgs / 16) * simt_outputs(d); }
 
-template <int M, int NN, int RPL>
+template <int M, int N, int RPL>
 sycl::event launch_simt(sycl::queue& q, const SParams& sp, int wgs, size_t slm_floats, std::vector<sycl::event>* evs) {
   auto e = q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_floats), cg);
-    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sp.nwg) * wgs, wgs), SkinnyKernel<M, NN, RPL>{sp, slm});
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sp.nwg) * wgs, wgs), SkinnyKernel<M, N, RPL>{sp, slm});
   });
   if (evs) evs->push_back(e);
   return e;
 }
 
+// Instantiated: M = 1, 2, 4, 8 (others padded) x N = 1 .. 64 (powers of two) x rpl = 1, 2, 4.
 template <typename F>
 auto dispatch_simt(int M, int N, int rpl, F&& f) {
-  auto by_rpl = [&](auto mc, auto nn) {
+  auto by_rpl = [&](auto mc, auto nc) {
     switch (rpl) {
-      case 1: return f(mc, nn, ic<1>{});
-      case 2: return f(mc, nn, ic<2>{});
-      case 4: return f(mc, nn, ic<4>{});
-      default: return f(mc, nn, ic<8>{});
+      case 1: return f(mc, nc, ic<1>{});
+      case 2: return f(mc, nc, ic<2>{});
+      default: return f(mc, nc, ic<4>{});
     }
   };
   auto by_n = [&](auto mc) {
@@ -467,7 +517,10 @@ auto dispatch_simt(int M, int N, int rpl, F&& f) {
       case 1: return by_rpl(mc, ic<1>{});
       case 2: return by_rpl(mc, ic<2>{});
       case 4: return by_rpl(mc, ic<4>{});
-      default: return by_rpl(mc, ic<0>{});
+      case 8: return by_rpl(mc, ic<8>{});
+      case 16: return by_rpl(mc, ic<16>{});
+      case 32: return by_rpl(mc, ic<32>{});
+      default: return by_rpl(mc, ic<64>{});
     }
   };
   switch (padded_m(M)) {
@@ -503,14 +556,15 @@ std::string check(const Desc& d, const Config& c) {
     if (d.N < 32 || d.N % c.nc != 0 || d.K % 32 != 0) return "N/K alignment (N >= 32, N % nc, K % 32)";
     if (d.K % (c.kt * c.tpw) != 0) return "K % (kt * tpw)";
     if (reinterpret_cast<uintptr_t>(d.w) % 64 != 0) return "w must be 64 B aligned";
-    if (static_cast<size_t>(d.ldx) * 2 % 4 != 0) return "ldx";
+    if (d.ldx % 8 != 0 || reinterpret_cast<uintptr_t>(d.x) % 16 != 0) return "x rows must be 16 B aligned";
     if (static_cast<size_t>(num_wgs(d, c)) * c.tpw > (size_t(1) << 31)) return "grid";
     return "";
   }
   if (!pow2(d.N) || d.N > 64) return "simt: N must be a power of two <= 64";
   if (static_cast<size_t>(d.K) * d.N % 8 != 0) return "simt: K * N % 8";
   if (c.wgs != 64 && c.wgs != 128 && c.wgs != 256 && c.wgs != 512) return "wgs";
-  if (c.rpl != 1 && c.rpl != 2 && c.rpl != 4 && c.rpl != 8) return "rpl";
+  if (c.rpl != 1 && c.rpl != 2 && c.rpl != 4) return "rpl";
+  if (d.ldx % 8 != 0 || reinterpret_cast<uintptr_t>(d.x) % 16 != 0) return "simt: x rows must be 16 B aligned";
   if (simt_slm_floats(d, c) * 4 > 64 * 1024) return "SLM";
   if (reinterpret_cast<uintptr_t>(d.w) % 16 != 0) return "w must be 16 B aligned";
   if (k_slices(d, c) > 65535) return "too many work-groups";
@@ -525,31 +579,53 @@ Config choose(int M, int K, int N) {
   d.ldx = K;
   d.ldo = N;
   d.w = reinterpret_cast<const uint16_t*>(uintptr_t(4096));  // aligned placeholder for check()
-  // Tuned (test_gemv_kn sweep on card 1, 2026-12-16): M = 1 and M = 4 entries; M = 2 uses the
-  // M = 1 tile, M >= 5 the M = 4 tile (registers permitting).
+  // Tuned (test_gemv_kn sweep, card 1, 2026-12-16, weights streamed from DRAM): per M class
+  // (1-2, 3-4, 5-8) an XMX tile "nc, kt, tpw, two-kernel reduction", or SIMT "wgs, rpl" (nc = 0).
+  struct Tile {
+    int nc, kt, tpw, two;
+  };
   struct Tuned {
-    int K, N, nc1, kt1, t1, nc4, kt4, t4;
+    int K, N;
+    Tile t[3];
   };
   static constexpr Tuned kTuned[] = {
-      {0, 0, 0, 0, 0, 0, 0, 0},
+      {2048, 4096, {{32, 64, 4, 1}, {32, 32, 8, 1}, {16, 128, 4, 1}}},
+      {2048, 2048, {{16, 128, 16, 0}, {16, 128, 16, 0}, {16, 128, 16, 0}}},
+      {2048, 8192, {{16, 128, 16, 0}, {16, 128, 16, 0}, {16, 128, 16, 0}}},
+      {2048, 124160, {{16, 128, 16, 0}, {16, 128, 16, 0}, {16, 128, 16, 0}}},
+      {2048, 640, {{16, 128, 16, 0}, {16, 128, 16, 0}, {16, 128, 16, 0}}},
+      {2048, 512, {{16, 128, 16, 0}, {16, 128, 16, 0}, {16, 128, 16, 0}}},
+      {2048, 256, {{32, 64, 4, 0}, {32, 64, 8, 0}, {16, 128, 16, 0}}},
+      {2048, 32, {{32, 32, 8, 0}, {16, 32, 8, 0}, {16, 64, 8, 0}}},
+      {8192, 256, {{32, 64, 16, 0}, {16, 128, 8, 0}, {32, 64, 16, 0}}},
+      {256, 8192, {{32, 64, 4, 0}, {32, 64, 4, 0}, {32, 64, 4, 0}}},
+      {256, 2048, {{16, 128, 2, 0}, {16, 128, 2, 0}, {32, 64, 4, 0}}},
+      {2048, 16, {{0, 128, 2, 0}, {0, 128, 2, 0}, {0, 128, 1, 0}}},
+      {8192, 4, {{0, 128, 2, 0}, {0, 128, 2, 0}, {0, 128, 2, 0}}},
+      {2048, 1, {{0, 128, 2, 0}, {0, 128, 2, 0}, {0, 256, 1, 0}}},
   };
   Config c;
-  c.xmx = true;
-  for (const Tuned& t : kTuned)
-    if (t.K == K && t.N == N) {
-      c.nc = M <= 2 ? t.nc1 : t.nc4;
-      c.kt = M <= 2 ? t.kt1 : t.kt4;
-      c.tpw = M <= 2 ? t.t1 : t.t4;
-      while (xmx_bytes(padded_m(M), c.nc, c.kt) > 12288 && c.kt > 32) {
-        c.kt /= 2;
-        c.tpw = std::min(kMaxT, c.tpw * 2);
+  const int mc = M <= 2 ? 0 : M <= 4 ? 1 : 2;
+  for (const Tuned& e : kTuned)
+    if (e.K == K && e.N == N) {
+      const Tile& t = e.t[mc];
+      if (t.nc == 0) {
+        c.xmx = false;
+        c.wgs = t.kt;
+        c.rpl = t.tpw;
+      } else {
+        c.nc = t.nc;
+        c.kt = t.kt;
+        c.tpw = t.tpw;
+        c.reduce = t.two ? Reduce::TwoKernel : Reduce::LastArriver;
       }
       if (check(d, c).empty()) return c;
+      c = Config();
     }
-  // Heuristic: 32-column tiles, 128 rows per thread, as many threads per work-group as keep 64+
-  // work-groups in flight.
+  // Heuristic (the sweep's usual winner): 16-column tiles of 128 rows, as many threads per
+  // work-group as keep 64+ work-groups in flight.
   if (N >= 32 && N % 16 == 0 && K % 32 == 0) {
-    c.nc = N % 32 == 0 ? 32 : 16;
+    c.nc = 16;
     c.kt = 128;
     while (c.kt > 32 && (K % c.kt != 0 || xmx_bytes(padded_m(M), c.nc, c.kt) > 12288)) c.kt /= 2;
     const int ncg = N / c.nc;
@@ -557,11 +633,11 @@ Config choose(int M, int K, int N) {
     while (c.tpw > 1 && (K % (c.kt * c.tpw) != 0 || ncg * (K / (c.kt * c.tpw)) < 64)) c.tpw /= 2;
     if (check(d, c).empty()) return c;
   }
-  // Skinny: SIMT, about 8 KB of weights per work-group.
+  // Skinny: SIMT, 128 lanes of two 16-byte chunks (the usual sweep winner).
   c = Config();
   c.xmx = false;
   c.wgs = 128;
-  c.rpl = 4;
+  c.rpl = 2;
   return c;
 }
 
@@ -618,13 +694,11 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   sp.ldx = d.ldx;
   sp.ldo = d.ldo;
   sp.out_f32 = d.out_f32 ? 1 : 0;
-  sp.N = d.N;
-  sp.lgN = ilog2(d.N);
   sp.Mr = d.M;
   sp.nwg = k_slices(d, c);
   const size_t slm = simt_slm_floats(d, c);
-  return dispatch_simt(d.M, d.N, c.rpl, [&](auto mc, auto nn, auto rc) {
-    return launch_simt<decltype(mc)::value, decltype(nn)::value, decltype(rc)::value>(q, sp, c.wgs, slm, events);
+  return dispatch_simt(d.M, d.N, c.rpl, [&](auto mc, auto nc, auto rc) {
+    return launch_simt<decltype(mc)::value, decltype(nc)::value, decltype(rc)::value>(q, sp, c.wgs, slm, events);
   });
 }
 
