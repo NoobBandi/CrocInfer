@@ -42,11 +42,14 @@ struct Tensor {
   T* as() const { return static_cast<T*>(ptr); }
 };
 
-// All tensors of one pack file, uploaded to one rank's device memory (or, for the host pack, copied
-// into host USM visible to both cards). Pointers stay valid for the lifetime of this object.
+// All tensors of one pack file, uploaded to one rank's device memory (or, for the host pack, left in
+// the read-only file mapping for host code). Pointers stay valid for the lifetime of this object.
+// The host pack is deliberately not host USM: an allocation that size is bound into both cards' GPU
+// VMs, and when the kernel migrates or reclaims any of its pages (compaction, kswapd) the driver
+// rebinds the whole range before the next submission, which stalled decode steps for 10-14 s.
 class Weights {
  public:
-  // Device pack: uploads every tensor to cluster.dev[rank]. Host pack: rank = -1, host USM.
+  // Device pack: uploads every tensor to cluster.dev[rank]. Host pack: rank = -1, file mapping.
   Weights(Cluster& cluster, const std::string& pack_path, int rank);
   ~Weights();
   Weights(const Weights&) = delete;
@@ -63,7 +66,6 @@ class Weights {
   Cluster& cl_;
   int rank_;
   std::unique_ptr<io::PackFile> pack_;
-  void* arena_ = nullptr;  // host pack: one host-USM allocation, tensors at their pack-relative offsets
   // Device packs: consecutive tensors grouped into allocations of at most kSegmentBytes (a tensor
   // larger than that gets its own). With one 19 GB device allocation, GEMVs replayed on L2-resident
   // weights ran 2-4x slower than on a copy in a small allocation (2026-12-16: HC inject 11.7 -> 2.9

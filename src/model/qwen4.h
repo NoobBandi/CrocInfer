@@ -108,6 +108,12 @@ class Qwen4 {
   std::unique_ptr<rt::AllReduce> ar_;
   uint32_t* rec_[2] = {};       // host USM candidate records
   int32_t* tok_host_ = nullptr;  // host USM [2][8] sampled tokens
+  // PLE: the host hashes and gathers the n-gram rows of each step's tokens out of the mapped table
+  // and uploads the embedding with the tokens (no GPU access to the 20 GB table).
+  const uint8_t* ple_table_ = nullptr;
+  int32_t ple_ctx_[2] = {};
+  static constexpr int kInWords = 32;  // tokens [8] | positions [8] | step | pad
+  int32_t* in_host_ = nullptr;         // host USM: kInWords words, then PLE emb [8][2048] bf16
   float* score_host_ = nullptr;  // host USM [2][8][3]: max, sumexp, target logit (or -inf)
   const int32_t* score_tgt_ = nullptr;
   float* score_out_ = nullptr;

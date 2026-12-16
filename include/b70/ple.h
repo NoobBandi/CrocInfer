@@ -12,8 +12,10 @@
 //   g_s = sum_j(kn_s * qn_s) / sqrt(2048); g = sign(g) sqrt(max(|g|, 1e-6)); gv_s = sigmoid(g_s) value
 //   out  = gv + silu(conv1d_k4_dil3(norm_conv(gv)))     depthwise, causal, state = last 9 inputs
 //   h'   = h + out
-// The FP8 table (~20.5 GB) stays in host USM; the gather kernel reads it directly over PCIe (128 B
-// per head row, 16 rows per token).
+// The FP8 table is ~20.5 GB. ple_forward's gather kernel reads it from wherever the pointer lives
+// (host USM over PCIe in the tests); the engine instead gathers on the host (ple_gather_host) and
+// runs ple_apply, because a host-USM allocation of that size bound into the GPU VMs stalled decode
+// steps for 10-14 s now and then.
 //
 // Core-layer contract: raw device pointers, shapes and a sycl::queue; no allocation inside.
 #pragma once
@@ -44,6 +46,13 @@ PleHashParams ple_hash_params(int64_t vocab_size, int64_t ngram_vocab_size_base,
                               int ple_layer_index, int32_t eos_token_id);
 // Host reference of the n-gram ids for tokens with the 2-token context ctx (used by tests).
 void ple_ngram_ids_host(const PleHashParams& p, const int32_t ctx[2], const int32_t* tokens, int M, int64_t* ids);
+
+// Host-side hash + gather (the table stays in ordinary host memory, never mapped into the GPU):
+// n-gram ids of tokens [M] after the context ctx, rows dequantised exactly as ple_forward's gather
+// (bf16(e4m3 * scale)) into emb [M][2048]; ctx advances to the last two of [ctx | tokens]. Upload
+// emb to PleScratch::emb and run ple_apply.
+void ple_gather_host(const PleHashParams& p, const uint8_t* table, float scale, int32_t ctx[2], const int32_t* tokens,
+                     int M, uint16_t* emb);
 
 struct PleWeights {
   const uint8_t* table = nullptr;     // [rows][128] e4m3, host USM (or device); nullptr: ids only

@@ -8,10 +8,13 @@
 // n-gram context).
 #include "b70/ple.h"
 
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
 #include "b70/gemv_bf16.h"
 #include "dev_util.h"
-
-#include <cmath>
 
 namespace b70 {
 namespace {
@@ -92,6 +95,41 @@ void ple_ngram_ids_host(const PleHashParams& p, const int32_t ctx[2], const int3
       ids[static_cast<size_t>(i) * kPleHeads + h] = static_cast<int64_t>(x % p.mod[h] + p.off[h]);
     }
   }
+}
+
+void ple_gather_host(const PleHashParams& p, const uint8_t* table, float scale, int32_t ctx[2], const int32_t* tokens,
+                     int M, uint16_t* emb) {
+  static const auto lut = [] {
+    std::array<float, 256> t{};
+    for (int b = 0; b < 256; ++b) {
+      const uint32_t s = (b & 0x80u) << 24, e = (b >> 3) & 0xFu, m = b & 7u;
+      float v = e == 0 ? std::ldexp(static_cast<float>(m), -9) : std::ldexp(1.0f + static_cast<float>(m) / 8.0f, static_cast<int>(e) - 7);
+      if ((b & 0x7F) == 0x7F) v = std::numeric_limits<float>::quiet_NaN();
+      uint32_t u;
+      std::memcpy(&u, &v, 4);
+      u |= s;
+      std::memcpy(&t[b], &u, 4);
+    }
+    return t;
+  }();
+  int64_t ids[8 * kPleHeads];
+  ple_ngram_ids_host(p, ctx, tokens, M, ids);
+  for (int m = 0; m < M; ++m)
+    for (int h = 0; h < kPleHeads; ++h) {
+      const uint8_t* row = table + static_cast<size_t>(ids[m * kPleHeads + h]) * kPleHeadDim;
+      uint16_t* dst = emb + static_cast<size_t>(m) * kPleDim + h * kPleHeadDim;
+      for (int i = 0; i < kPleHeadDim; ++i) {
+        const float f = lut[row[i]] * scale;
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);  // round to nearest even (finite values)
+        dst[i] = static_cast<uint16_t>(u >> 16);
+      }
+    }
+  int32_t hist[10];
+  hist[0] = ctx[0], hist[1] = ctx[1];
+  for (int i = 0; i < M; ++i) hist[i + 2] = tokens[i];
+  ctx[0] = hist[M], ctx[1] = hist[M + 1];
 }
 
 size_t ple_part_floats() { return static_cast<size_t>(kPleDim / kRowGemvSlice) * 8 * kKv; }

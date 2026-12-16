@@ -307,10 +307,21 @@ int run_decode_bench(model::Qwen4& eng, int n) {
   eng.reset();
   int32_t tok = 9707, out[8];
   for (int i = 0; i < 8; ++i) eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+  std::vector<double> ms(n);
   auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < n; ++i) eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+  for (int i = 0; i < n; ++i) {
+    const auto ts = std::chrono::steady_clock::now();
+    eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+    ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
+    if (ms[i] > 50)
+      std::fprintf(stderr, "slow decode step %d: %.1f ms (ended at unix %.3f)\n", i, ms[i],
+                   std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
+  }
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("decode %d steps: %.3f ms/token, %.1f tok/s\n", n, 1e3 * s / n, n / s);
+  std::vector<double> sorted = ms;
+  std::sort(sorted.begin(), sorted.end());
+  std::printf("decode %d steps: %.3f ms/token, %.1f tok/s (median step %.3f ms, max %.1f ms)\n", n, 1e3 * s / n, n / s,
+              sorted[n / 2], sorted[n - 1]);
   return 0;
 }
 

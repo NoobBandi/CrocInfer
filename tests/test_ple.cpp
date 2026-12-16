@@ -217,10 +217,18 @@ int main(int argc, char** argv) {
     long id_bad = 0;
     const int steps[] = {8, 1, 3, 5, 8, 2, 7, 6};
     int t0 = 0;
+    int32_t hctx[2] = {kEos, kEos};
+    long emb_bad = 0;
     for (int M : steps) {
       q.memcpy(b.tok, toks.data() + t0, M * 4);
       q.memcpy(b.h, h0.data() + static_cast<size_t>(t0) * W, static_cast<size_t>(M) * W * 2).wait();
       b70::ple_forward(q, M, b.tok, b.h, wts, small, st, sc).wait();
+      {  // the host gather must give the device gather's embedding bit for bit
+        std::vector<uint16_t> he(static_cast<size_t>(M) * D);
+        b70::ple_gather_host(small, table.data(), scale, hctx, toks.data() + t0, M, he.data());
+        auto de = ref::from_dev(q, b.emb, static_cast<size_t>(M) * D);
+        for (size_t i = 0; i < he.size(); ++i) emb_bad += he[i] != de[i];
+      }
       auto o = ref::from_dev(q, b.h, static_cast<size_t>(M) * W);
       std::copy(o.begin(), o.end(), got.begin() + static_cast<size_t>(t0) * W);
       auto ids = ref::from_dev(q, b.ids, static_cast<size_t>(M) * NH);
@@ -229,10 +237,10 @@ int main(int argc, char** argv) {
     }
     ref::Err e;
     for (size_t i = 0; i < got.size(); ++i) e.add(ref::bf(got[i]), want[i]);
-    std::printf("PLE layer, %d tokens in steps 8,1,3,5,8,2,7,6 (reduced vocab, real shapes): ids %ld mismatches\n", T,
-                id_bad);
+    std::printf("PLE layer, %d tokens in steps 8,1,3,5,8,2,7,6 (reduced vocab, real shapes): ids %ld mismatches, "
+                "host gather %ld emb mismatches\n", T, id_bad, emb_bad);
     e.print("h + ple(h)");
-    const bool good = id_bad == 0 && e.rel_rms() < 2e-3 && e.max_abs < 0.07;
+    const bool good = id_bad == 0 && emb_bad == 0 && e.rel_rms() < 2e-3 && e.max_abs < 0.07;
     std::printf("  %s\n", good ? "OK" : "FAIL");
     ok &= good;
   }

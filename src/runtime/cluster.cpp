@@ -2,11 +2,15 @@
 #include "runtime/cluster.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+
+#include <sys/mman.h>
 
 namespace b70::rt {
 
@@ -48,17 +52,35 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
 
   auto t_start = std::chrono::steady_clock::now();
   if (host) {
-    arena_ = sycl::malloc_host(bytes_, cl_.ctx);
-    if (!arena_) throw std::runtime_error("Weights: malloc_host failed for " + std::to_string(bytes_));
-    const int nthreads = 8;
-    std::vector<std::thread> th;
-    const uint64_t per = (bytes_ + nthreads - 1) / nthreads;
-    for (int i = 0; i < nthreads; ++i)
-      th.emplace_back([&, i] {
-        uint64_t b = i * per, e = std::min<uint64_t>(bytes_, b + per);
-        if (b < e) std::memcpy(static_cast<uint8_t*>(arena_) + b, src + b, e - b);
-      });
-    for (auto& t : th) t.join();
+    // Fault the whole mapping in now (page cache, or read from disk) so decode steps never wait on it.
+    const uintptr_t pg = 4096, a0 = reinterpret_cast<uintptr_t>(src) & ~(pg - 1);
+    const size_t len = reinterpret_cast<uintptr_t>(src) + bytes_ - a0;
+#ifdef MADV_POPULATE_READ
+    const bool populated = ::madvise(reinterpret_cast<void*>(a0), len, MADV_POPULATE_READ) == 0;
+#else
+    const bool populated = false;
+#endif
+    if (!populated) {
+      ::madvise(reinterpret_cast<void*>(a0), len, MADV_WILLNEED);
+      const int nthreads = 8;
+      std::vector<std::thread> th;
+      const uint64_t per = (bytes_ + nthreads - 1) / nthreads;
+      std::vector<uint64_t> sums(nthreads);
+      for (int i = 0; i < nthreads; ++i)
+        th.emplace_back([&, i] {
+          uint64_t b = i * per, e = std::min<uint64_t>(bytes_, b + per), acc = 0;
+          for (uint64_t o = b; o < e; o += pg) acc += src[o];
+          sums[i] = acc;
+        });
+      for (auto& t : th) t.join();
+    }
+    // Lock it in RAM: under memory pressure the kernel would otherwise drop these page-cache pages and
+    // the per-step host gather would wait on the disk (steps of 10-30 ms seen with 80 GB of churn).
+    if (::mlock(reinterpret_cast<void*>(a0), len) != 0)
+      std::fprintf(stderr,
+                   "warning: host pack (%.1f GB) not locked in RAM (%s); decode steps can wait on the disk under "
+                   "memory pressure. Raise RLIMIT_MEMLOCK (docker: --ulimit memlock=-1:-1).\n",
+                   len / 1e9, std::strerror(errno));
   } else {
     auto& q = cl_.q[rank];
     // Segments: [begin, end) data-region offsets, tensors in file order never split.
@@ -114,14 +136,13 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
     for (const auto& t : pack_->tensors()) {
       Tensor dt;
       dt.meta = &t;
-      dt.ptr = static_cast<uint8_t*>(arena_) + (t.offset - h.data_offset);
+      dt.ptr = const_cast<uint8_t*>(src) + (t.offset - h.data_offset);  // read-only mapping
       by_name_.emplace(t.name, dt);
     }
   }
 }
 
 Weights::~Weights() {
-  if (arena_) sycl::free(arena_, cl_.ctx);
   for (void* p : segments_) sycl::free(p, cl_.ctx);
 }
 

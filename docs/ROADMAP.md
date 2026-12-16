@@ -32,7 +32,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 | 7 | vLLM speculative budget uses stale confidences; adaptive verify blocked for Qwen4 | device-side adaptive draft count with MTP (sim: +15-22%) |
 | 8 | Nobody uses int4 DPAS (734 TOPS) or s8xs4 (361); prefill is bf16 at 183 TFLOPS | prefill GEMM path on ESIMD xmx::dpas int8/int4 |
 | 9 | Prefill all-reduce 0.6 s of 1.7 s per 4K chunk at TP=2 | compressed (fp8) or overlapped prefill all-reduce |
-| 10 | PyTorch pinned allocator rounds to 2^n (19 GiB -> 32 GiB refused) | own host-USM allocator for the PLE table |
+| 10 | PyTorch pinned allocator rounds to 2^n (19 GiB -> 32 GiB refused) | PLE table stays an mlocked file mapping; the host gathers each step's 16 rows (no 20 GB GPU-visible allocation) |
 | 11 | llama.cpp: ~1000 launches/token, graph inert; vLLM: no fusion for this model | per-step SYCL graph of fused kernels (HC mix+norm, norm+GEMV, gate/up) |
 
 ## Phases and gates
@@ -59,8 +59,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 - P3 speed. Fusions, QSA indexer, rank-skew removal. Gate G2: >= 130 tok/s no-spec (go/no-go).
   2026-12-17 GDN decode path (gdn_decode, T = 1: prep / state / norm kernels, LPC lanes per state
   column): 31 -> 6.2 us per layer in a graph (L2-flushed: 10.5), decode 115.7 -> 128.7 tok/s.
-  The host-USM n-gram table is now touched every 64 KiB at load: a card's first access to an
-  untouched region stalled a decode step for 10-12 s.
+  (A 64 KiB touch of the host-USM n-gram table at load only hid part of the PLE stall: see below.)
   2026-12-17 MoE glue on KN Linear (BF16 router + shared_expert_gate padded to 272 columns, FP8
   shared gate|up and down, moe_route, the gate product in moe_decode's sum via add_scale) and every
   combine fused with the next HC norm (hc_combine_norm; NLL bit-identical): **130.3 tok/s, gate G2
@@ -70,6 +69,24 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   flushed before every call, sums to the measured step). Cold costs per token now: MoE experts
   1.78 ms (44.5 us x 40, read floor 21), HC 1.70 (21 us x 81, floor 7.2), all-reduce ~1.0,
   in-projections 1.09, MoE glue 0.60, lm_head 0.44, proj_out 0.39, GDN 0.32.
+  2026-12-17 MoE expert kernels, tried and reverted: (a) gate_up with a last-arriver act (fence +
+  atomic cost 3.6 us: two waves of work-groups each pay it), (b) two sync-free kernels (gate_up
+  owns whole-K column tiles and forms act; down owns all top-k x I rows of a column tile and stores
+  the output), (c) (b) plus the shared expert as a ninth row. Alone after an L2 flush (b) was 39 vs
+  44 us, but in the whole router -> route -> experts chain 58.0 vs 58.6, and real decode did not
+  move (v1 130.0, b 129.9, c 128.1 tok/s). Measured on the way: an extra dependent kernel costs only
+  ~0.4 us in the real step (5 empty kernels per layer: +0.08 ms/token), so the MoE block's ~60 us
+  per layer against a 26 us read floor is not kernel count; experts spread over 16 GB change
+  nothing (no TLB effect); both cards hold 2800 MHz at ~140 W during decode. Next for MoE needs a
+  real per-kernel timeline of a graph replay (unitrace hangs during the model load).
+  2026-12-17 PLE stalls fixed: decode steps still froze for 10-14 s now and then (about once per
+  5-8 k steps, more often after large memory releases; vmstat showed compaction and swap-out just
+  before). The 20 GB table no longer lives in host USM (bound into both GPU VMs): the host pack
+  stays a read-only, mlocked file mapping, step() hashes and gathers the 16 rows per token on the
+  host (ple_gather_host, bit-identical to the device gather, 4.3 us per step) and uploads the
+  embedding with the tokens in one copy. No stall since; RAM use drops by 20 GB. Without the mlock
+  an 80 GB memory churn evicts table pages and steps wait on the disk (10-30 ms), so the container
+  needs `--ulimit memlock=-1:-1` (scripts/run.sh passes it; the engine warns otherwise).
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
   (en/zh/code) by >= 15%.
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with

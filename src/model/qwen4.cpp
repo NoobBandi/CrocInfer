@@ -233,6 +233,7 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
   }
   tok_host_ = sycl::malloc_host<int32_t>(2 * D::kMaxM, cl_.ctx);
+  in_host_ = sycl::malloc_host<int32_t>(kInWords + D::kMaxM * 2048 / 2, cl_.ctx);
   score_host_ = sycl::malloc_host<float>(2 * D::kMaxM * 3, cl_.ctx);
 
   const int cap = opt_.capacity;
@@ -297,11 +298,12 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->embed = R->bf("embed_tokens.weight");
     R->lm_head = R->lin("lm_head.weight", D::kHidden);  // KN [2048][124160]
 
-    // PLE (layer 1): weights replicated, n-gram table in host USM.
+    // PLE (layer 1): weights replicated; the n-gram table stays on the host (step() gathers).
     {
       const std::string p = L(D::kPleLayer) + "ple.";
       auto& P = R->ple;
-      P.table = host_->get(p + "ple_embedding.ngram_embedding.weight").as<uint8_t>();
+      ple_table_ = host_->get(p + "ple_embedding.ngram_embedding.weight").as<uint8_t>();
+      P.table = nullptr;
       const auto& sc = host_->get(p + "ple_embedding.ngram_embedding.weight_scale");
       uint16_t sbits;
       std::memcpy(&sbits, sc.meta->data, 2);
@@ -325,7 +327,7 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       auto& S = R->ple_sc;
       S.ids = R->dev<int32_t>(8 * 16);
       S.ctx_next = R->dev<int32_t>(2);
-      S.emb = R->dev<uint16_t>(8 * 2048);
+      // S.emb lives in the per-step input block (below)
       S.kv = R->dev<uint16_t>(8 * (D::kStream + 2048));
       S.gv = R->dev<uint16_t>(8 * D::kStream);
       S.gvn = R->dev<uint16_t>(8 * D::kStream);
@@ -336,7 +338,9 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
 
     // activations and scratch
     const int M8 = D::kMaxM;
-    R->in = R->dev<int32_t>(2 * M8 + 16);
+    // per-step input block, one upload: tokens [8] | positions [8] | step | pad to 32 words | PLE emb [8][2048]
+    R->in = R->dev<int32_t>(kInWords + M8 * 2048 / 2);
+    R->ple_sc.emb = reinterpret_cast<uint16_t*>(R->in + kInWords);
     R->tok = R->in;
     R->pos = R->in + M8;
     R->seq_step = reinterpret_cast<uint32_t*>(R->in + 2 * M8);
@@ -397,27 +401,6 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     q.wait();
     ranks_.push_back(std::move(R));
   }
-  // A card's first access to a region of the 20 GB host-USM n-gram table stalls for seconds (7-12 s
-  // measured, once at the first touch and again whenever a decode step hashed into a region not
-  // touched before; the peer then spins in an all-reduce). Touch every 64 KiB of the table from
-  // each card at load. B70_TOUCH_STRIDE overrides the stride (bytes) for experiments.
-  {
-    const size_t bytes = host_->get("layers.1.ple.ple_embedding.ngram_embedding.weight").meta->nbytes;
-    const size_t stride = std::getenv("B70_TOUCH_STRIDE") ? std::stoull(std::getenv("B70_TOUCH_STRIDE")) : 65536;
-    const size_t n = (bytes + stride - 1) / stride;
-    for (auto& R : ranks_) {
-      const uint8_t* t = R->ple.table;
-      uint32_t* sink = reinterpret_cast<uint32_t*>(R->sampled);
-      auto t0 = std::chrono::steady_clock::now();
-      R->q->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
-        const uint8_t v = t[i[0] * stride];
-        if (v == 0xA5 && i[0] == 0) sink[0] = v;  // keep the load
-      }).wait();
-      if (std::getenv("B70_TOUCH_STRIDE"))
-        std::fprintf(stderr, "rank %d: touched %zu pages in %.2f s\n", R->r, n,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    }
-  }
   reset();
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -428,6 +411,7 @@ Qwen4::~Qwen4() {
   for (auto* p : rec_)
     if (p) sycl::free(p, cl_.ctx);
   if (tok_host_) sycl::free(tok_host_, cl_.ctx);
+  if (in_host_) sycl::free(in_host_, cl_.ctx);
   if (score_host_) sycl::free(score_host_, cl_.ctx);
 }
 
@@ -444,6 +428,7 @@ void Qwen4::reset() {
     q.memcpy(R->ple_st.ctx, ctx0, 8);
     q.wait();
   }
+  ple_ctx_[0] = ple_ctx_[1] = D::kEos;
   pos_ = 0;
   step_no_ = 0;
 }
@@ -461,10 +446,13 @@ void Qwen4::step(const int32_t* tokens, int M, const LmSampleParams& sp_in, int3
   namespace syclex = sycl::ext::oneapi::experimental;
   if (M < 1 || M > D::kMaxM) throw std::runtime_error("Qwen4::step: M must be 1..8");
   if (pos_ + M > opt_.capacity) throw std::runtime_error("Qwen4::step: sequence exceeds capacity");
-  int32_t in_host[2 * D::kMaxM + 1] = {};
+  int32_t* in_host = in_host_;
+  std::memset(in_host, 0, kInWords * 4);
   for (int m = 0; m < M; ++m) in_host[m] = tokens[m], in_host[D::kMaxM + m] = pos_ + m;
   in_host[2 * D::kMaxM] = static_cast<int32_t>(step_no_);
-  for (auto& R : ranks_) R->q->memcpy(R->in, in_host, sizeof in_host);
+  ple_gather_host(ranks_[0]->hp, ple_table_, ranks_[0]->ple.scale, ple_ctx_, tokens, M,
+                  reinterpret_cast<uint16_t*>(in_host + kInWords));
+  for (auto& R : ranks_) R->q->memcpy(R->in, in_host, kInWords * 4 + static_cast<size_t>(M) * 2048 * 2);
   LmSampleParams sp = sp_in;
   sp.step = 0;  // the step number comes from R->seq_step
 
@@ -546,7 +534,7 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
       auto& q = *R->q;
       auto& Ly = R->layer[l];
       const int r = R->r;
-      if (l == D::kPleLayer) MK("ple", ple_forward(q, M, R->tok, R->h, R->ple, R->hp, R->ple_st, R->ple_sc));
+      if (l == D::kPleLayer) MK("ple", ple_apply(q, M, R->h, R->ple, R->ple_st, R->ple_sc, false));
 
       // ---- mixer ----
       // hc_norm of this HC was fused into the previous combine, except after the embedding and PLE
@@ -819,6 +807,29 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
     MoeRouteArgs ra{R.glue_y, kGlueLd, 272, 272 + 256, 256, R.topk_w, R.topk_ids, R.glue_act, R.sgate};
     moe_route(q, gls, ra);
     linear(q, G.sdown, M, R.glue_act, 256, R.shared, D::kHidden, LinOut::F32, R.ls);
+  }));
+  {
+    MoeGlueShape gls;
+    gls.M = M;
+    MoeRouteArgs ra{R.glue_y, kGlueLd, 272, 272 + 256, 256, R.topk_w, R.topk_ids, R.glue_act, R.sgate};
+    out.emplace_back("  router", time_graph([&] { linear(q, G.router, M, R.mixed, D::kHidden, R.glue_y, kGlueLd, LinOut::F32Round, R.ls); }));
+    out.emplace_back("  shared gu", time_graph([&] { linear(q, G.sgu, M, R.mixed, D::kHidden, R.glue_y + 272, kGlueLd, LinOut::F32Round, R.ls); }));
+    out.emplace_back("  route", time_graph([&] { moe_route(q, gls, ra); }));
+    out.emplace_back("  shared down", time_graph([&] { linear(q, G.sdown, M, R.glue_act, 256, R.shared, D::kHidden, LinOut::F32, R.ls); }));
+  }
+  // The whole MoE chain: a section's cold cost depends on what runs before it (moe_decode alone
+  // after the flush overstated a rewrite's gain by 4.5 us; in the chain it was 0.5 us).
+  out.emplace_back("moe (whole chain)", time_graph([&] {
+    MoeGlueShape gls;
+    gls.M = M;
+    linear(q, G.router, M, R.mixed, D::kHidden, R.glue_y, kGlueLd, LinOut::F32Round, R.ls);
+    linear(q, G.sgu, M, R.mixed, D::kHidden, R.glue_y + 272, kGlueLd, LinOut::F32Round, R.ls);
+    MoeRouteArgs ra{R.glue_y, kGlueLd, 272, 272 + 256, 256, R.topk_w, R.topk_ids, R.glue_act, R.sgate};
+    moe_route(q, gls, ra);
+    linear(q, G.sdown, M, R.glue_act, 256, R.shared, D::kHidden, LinOut::F32, R.ls);
+    MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
+    MoeDecodeArgs ma{R.moe_out, R.mixed, nullptr, G.w13, G.s13, G.w2, G.s2, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate};
+    moe_decode(q, ms, ma);
   }));
   out.emplace_back("moe_decode", time_graph([&] {
     MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};

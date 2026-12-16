@@ -10,5 +10,5 @@ IMAGE="${B70_IMAGE:-b70-engine-dev:2026.1-26.35-20261205}"  # docker/build-image
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 exec docker run --rm --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro \
   -e ONEAPI_DEVICE_SELECTOR="level_zero:${CARDS:-1}" -e SYCL_CACHE_PERSISTENT=0 \
-  -u "$(id -u):$(id -g)" --group-add "$(stat -c %g /dev/dri/renderD128)" --group-add "$(stat -c %g /dev/dri/card0 2>/dev/null || stat -c %g /dev/dri/card1)" -e HOME=/tmp \
+  --ulimit memlock=-1:-1 -u "$(id -u):$(id -g)" --group-add "$(stat -c %g /dev/dri/renderD128)" --group-add "$(stat -c %g /dev/dri/card0 2>/dev/null || stat -c %g /dev/dri/card1)" -e HOME=/tmp \
   ${B70_DOCKER_ARGS:-} -v "$REPO":/src -w /src --entrypoint bash "$IMAGE" -c "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; $*"

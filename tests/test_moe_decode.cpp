@@ -7,6 +7,7 @@
 #include "b70/moe_decode.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,12 +48,15 @@ int main(int argc, char** argv) {
   const int M = argc > 1 ? std::atoi(argv[1]) : 1;
   const int iters = argc > 2 ? std::atoi(argv[2]) : 200;
   const bool use_xs = argc > 3 ? std::atoi(argv[3]) != 0 : true;
-  b70::MoeDecodeShape s{M, 2048, 512, 2048, 256, 8};
+  // experts on the device (routing draws from all of them; expert e holds the data of e % 256): a
+  // large count spreads the weights like a whole model's (40 layers x 402 MB per card)
+  const int E_dev = argc > 4 ? std::atoi(argv[4]) : 256;
+  b70::MoeDecodeShape s{M, 2048, 512, 2048, E_dev, 8};
   if (!b70::moe_decode_supported(s)) {
     std::printf("shape not supported\n");
     return 1;
   }
-  const int K = s.K, N2 = s.N2, H = s.H, E = s.E, T = s.topk, I = N2 / 2;
+  const int K = s.K, N2 = s.N2, H = s.H, E = 256, T = s.topk, I = N2 / 2;
 
   sycl::queue q(sycl::gpu_selector_v, {sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
@@ -83,6 +87,7 @@ int main(int argc, char** argv) {
   std::vector<int> perm(E);
   for (int si = 0; si < sets; ++si)
     for (int t = 0; t < M; ++t) {
+      perm.resize(E_dev);
       std::iota(perm.begin(), perm.end(), 0);
       std::shuffle(perm.begin(), perm.end(), g);
       float z = 0.f;
@@ -95,10 +100,11 @@ int main(int argc, char** argv) {
       for (int j = 0; j < T; ++j) wts[(static_cast<size_t>(si) * M + t) * T + j] /= z;
     }
 
-  auto* d_w13 = sycl::malloc_device<uint8_t>(w13.size(), q);
-  auto* d_w2 = sycl::malloc_device<uint8_t>(w2.size(), q);
-  auto* d_s13 = sycl::malloc_device<float>(s13.size(), q);
-  auto* d_s2 = sycl::malloc_device<float>(s2.size(), q);
+  const size_t rep_n = static_cast<size_t>(E_dev) / E;
+  auto* d_w13 = sycl::malloc_device<uint8_t>(w13.size() * rep_n, q);
+  auto* d_w2 = sycl::malloc_device<uint8_t>(w2.size() * rep_n, q);
+  auto* d_s13 = sycl::malloc_device<float>(s13.size() * rep_n, q);
+  auto* d_s2 = sycl::malloc_device<float>(s2.size() * rep_n, q);
   auto* d_x8 = sycl::malloc_device<uint8_t>(x8.size(), q);
   auto* d_xs = sycl::malloc_device<float>(xsc.size(), q);
   auto* d_x16 = sycl::malloc_device<uint16_t>(x16.size(), q);
@@ -110,10 +116,13 @@ int main(int argc, char** argv) {
     std::printf("device allocation failed\n");
     return 1;
   }
-  q.memcpy(d_w13, w13.data(), w13.size());
-  q.memcpy(d_w2, w2.data(), w2.size());
-  q.memcpy(d_s13, s13.data(), s13.size() * 4);
-  q.memcpy(d_s2, s2.data(), s2.size() * 4);
+  for (size_t c = 0; c < rep_n; ++c) {
+    q.memcpy(d_w13 + c * w13.size(), w13.data(), w13.size());
+    q.memcpy(d_w2 + c * w2.size(), w2.data(), w2.size());
+    q.memcpy(d_s13 + c * s13.size(), s13.data(), s13.size() * 4);
+    q.memcpy(d_s2 + c * s2.size(), s2.data(), s2.size() * 4);
+    q.wait();
+  }
   q.memcpy(d_x8, x8.data(), x8.size());
   q.memcpy(d_xs, xsc.data(), xsc.size() * 4);
   q.memcpy(d_x16, x16.data(), x16.size() * 2);
@@ -144,7 +153,7 @@ int main(int argc, char** argv) {
   for (int t = 0; t < M; ++t) {
     std::vector<double> ref(H, 0.0);
     for (int j = 0; j < T; ++j) {
-      const int e = ids[t * T + j];
+      const int e = ids[t * T + j] % E;
       const float rw = wts[t * T + j];
       std::vector<double> gu(N2, 0.0);
       for (int k = 0; k < K; ++k) {
@@ -169,7 +178,46 @@ int main(int argc, char** argv) {
     }
   }
   const double rel = std::sqrt(num / den);
-  std::printf("M=%d xscale=%d rel err %.5f %s\n", M, use_xs, rel, rel < 1e-2 ? "OK" : "FAIL");
+  std::printf("M=%d xscale=%d experts %d rel err %.5f %s\n", M, use_xs, E_dev, rel, rel < 1e-2 ? "OK" : "FAIL");
+
+  // Graph wall time per call with L2 flushed before every call (as in a decode step, where the
+  // other 39 layers run in between); the flushes are timed alone and subtracted.
+  {
+    namespace syclex = sycl::ext::oneapi::experimental;
+    const size_t fl_n = (size_t(256) << 20) / 16;
+    auto* fl = sycl::malloc_device<sycl::uint4>(fl_n, q);
+    auto* sink = sycl::malloc_device<uint32_t>(1, q);
+    q.memset(fl, 0, fl_n * 16).wait();
+    auto flush = [&] {
+      q.parallel_for(sycl::range<1>(fl_n), [=](sycl::id<1> i) {
+        const sycl::uint4 v = fl[i];
+        if (v[0] == 0x12345u) sink[0] = v[1];
+      });
+    };
+    const int n = std::min(iters, 40);
+    auto replay = [&](bool with_moe) {
+      syclex::command_graph<syclex::graph_state::modifiable> gr(q.get_context(), q.get_device());
+      gr.begin_recording(q);
+      for (int i = 0; i < n; ++i) {
+        flush();
+        if (with_moe) b70::moe_decode(q, s, args_for(i % sets));
+      }
+      gr.end_recording(q);
+      auto ex = gr.finalize();
+      q.ext_oneapi_graph(ex).wait();
+      double best = 1e30;
+      for (int t = 0; t < 5; ++t) {
+        auto t0 = std::chrono::steady_clock::now();
+        q.ext_oneapi_graph(ex).wait();
+        best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+      }
+      return best / n;
+    };
+    const double base = replay(false), with = replay(true);
+    std::printf("M=%d cold (L2 flushed) graph wall %.1f us per call\n", M, with - base);
+    sycl::free(fl, q);
+    sycl::free(sink, q);
+  }
 
   // timing: per-kernel device time from profiling events, different routing every iteration
   for (int w = 0; w < 10; ++w) b70::moe_decode(q, s, args_for(w % sets));
