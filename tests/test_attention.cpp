@@ -131,6 +131,7 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   ad.parts = c.parts;
   ad.scratch = d_scr;
   ad.counters = d_ctr;
+  ad.bf16_probs = false;  // strict check first; the default (bf16 probabilities) is checked below
   b70::attn_prep(q, pd);
   b70::attention(q, ad);
   q.wait();
@@ -199,7 +200,15 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   ek.print("k cache row");
   ev.print("v cache row");
   eo.print("gated attention out");
-  const bool ok = eq.max_rel < 1.6e-2 && ek.max_rel < 1.6e-2 && ev.max_abs == 0 && eo.max_abs < 2e-2 && eo.rel_rms() < 4e-3;
+  // default path: probabilities rounded to bf16 before P V (as the oracle), vs the same exact reference
+  ad.bf16_probs = true;
+  b70::attention(q, ad).wait();
+  auto gob = ref::from_dev(q, d_out, want.size());
+  ref::Err eob;
+  for (size_t i = 0; i < gob.size(); ++i) eob.add(ref::bf(gob[i]), want[i]);
+  eob.print("gated out, bf16 probs");
+  const bool ok = eq.max_rel < 1.6e-2 && ek.max_rel < 1.6e-2 && ev.max_abs == 0 && eo.max_abs < 2e-2 &&
+                  eo.rel_rms() < 4e-3 && eob.max_abs < 3e-2 && eob.rel_rms() < 8e-3;
   if (c.timed) {
     auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
       e.push_back(b70::attn_prep(q, pd));

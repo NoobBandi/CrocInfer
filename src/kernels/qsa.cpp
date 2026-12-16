@@ -41,6 +41,7 @@ struct ScoreKernel {
   float* scores;
   int ld;  // capacity / 4
   float eps;
+  int force;
   sycl::local_accessor<float, 1> qs;  // [M][4][128]
 
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
@@ -57,7 +58,7 @@ struct ScoreKernel {
     for (int m = 0; m < M; ++m) {
       pmin = sycl::min(pmin, pos[m]);
       pmax = sycl::max(pmax, pos[m]);
-      need |= (pos[m] + 1) / kQsaRatio > kQsaTopBlocks;
+      need |= force || (pos[m] + 1) / kQsaRatio > kQsaTopBlocks;
     }
     const int b_lo = pmin / kQsaRatio, b_hi = (pmax + 1) / kQsaRatio;  // blocks completed in this step
     const int start = need ? 0 : b_lo;
@@ -123,7 +124,7 @@ struct ScoreKernel {
       if (!need) continue;
       for (int m = 0; m < M; ++m) {
         const int nbm = (pos[m] + 1) / kQsaRatio;
-        if (nbm <= kQsaTopBlocks || b >= nbm) continue;
+        if ((!force && nbm <= kQsaTopBlocks) || b >= nbm) continue;
         float tot = 0.f;
 #pragma unroll
         for (int h = 0; h < kQsaHeads; ++h) {
@@ -354,7 +355,7 @@ sycl::event qsa_select(sycl::queue& q, const QsaDesc& d, std::vector<sycl::event
   });
   // 2. score (+ pool)
   sycl::event e2 = q.submit([&](sycl::handler& cg) {
-    ScoreKernel k{M, pos, qo, keys, d.pooled, d.k_norm_w, rope, d.s.scores, ld, eps,
+    ScoreKernel k{M, pos, qo, keys, d.pooled, d.k_norm_w, rope, d.s.scores, ld, eps, d.force_scores ? 1 : 0,
                   sycl::local_accessor<float, 1>(sycl::range<1>(static_cast<size_t>(M) * kQsaHeads * kQsaDim), cg)};
     cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(kScoreWgs) * 256, 256), k);
   });

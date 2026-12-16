@@ -66,6 +66,7 @@ struct QsaDesc {
   int sel_ld = kQsaTopBlocks;
   int32_t* sel_count = nullptr;   // [M] out
   float eps = 1e-6f;
+  bool force_scores = false;      // checks only: score every visible block even when nb <= 512
 };
 
 const char* qsa_check(const QsaDesc& d);

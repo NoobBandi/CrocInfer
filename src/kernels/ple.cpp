@@ -140,10 +140,15 @@ sycl::event ple_forward(sycl::queue& q, int M, const int32_t* tokens, uint16_t* 
         dev::st16(dst, dev::pack8(f));
         dev::st16(dst + 8, dev::pack8(f + 8));
       });
-  if (!table) {
-    if (ev) ev->push_back(e1);
-    return e1;
-  }
+  if (ev) ev->push_back(e1);
+  if (!table) return e1;
+  return ple_apply(q, M, h, w, st, s, true, eps, ev);
+}
+
+sycl::event ple_apply(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, PleState& st, PleScratch& s,
+                      bool commit_ctx, float eps, std::vector<sycl::event>* ev) {
+  uint16_t* emb = s.emb;
+  const int32_t* ctx_next = s.ctx_next;
   // 2. key | value projections in one launch
   RowGemvDesc d;
   d.M = M;
@@ -258,10 +263,9 @@ sycl::event ple_forward(sycl::queue& q, int M, const int32_t* tokens, uint16_t* 
         }
         // new state: the last 9 entries of the padded sequence
         for (int t = 0; t < kPleConvState; ++t) dev::st16(cst + static_cast<size_t>(t) * kW + c0, xs[M + t]);
-        if (lid < 2) ctx_w[lid] = ctx_next[lid];
+        if (commit_ctx && lid < 2) ctx_w[lid] = ctx_next[lid];
       });
   if (ev) {
-    ev->push_back(e1);
     ev->push_back(e2);
     ev->push_back(e3);
     ev->push_back(e4);

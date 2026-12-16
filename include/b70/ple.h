@@ -81,4 +81,9 @@ sycl::event ple_forward(sycl::queue& q, int M, const int32_t* tokens, uint16_t* 
                         const PleHashParams& hp, PleState& st, PleScratch& s, float eps = 1e-6f,
                         std::vector<sycl::event>* ev = nullptr);
 
+// Everything after the gather, from the embedding already in s.emb [M, 2048] (ple_forward = hash +
+// gather + ple_apply). commit_ctx copies s.ctx_next (written by the hash) into st.ctx at the end.
+sycl::event ple_apply(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, PleState& st, PleScratch& s,
+                      bool commit_ctx, float eps = 1e-6f, std::vector<sycl::event>* ev = nullptr);
+
 }  // namespace b70

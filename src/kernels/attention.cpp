@@ -42,6 +42,7 @@ struct AttnParams {
   const uint16_t* gate;
   int ldg;
   uint16_t* out;
+  int bf16_probs;
 };
 
 constexpr int kCtrStride = 64;
@@ -158,7 +159,7 @@ struct AttnKernel {
         for (int u = 0; u < 4; ++u) {
           const int key = u * 16 + l16;
           const float pv = key < nt ? sycl::exp(sv[u] - mnew) : 0.f;
-          pr[h2 * kTile + key] = pv;
+          pr[h2 * kTile + key] = p.bf16_probs ? dev::rbf(pv) : pv;  // the sum keeps fp32 (torch CPU flash)
           tsum += pv;
         }
         tsum = sycl::reduce_over_group(sg, tsum, sycl::plus<float>());
@@ -366,6 +367,7 @@ sycl::event attention(sycl::queue& q, const AttnDesc& d, std::vector<sycl::event
   p.gate = d.gate;
   p.ldg = d.ldg;
   p.out = d.out;
+  p.bf16_probs = d.bf16_probs ? 1 : 0;
   const int M = d.M, parts = p.parts;
   sycl::event e = q.submit([&](sycl::handler& cg) {
     AttnKernel k{p,

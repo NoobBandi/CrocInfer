@@ -72,6 +72,10 @@ struct AttnDesc {
   int parts = 32;                     // key-range splits per query (split-K); >= 1
   float* scratch = nullptr;           // attn_scratch_floats(M, parts)
   uint32_t* counters = nullptr;       // attn_counter_words(M), zeroed once (self-resetting)
+  // Round the probabilities to bf16 before P V while the softmax sum stays fp32, as the oracle's
+  // torch CPU flash attention does for bf16 inputs (per tile max here, so not bit-identical).
+  // false: fp32 probabilities throughout.
+  bool bf16_probs = true;
 };
 size_t attn_scratch_floats(int M, int parts);
 size_t attn_counter_words(int M);
