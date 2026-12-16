@@ -351,7 +351,8 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->sel_count = R->dev<int32_t>(M8);
     {
       GdnShape gs{M8};
-      R->gdn_ws = R->dev<uint8_t>(gdn_workspace_bytes(gs));
+      // gdn_forward: counters (zeroed once) + its scratch; gdn_decode: after the counters
+      R->gdn_ws = R->dev<uint8_t>(gdn_counter_bytes(gs) + std::max(gdn_workspace_bytes(gs), gdn_decode_workspace_bytes(gs)));
       q.memset(R->gdn_ws, 0, gdn_counter_bytes(gs));
     }
     MoeGlueShape gls;
@@ -370,14 +371,26 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     q.wait();
     ranks_.push_back(std::move(R));
   }
-  // The first kernel that touches the 20 GB host-USM n-gram table on a card pays a one-time mapping
-  // cost of ~7-11 s (measured on rank 1). Pay it here: inside a step it stalls one rank's submission
-  // while the other spins in an all-reduce.
-  for (auto& R : ranks_) {
-    const uint8_t* t = R->ple.table;
-    const size_t last = host_->get("layers.1.ple.ple_embedding.ngram_embedding.weight").meta->nbytes - 1;
-    int32_t* sink = R->sampled;
-    R->q->single_task([=] { sink[0] = t[0] + t[last]; }).wait();
+  // A card's first access to a region of the 20 GB host-USM n-gram table stalls for seconds (7-12 s
+  // measured, once at the first touch and again whenever a decode step hashed into a region not
+  // touched before; the peer then spins in an all-reduce). Touch every 64 KiB of the table from
+  // each card at load. B70_TOUCH_STRIDE overrides the stride (bytes) for experiments.
+  {
+    const size_t bytes = host_->get("layers.1.ple.ple_embedding.ngram_embedding.weight").meta->nbytes;
+    const size_t stride = std::getenv("B70_TOUCH_STRIDE") ? std::stoull(std::getenv("B70_TOUCH_STRIDE")) : 65536;
+    const size_t n = (bytes + stride - 1) / stride;
+    for (auto& R : ranks_) {
+      const uint8_t* t = R->ple.table;
+      uint32_t* sink = reinterpret_cast<uint32_t*>(R->sampled);
+      auto t0 = std::chrono::steady_clock::now();
+      R->q->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        const uint8_t v = t[i[0] * stride];
+        if (v == 0xA5 && i[0] == 0) sink[0] = v;  // keep the load
+      }).wait();
+      if (std::getenv("B70_TOUCH_STRIDE"))
+        std::fprintf(stderr, "rank %d: touched %zu pages in %.2f s\n", R->r, n,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
   }
   reset();
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -584,7 +597,12 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
         ga.out = R->core;
         ga.ld_out = D::kHidden;
         ga.workspace = R->gdn_ws;
-        MK("gdn", gdn_forward(q, gs, ga));
+        if (M == 1) {
+          GdnArgs gd = ga;
+          gd.workspace = static_cast<char*>(R->gdn_ws) + gdn_counter_bytes(GdnShape{D::kMaxM});
+          MK("gdn", gdn_decode(q, gs, gd));
+        }
+        else MK("gdn", gdn_forward(q, gs, ga));
       }
       MK("proj_out", linear(q, Ly.out, M, R->core, D::kHidden, R->part, D::kHidden, LinOut::F32, R->ls));
       MK("allreduce", ar_->run(r, 2 * l, R->part, nullptr, R->y, M * D::kHidden));

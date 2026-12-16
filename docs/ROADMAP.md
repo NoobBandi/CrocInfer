@@ -57,6 +57,10 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   all-reduce 1.09 (13.6 us each), MoE glue 1.08 (27 us, BF16 router + dequantised shared expert),
   proj_out 0.49, lm_head 0.46 (at the read floor), attention + QSA 0.38, PLE 0.15, combine 0.11.
 - P3 speed. Fusions, QSA indexer, rank-skew removal. Gate G2: >= 130 tok/s no-spec (go/no-go).
+  2026-12-17 GDN decode path (gdn_decode, T = 1: prep / state / norm kernels, LPC lanes per state
+  column): 31 -> 6.2 us per layer in a graph (L2-flushed: 10.5), decode 115.7 -> 128.7 tok/s.
+  The host-USM n-gram table is now touched every 64 KiB at load: a card's first access to an
+  untouched region stalled a decode step for 10-12 s.
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
   (en/zh/code) by >= 15%.
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with

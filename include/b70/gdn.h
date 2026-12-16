@@ -78,4 +78,15 @@ size_t gdn_counter_bytes(const GdnShape& s);  // leading part of the workspace t
 
 sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a);
 
+// Decode path for T = 1 (state_all / conv_state_all unsupported), same math as gdn_forward, in three
+// kernels with far more parallelism for the state pass:
+//   prep  : one work-group per key head (512 lanes = its q | k | 2 x v channels): conv + silu,
+//           rolling conv state, l2 factors, k.q, g, beta -> workspace
+//   state : LPC lanes per state column (Hv * 128 columns), each lane 128 / LPC k values in
+//           registers: S^T k, S^T q (sub-group sums), d, o, the update, one read + one write
+//   norm  : one work-group per value head: gated RMSNorm of o -> out
+// `workspace` must hold gdn_decode_workspace_bytes(s); s.NS is ignored, s.T must be 1.
+size_t gdn_decode_workspace_bytes(const GdnShape& s);
+sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int lpc = 8);
+
 }  // namespace b70

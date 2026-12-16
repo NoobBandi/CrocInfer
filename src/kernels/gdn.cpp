@@ -24,6 +24,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdlib>
+#include <type_traits>
 
 #include "kcommon.h"
 
@@ -519,6 +520,172 @@ sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a) {
     case 8: return launch<32>(q, gp);
     default: return launch<16>(q, gp);
   }
+}
+
+}  // namespace b70
+
+namespace b70 {
+
+// ---- decode path (T = 1) -------------------------------------------------------------------------
+namespace {
+
+struct DecWs {  // float offsets in the decode workspace
+  int Hk, Hv;
+  int qn() const { return 0; }                         // [Hk][128] q * rq / sqrt(128)
+  int kn() const { return qn() + Hk * kD; }             // [Hk][128] k * rk
+  int vv() const { return kn() + Hk * kD; }             // [Hv][128] v
+  int hp() const { return vv() + Hv * kD; }             // [Hv][4]: e^g, beta, k.q (of its key head)
+  int oo() const { return hp() + Hv * 4; }              // [Hv][128] o (bf16-rounded)
+  int size() const { return oo() + Hv * kD; }
+};
+
+}  // namespace
+
+size_t gdn_decode_workspace_bytes(const GdnShape& s) { return DecWs{s.Hk, s.Hv}.size() * sizeof(float); }
+
+sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int lpc) {
+  const DecWs W{s.Hk, s.Hv};
+  const int C = gdn_channels(s), Hk = s.Hk, Hv = s.Hv;
+  float* ws = static_cast<float*>(a.workspace);
+  // ---- prep ----
+  {
+    const auto* qkv = G(a.qkv);
+    const auto* cw = G(a.conv_w);
+    auto* cs = G(a.conv_state);
+    const auto* av = G(a.a);
+    const auto* bv = G(a.b);
+    const auto* alog = G(a.A_log);
+    const auto* dtb = G(a.dt_bias);
+    auto* w = G(ws);
+    q.submit([&](sycl::handler& cg) {
+      sycl::local_accessor<float, 1> sm(sycl::range<1>(2 * kD + 64), cg);
+      cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Hk) * 512, 512), [=](sycl::nd_item<1> it)
+                                                                                  [[sycl::reqd_sub_group_size(16)]] {
+        const int kh = it.get_group(0), l = it.get_local_id(0);
+        // channel: q (kh*128 + l), k (Hk*128 + kh*128 + l-128), v of heads 2kh, 2kh+1
+        const int ch = l < kD ? kh * kD + l
+                       : l < 2 * kD ? Hk * kD + kh * kD + (l - kD)
+                                    : 2 * Hk * kD + kh * 2 * kD + (l - 2 * kD);
+        const float x0 = bf16_to_float(cs[ch]), x1 = bf16_to_float(cs[C + ch]), x2 = bf16_to_float(cs[2 * C + ch]);
+        const uint16_t xin = qkv[ch];
+        const float x3 = bf16_to_float(xin);
+        const float w0 = bf16_to_float(cw[ch * 4]), w1 = bf16_to_float(cw[ch * 4 + 1]),
+                    w2 = bf16_to_float(cw[ch * 4 + 2]), w3 = bf16_to_float(cw[ch * 4 + 3]);
+        // per value head of this key head: g, beta (lanes 256, 257)
+        float ga = 0.f, bb = 0.f, al = 0.f, dt = 0.f;
+        const int bh = kh * 2 + (l & 1);
+        if (l >= 2 * kD && l < 2 * kD + 2) {
+          ga = bf16_to_float(av[bh]), bb = bf16_to_float(bv[bh]);
+          al = bf16_to_float(alog[bh]), dt = bf16_to_float(dtb[bh]);
+        }
+        const float y = rbf(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3);
+        const float yv = rbf(y * fast_sigmoid(y));
+        // roll the conv state (each lane owns its channel)
+        cs[ch] = cs[C + ch];
+        cs[C + ch] = cs[2 * C + ch];
+        cs[2 * C + ch] = xin;
+        if (l < 2 * kD) sm[l] = yv;
+        else w[W.vv() + (kh * 2) * kD + (l - 2 * kD)] = yv;
+        it.barrier(sycl::access::fence_space::local_space);
+        // sub-groups 0..7: |q|^2 partials, 8..15: |k|^2 partials, 16..23: k.q partials
+        const int sg = l / 16, ln = l % 16;
+        if (sg < 24) {
+          const int part = sg % 8, kind = sg / 8;
+          const int i = part * 16 + ln;
+          const float a0 = kind == 1 ? sm[kD + i] : sm[i];
+          const float b0 = kind == 0 ? sm[i] : sm[kD + i];
+          const float sum = sycl::reduce_over_group(it.get_sub_group(), a0 * b0, sycl::plus<float>());
+          if (ln == 0) sm[2 * kD + sg] = sum;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        float qq = 0.f, kk = 0.f, kq = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) qq += sm[2 * kD + i], kk += sm[2 * kD + 8 + i], kq += sm[2 * kD + 16 + i];
+        const float rq = sycl::rsqrt(qq + 1e-6f) * (1.0f / sycl::sqrt(static_cast<float>(kD)));
+        const float rk = sycl::rsqrt(kk + 1e-6f);
+        if (l < kD) w[W.qn() + kh * kD + l] = sm[l] * rq;
+        else if (l < 2 * kD) w[W.kn() + kh * kD + (l - kD)] = sm[l] * rk;
+        else if (l < 2 * kD + 2) {
+          const float x = ga + dt;
+          const float sp = x > 20.f ? x : sycl::log1p(sycl::native::exp(x));
+          const float g = -sycl::native::exp(al) * sp;
+          w[W.hp() + bh * 4 + 0] = sycl::native::exp(g);
+          w[W.hp() + bh * 4 + 1] = rbf(fast_sigmoid(bb));
+          w[W.hp() + bh * 4 + 2] = kq * rq * rk;
+        }
+      });
+    });
+  }
+  // ---- state ----
+  {
+    auto* st = G(a.state);
+    auto* w = G(ws);
+    auto run = [&](auto LPCc) {
+      constexpr int LPC = decltype(LPCc)::value;
+      constexpr int NQ = kD / 4 / LPC;  // float4 per lane
+      constexpr int WG = 256;
+      const size_t lanes = static_cast<size_t>(Hv) * kD * LPC;
+      return q.parallel_for(sycl::nd_range<1>(lanes, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int gl = it.get_global_id(0);
+        const int colg = gl / LPC, kl = gl % LPC;  // colg = h * 128 + v
+        const int h = colg / kD, v = colg % kD, kh = h / 2;
+        B70_GLOBAL float* row = st + static_cast<size_t>(colg) * kD;
+        sycl::float4 sv[NQ], kv[NQ], qv[NQ];
+#pragma unroll
+        for (int j = 0; j < NQ; ++j) {
+          const int k = (kl + LPC * j) * 4;
+          sv[j] = B70_CG4(row + k);
+          kv[j] = B70_CG4(w + W.kn() + kh * kD + k);
+          qv[j] = B70_CG4(w + W.qn() + kh * kD + k);
+        }
+        const float eg = w[W.hp() + h * 4], beta = w[W.hp() + h * 4 + 1], kq = w[W.hp() + h * 4 + 2];
+        const float vt = w[W.vv() + colg];
+        float pa = 0.f, qa = 0.f;
+#pragma unroll
+        for (int j = 0; j < NQ; ++j)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) pa += sv[j][e] * kv[j][e], qa += sv[j][e] * qv[j][e];
+        auto sgp = it.get_sub_group();
+#pragma unroll
+        for (int x = 1; x < LPC; x <<= 1) {
+          pa += sycl::permute_group_by_xor(sgp, pa, x);
+          qa += sycl::permute_group_by_xor(sgp, qa, x);
+        }
+        const float d = beta * (vt - eg * pa);
+        const float o = eg * qa + kq * d;
+        if (kl == 0) w[W.oo() + colg] = rbf(o);
+#pragma unroll
+        for (int j = 0; j < NQ; ++j) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) sv[j][e] = sv[j][e] * eg + kv[j][e] * d;
+          B70_G4(row + (kl + LPC * j) * 4) = sv[j];
+        }
+      });
+    };
+    switch (lpc) {
+      case 4: run(std::integral_constant<int, 4>{}); break;
+      case 16: run(std::integral_constant<int, 16>{}); break;
+      default: run(std::integral_constant<int, 8>{}); break;
+    }
+  }
+  // ---- norm ----
+  const auto* z = G(a.z);
+  const auto* nw = G(a.norm_w);
+  auto* out = G(a.out);
+  const auto* w = G(static_cast<const float*>(ws));
+  const int ld_z = a.ld_z;
+  const float eps = s.eps;
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Hv) * kD, kD), [=](sycl::nd_item<1> it)
+                                                                                [[sycl::reqd_sub_group_size(16)]] {
+    const int h = it.get_group(0), l = it.get_local_id(0);
+    const float o = w[W.oo() + h * kD + l];
+    const float zz = bf16_to_float(z[h * kD + l]);
+    const float ss = sycl::reduce_over_group(it.get_group(), o * o, sycl::plus<float>());
+    const float rstd = sycl::rsqrt(ss / kD + eps);
+    const float y = rbf(bf16_to_float(nw[l]) * rbf(o * rstd)) * fast_sigmoid(zz);
+    out[h * kD + l] = float_to_bf16(y);
+    (void)ld_z;
+  });
 }
 
 }  // namespace b70

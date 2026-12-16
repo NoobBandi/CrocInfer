@@ -337,7 +337,10 @@ int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::strin
   for (int s = 0; s < max_new; ++s) {
     gen.push_back(tok);
     if (tok == tk.eos_id() || tok == tk.pad_id()) break;
+    const auto ts = std::chrono::steady_clock::now();
     eng.step(&tok, 1, sp, out);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
+    if (ms > 50) std::fprintf(stderr, "slow decode step %d: %.1f ms\n", s, ms);
     tok = out[0];
   }
   const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -183,6 +183,7 @@ struct Err {
 };
 
 // Runs one gdn_forward call and the reference on the same inputs; compares out / state / conv state.
+extern int g_dec_lpc;
 bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool per_token, std::mt19937& g,
               const char* name) {
   b70::GdnShape s = s0;
@@ -213,7 +214,7 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
   auto* d_out = sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * Hv * D, q);
   float* d_sall = per_token ? sycl::malloc_device<float>(static_cast<size_t>(T) * Hv * D * D, q) : nullptr;
   uint16_t* d_call = per_token ? sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * 3 * C, q) : nullptr;
-  void* d_ws = sycl::malloc_device(b70::gdn_workspace_bytes(s), q);
+  void* d_ws = sycl::malloc_device(std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)), q);
   q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
 
   bool ok = true;
@@ -235,7 +236,8 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
     a.out = d_out, a.ld_out = Hv * D;
     a.state_all = d_sall, a.conv_state_all = d_call;
     a.workspace = d_ws;
-    b70::gdn_forward(q, s, a).wait();
+    if (g_dec_lpc > 0) b70::gdn_decode(q, s, a, g_dec_lpc).wait();
+    else b70::gdn_forward(q, s, a).wait();
 
     std::vector<uint16_t> ref_out;
     std::vector<State> pts;
@@ -367,6 +369,8 @@ int oracle(sycl::queue& q, const std::string& dir) {
   return ok ? 0 : 1;
 }
 
+int g_dec_lpc = 0;  // > 0: run_case uses gdn_decode with this LPC (T = 1)
+
 int check(sycl::queue& q) {
   std::mt19937 g(42);
   b70::GdnShape s{1};
@@ -377,6 +381,13 @@ int check(sycl::queue& q) {
     ok &= run_case(q, s, 5, 2, true, g, "verify + per-token states");
     ok &= run_case(q, s, 8, 1, true, g, "verify + per-token states");
   }
+  for (int lpc : {4, 8, 16}) {
+    g_dec_lpc = lpc;
+    char nm[64];
+    std::snprintf(nm, sizeof nm, "gdn_decode LPC %d", lpc);
+    ok &= run_case(q, s, 1, 6, false, g, nm);
+  }
+  g_dec_lpc = 0;
   for (int ns : {2, 16}) {
     s.NS = ns;
     ok &= run_case(q, s, 2, 1, true, g, "short (conv from old state)");
@@ -385,6 +396,19 @@ int check(sycl::queue& q) {
   std::printf("%s\n", ok ? "ALL OK" : "SOME FAILED");
   return ok ? 0 : 2;
 }
+
+// B70_FLUSH=1: write a 192 MB buffer before every measured call so state, inputs and weights come
+// from DRAM, as in a real decode step (where 39 other layers run between two calls of one layer).
+void l2_flush(sycl::queue& q) {
+  static uint32_t* sbuf = nullptr;
+  constexpr size_t n = (size_t(192) << 20) / 4;
+  if (!sbuf) sbuf = sycl::malloc_device<uint32_t>(n, q);
+  uint32_t* buf = sbuf;
+  q.parallel_for(sycl::range<1>(n / 4), [=](sycl::id<1> i) {
+    reinterpret_cast<sycl::uint4*>(buf)[i] = sycl::uint4(static_cast<uint32_t>(i[0]));
+  });
+}
+const bool kFlush = std::getenv("B70_FLUSH") != nullptr;
 
 int timing(sycl::queue& q, int iters) {
   constexpr int L = 30;  // distinct layers so the states stream from memory, not L2
@@ -448,7 +472,10 @@ int timing(sycl::queue& q, int iters) {
       std::vector<sycl::event> ev;
       ev.reserve(static_cast<size_t>(iters) * L);
       for (int it = 0; it < iters; ++it)
-        for (int i = 0; i < L; ++i) ev.push_back(b70::gdn_forward(q, s, mk(i)));
+        for (int i = 0; i < L; ++i) {
+          if (kFlush) l2_flush(q);
+          ev.push_back(b70::gdn_forward(q, s, mk(i)));
+        }
       q.wait();
       double tot = 0;
       for (auto& e : ev)
@@ -462,6 +489,67 @@ int timing(sycl::queue& q, int iters) {
 }
 
 // Per-phase clocks (median over work-groups of the ticks since the group's start), last layer of 30.
+// gdn_decode vs gdn_forward (NS = 8) at T = 1 over 30 layer-sized states (B70_FLUSH as above).
+int dtiming(sycl::queue& q, int iters) {
+  const int L = 30;
+  b70::GdnShape s{1};
+  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  std::mt19937 g(7);
+  Dev dev{q};
+  Inputs in = make_inputs(s, 1, g);
+  std::vector<uint16_t> cw(static_cast<size_t>(C) * 4, fbf16(0.1f)), al(Hv, fbf16(0.5f)), dt(Hv, fbf16(0.f)),
+      nw(D, fbf16(1.f)), cs(static_cast<size_t>(3) * C, fbf16(0.1f));
+  std::vector<float> S0(static_cast<size_t>(Hv) * D * D, 0.01f);
+  auto *d_qkv = dev.up(in.qkv), *d_z = dev.up(in.z), *d_a = dev.up(in.a), *d_b = dev.up(in.b);
+  auto *d_cw = dev.up(cw), *d_al = dev.up(al), *d_dt = dev.up(dt), *d_nw = dev.up(nw);
+  std::vector<float*> d_S(L);
+  std::vector<uint16_t*> d_cs(L);
+  for (int i = 0; i < L; ++i) d_S[i] = dev.up(S0), d_cs[i] = dev.up(cs);
+  auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(Hv) * D);
+  void* d_ws = dev.alloc<char>(std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)));
+  q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  auto mk = [&](int layer) {
+    b70::GdnArgs a{};
+    a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
+    a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
+    a.conv_state = d_cs[layer], a.state = d_S[layer], a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
+    return a;
+  };
+  // wall time per call inside a graph: what the engine sees (several kernels per call)
+  namespace syclex = sycl::ext::oneapi::experimental;
+  for (int variant : {0, 4, 8, 16}) {
+    syclex::command_graph<syclex::graph_state::modifiable> gr(q.get_context(), q.get_device());
+    gr.begin_recording(q);
+    for (int it = 0; it < iters; ++it)
+      for (int i = 0; i < L; ++i) {
+        if (kFlush) l2_flush(q);
+        if (variant == 0) s.NS = 8, b70::gdn_forward(q, s, mk(i));
+        else b70::gdn_decode(q, s, mk(i), variant);
+      }
+    gr.end_recording(q);
+    auto ex = gr.finalize();
+    q.ext_oneapi_graph(ex).wait();
+    double flush_us = 0;
+    if (kFlush) {  // subtract the flushes, timed alone
+      syclex::command_graph<syclex::graph_state::modifiable> gf(q.get_context(), q.get_device());
+      gf.begin_recording(q);
+      for (int i = 0; i < iters * L; ++i) l2_flush(q);
+      gf.end_recording(q);
+      auto exf = gf.finalize();
+      q.ext_oneapi_graph(exf).wait();
+      auto t0 = std::chrono::steady_clock::now();
+      q.ext_oneapi_graph(exf).wait();
+      flush_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    q.ext_oneapi_graph(ex).wait();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%-22s %7.2f us per layer (graph wall%s)\n", variant ? ("gdn_decode LPC " + std::to_string(variant)).c_str() : "gdn_forward NS 8",
+                (us - flush_us) / (iters * L), kFlush ? ", flush subtracted" : "");
+  }
+  return 0;
+}
+
 int phases(sycl::queue& q, int T, int NS) {
   const int L = std::getenv("B70_L") ? std::atoi(std::getenv("B70_L")) : 30;
   b70::GdnShape s{T};
@@ -501,6 +589,7 @@ int phases(sycl::queue& q, int T, int NS) {
         q.memset(d_ts, 0, static_cast<size_t>(nwg) * 16 * 8);
         a.debug_ts = d_ts;
       }
+      if (kFlush) l2_flush(q);
       b70::gdn_forward(q, s, a);
     }
     q.wait();
@@ -535,6 +624,7 @@ int main(int argc, char** argv) {
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   if (mode == "oracle") return oracle(q, argc > 2 ? argv[2] : "build/oracle");
   if (mode == "time") return timing(q, argc > 2 ? std::atoi(argv[2]) : 20);
+  if (mode == "dtime") return dtiming(q, argc > 2 ? std::atoi(argv[2]) : 10);
   if (mode == "clock") {  // sub-group clock ticks per ns: one work-item spins 1e6 ticks (~0.4 ms)
     namespace sx = sycl::ext::oneapi::experimental;
     sycl::event e;
