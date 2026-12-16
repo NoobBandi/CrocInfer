@@ -9,11 +9,14 @@ endif()
 add_compile_options(-fsycl -fsycl-targets=spir64_gen -Wall)
 add_link_options(-fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
-add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp)
+add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
+
+add_executable(test_gdn tests/test_gdn.cpp)
+target_link_libraries(test_gdn b70_kernels)
 
 add_library(b70_runtime STATIC src/runtime/persistent.cpp)
 target_include_directories(b70_runtime PUBLIC include)
