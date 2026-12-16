@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host-side unit tests: JSON parser, CRC-32C (hardware vs table, combine, parallel), safetensors reader.
+// Run: build/test_io (no GPU, no model needed).
+#include <cstdio>
+#include <unistd.h>
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "io/crc32c.h"
+#include "io/json.h"
+#include "io/safetensors.h"
+
+using namespace b70;
+
+static int g_fail = 0;
+#define CHECK(c)                                                       \
+  do {                                                                 \
+    if (!(c)) {                                                        \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+      ++g_fail;                                                        \
+    }                                                                  \
+  } while (0)
+
+static void test_json() {
+  auto v = json::parse(R"({"a": [1, -2, 3.5, true, false, null], "b": {"c": "x\"y\\né😀"}, "big": 9007199254740993})");
+  CHECK(v.at("a").size() == 6);
+  CHECK(v.at("a")[0].as_int() == 1);
+  CHECK(v.at("a")[1].as_int() == -2);
+  CHECK(v.at("a")[2].as_double() == 3.5);
+  CHECK(v.at("a")[3].as_bool());
+  CHECK(v.at("a")[5].is_null());
+  CHECK(v.at("b").at("c").as_string() == "x\"y\\n\xc3\xa9\xf0\x9f\x98\x80");
+  CHECK(v.at("big").as_int() == 9007199254740993LL);
+  auto w = json::parse(json::dump(v));
+  CHECK(json::dump(w) == json::dump(v));
+  bool threw = false;
+  try {
+    json::parse("{\"a\": }");
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
+static void test_crc() {
+  const char* s = "123456789";
+  CHECK(crc32c(s, 9) == 0xE3069283u);
+  CHECK(crc32c_sw(s, 9) == 0xE3069283u);
+  std::mt19937_64 rng(1);
+  std::vector<uint8_t> buf(300u << 20);
+  for (auto& b : buf) b = static_cast<uint8_t>(rng());
+  for (size_t n : {0, 1, 7, 8, 9, 31, 32, 33, 1000, 65537}) {
+    for (size_t off : {0, 1, 3, 5}) {
+      CHECK(crc32c(buf.data() + off, n) == crc32c_sw(buf.data() + off, n));
+      // running CRC == one-shot
+      size_t h = n / 3;
+      CHECK(crc32c(buf.data() + off + h, n - h, crc32c(buf.data() + off, h)) == crc32c(buf.data() + off, n));
+      CHECK(crc32c_combine(crc32c(buf.data() + off, h), crc32c(buf.data() + off + h, n - h), n - h) ==
+            crc32c(buf.data() + off, n));
+    }
+  }
+  CHECK(crc32c_parallel(buf.data(), buf.size(), 8) == crc32c(buf.data(), buf.size()));
+  CHECK(crc32c_parallel(buf.data() + 3, buf.size() - 77, 5) == crc32c(buf.data() + 3, buf.size() - 77));
+}
+
+static void test_safetensors() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("b70_test_io_" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  // Two tensors: a BF16 [2, 3] and an I64 [2].
+  std::string header = R"({"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]},)"
+                       R"("i":{"dtype":"I64","shape":[2],"data_offsets":[16,32]}})";
+  while ((8 + header.size()) % 8) header += ' ';
+  std::vector<uint8_t> data(32, 0);
+  for (int k = 0; k < 6; ++k) data[2 * k] = static_cast<uint8_t>(k + 1);
+  int64_t iv[2] = {7, -9};
+  std::memcpy(data.data() + 16, iv, 16);
+  {
+    std::ofstream f(dir / "model.safetensors", std::ios::binary);
+    uint64_t n = header.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(header.data(), header.size());
+    f.write(reinterpret_cast<const char*>(data.data()), data.size());
+  }
+  io::SafetensorsModel m(dir.string());
+  CHECK(m.tensors().size() == 2);
+  const auto& w = m.get("w");
+  CHECK(w.dtype == io::DType::BF16);
+  CHECK(w.shape == (std::vector<int64_t>{2, 3}));
+  CHECK(w.nbytes == 12);
+  CHECK(w.data[4] == 3);
+  const auto& i = m.get("i");
+  int64_t got[2];
+  std::memcpy(got, i.data, 16);
+  CHECK(got[0] == 7 && got[1] == -9);
+  CHECK(m.find("nope") == nullptr);
+  fs::remove_all(dir);
+}
+
+int main() {
+  test_json();
+  test_crc();
+  test_safetensors();
+  if (g_fail) {
+    std::printf("test_io: %d failure(s)\n", g_fail);
+    return 1;
+  }
+  std::printf("test_io: all passed\n");
+  return 0;
+}

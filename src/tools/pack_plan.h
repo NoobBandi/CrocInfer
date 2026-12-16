@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Tensor-parallel pack plan for Qwen4-35B-A3B (Qwen4Exp text model + MTP): which source tensors go
+// into which pack file, under which name, split and layout. The rules are documented in docs/PACK.md;
+// tests/pack_check.py re-implements them independently in numpy and compares the bytes.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "io/json.h"
+#include "io/pack_format.h"
+#include "io/safetensors.h"
+
+namespace b70::pack {
+
+// Text-model dimensions read from config.json (text_config).
+struct ModelDims {
+  int hidden = 0, hc_count = 0, hc_lowrank = 0, layers = 0, vocab = 0;
+  int heads = 0, kv_heads = 0, head_dim = 0;
+  int lin_k_heads = 0, lin_v_heads = 0, lin_k_dim = 0, lin_v_dim = 0, conv_k = 0;
+  int experts = 0, moe_inter = 0, shared_inter = 0;
+  int block = 128;  // FP8 weight block (quantization_config.weight_block_size)
+  std::vector<std::string> layer_types;      // per layer: "linear_attention" / "full_attention"
+  std::vector<std::string> mtp_layer_types;  // per MTP layer
+  std::vector<int> ple_layers;               // layers that carry a ple.* block (from the checkpoint)
+};
+
+ModelDims read_dims(const json::Value& config, const io::SafetensorsModel& model);
+
+struct PlanEntry {
+  std::string name;  // pack name
+  io::DType dtype = io::DType::Unknown;
+  Layout layout = Layout::RowMajor;
+  Split split = Split::Replicated;
+  std::vector<int64_t> shape;
+  uint64_t nbytes = 0;
+  std::vector<std::string> sources;  // source tensors read
+  // Exactly one of the two producers is set:
+  std::vector<std::pair<const uint8_t*, size_t>> spans;  // bytes copied verbatim, concatenated
+  std::function<void(uint8_t* dst)> fill;                // writes nbytes into dst
+  std::string category;  // for the summary table
+};
+
+// rank in [0, world) for a device file, kHostRank for the host file. world must be 2 for now (the
+// split factors are fixed); the code is written for any world that divides the head/expert counts.
+std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const ModelDims& dims, int rank, int world,
+                                  int threads);
+
+// Source tensors no plan consumes on purpose (vision tower).
+bool ignored_source(const std::string& name);
+
+}  // namespace b70::pack
