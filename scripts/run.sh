@@ -3,6 +3,8 @@
 # CARDS selects the visible GPUs as Level Zero indices (default "1"; "0,1" for both cards).
 # B70_DOCKER_ARGS adds docker options, e.g. "-v $HOME/ai/models:/models:ro".
 # GPU runs must only happen when the cards are idle: check `curl -s 127.0.0.1:8080/running` and xpu-smi first.
+# B70_DOCKER_ARGS adds docker run arguments, e.g. read-only mounts of the checkpoint and oracle dumps:
+#   B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $DUMPS:/dumps:ro" scripts/run.sh "B70_MODEL=/model ..."
 set -euo pipefail
 IMAGE="${B70_IMAGE:-b70-engine-dev:2026.1-26.35-20261205}"  # docker/build-image.sh
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
