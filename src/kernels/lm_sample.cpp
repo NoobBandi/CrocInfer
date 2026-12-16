@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: Apache-2.0
+// Candidate extraction and sampling after the vocab-split lm_head, see include/b70/lm_sample.h.
+//
+// Keys: the logits are bf16 values, so the order-preserving 32-bit float key of a logit has a zero
+// low half. A sort key is (high half of the float key) << 16 | (0xFFFF - position), so one u32
+// compare orders by value, then by lower position (= lower vocab id).
+#include "b70/lm_sample.h"
+
+#include <limits>
+
+#include "kcommon.h"
+
+namespace b70 {
+namespace {
+
+using namespace kc;
+namespace syclex = sycl::ext::oneapi::experimental;
+
+constexpr int kWg = 256;
+constexpr int kBlk = 8192;   // logits per block work-group (32 per lane)
+constexpr int kSlots = 1024; // candidate slots the rank merge selects from (4 per lane)
+
+inline uint32_t sort_key(float v, uint32_t pos) { return (f2key(v) & 0xFFFF0000u) | (0xFFFFu - pos); }
+inline float key_value(uint32_t k) {
+  const uint32_t hi = k & 0xFFFF0000u;
+  return sycl::bit_cast<float>((hi & 0x80000000u) ? (hi & 0x7FFFFFFFu) : (~hi & 0xFFFF0000u));
+}
+inline uint32_t key_pos(uint32_t k) { return 0xFFFFu - (k & 0xFFFFu); }
+
+// Work-group max of a u32 / sum of a float (sub-group reduction, then SLM across sub-groups).
+inline uint32_t wg_max(sycl::nd_item<1> it, uint32_t v, B70_LOCAL uint32_t* s) {
+  const int l = static_cast<int>(it.get_local_id(0));
+  v = sycl::reduce_over_group(it.get_sub_group(), v, sycl::maximum<uint32_t>());
+  if (l % 16 == 0) s[l / 16] = v;
+  slm_barrier(it);
+  uint32_t r = 0;
+#pragma unroll
+  for (int i = 0; i < kWg / 16; ++i) r = sycl::max(r, s[i]);
+  slm_barrier(it);
+  return r;
+}
+inline float wg_sum(sycl::nd_item<1> it, float v, B70_LOCAL float* s) {
+  const int l = static_cast<int>(it.get_local_id(0));
+  v = sycl::reduce_over_group(it.get_sub_group(), v, sycl::plus<float>());
+  if (l % 16 == 0) s[l / 16] = v;
+  slm_barrier(it);
+  float r = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kWg / 16; ++i) r += s[i];
+  slm_barrier(it);
+  return r;
+}
+
+// The C largest of the work-group's keys (KPL per lane, unique, 0 = empty), sorted descending into
+// out[0..C). Finds the C-th largest key bit by bit (32 counting rounds, one barrier each), gathers
+// the keys >= it, and orders those C by counting. red needs 2 * 16 + 1 words.
+template <int KPL>
+void select_top(sycl::nd_item<1> it, const uint32_t (&k)[KPL], int C, B70_LOCAL uint32_t* red,
+                B70_LOCAL uint32_t* list, B70_LOCAL uint32_t* out) {
+  const int l = static_cast<int>(it.get_local_id(0));
+  uint32_t t = 0;
+  for (int bit = 31; bit >= 0; --bit) {
+    const uint32_t cand = t | (1u << bit);
+    uint32_t c = 0;
+#pragma unroll
+    for (int i = 0; i < KPL; ++i) c += k[i] >= cand ? 1u : 0u;
+    c = sycl::reduce_over_group(it.get_sub_group(), c, sycl::plus<uint32_t>());
+    B70_LOCAL uint32_t* r = red + (bit & 1) * 16;  // double-buffered: one barrier per round
+    if (l % 16 == 0) r[l / 16] = c;
+    slm_barrier(it);
+    const uint32_t tot = sycl::reduce_over_group(it.get_sub_group(), r[l % 16], sycl::plus<uint32_t>());
+    t = tot >= static_cast<uint32_t>(C) ? cand : t;
+  }
+  B70_LOCAL uint32_t* cnt = red + 32;
+  if (l == 0) *cnt = 0;
+  slm_barrier(it);
+  sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                   sycl::access::address_space::local_space>
+      ac(*cnt);
+#pragma unroll
+  for (int i = 0; i < KPL; ++i)
+    if (k[i] >= t) {
+      const uint32_t pos = ac.fetch_add(1u);
+      if (pos < static_cast<uint32_t>(C)) list[pos] = k[i];
+    }
+  slm_barrier(it);
+  const uint32_t n = sycl::min(*cnt, static_cast<uint32_t>(C));
+  if (l < C) {
+    const uint32_t mine = static_cast<uint32_t>(l) < n ? list[l] : 0u;
+    uint32_t rank = 0;
+    for (uint32_t j = 0; j < n; ++j) rank += list[j] > mine ? 1u : 0u;
+    if (static_cast<uint32_t>(l) < n) out[rank] = mine;
+    else out[l] = 0u;
+  }
+  slm_barrier(it);
+}
+
+struct Ws {
+  B70_GLOBAL float* bval;   // [M][NB][C]
+  B70_GLOBAL int32_t* bid;  // [M][NB][C]
+  B70_GLOBAL float* bmax;   // [M][NB]
+  B70_GLOBAL float* bsum;   // [M][NB]
+};
+
+Ws carve(void* w, int M, int NB) {
+  const size_t n = static_cast<size_t>(M) * NB;
+  char* p = static_cast<char*>(w);
+  Ws r{};
+  r.bval = G(reinterpret_cast<float*>(p));
+  r.bid = G(reinterpret_cast<int32_t*>(p + n * kLmCand * 4));
+  r.bmax = G(reinterpret_cast<float*>(p + 2 * n * kLmCand * 4));
+  r.bsum = G(reinterpret_cast<float*>(p + 2 * n * kLmCand * 4 + n * 4));
+  return r;
+}
+
+struct BlockParams {
+  const B70_GLOBAL float* logits;
+  Ws ws;
+  int ld, N, NB, C, id_base;
+  float temp;
+  int need_sum;  // the full-vocab sum exp is only used when top-k is disabled
+};
+
+// One work-group per (token row, block of kBlk logits): the block's top C (or top 1), its max and
+// sum exp((v - max) / T).
+struct BlockKernel {
+  BlockParams p;
+  sycl::local_accessor<uint32_t, 1> slm;  // 2 * kLmCand keys + 64 reduction words
+
+  auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<16>}; }
+
+  void operator()(sycl::nd_item<1> it) const {
+    const int l = static_cast<int>(it.get_local_id(0));
+    const int g = static_cast<int>(it.get_group(0));
+    const int m = g / p.NB, b = g % p.NB;
+    B70_LOCAL uint32_t* keys = (B70_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
+    B70_LOCAL uint32_t* red = keys + 2 * kLmCand;
+    constexpr int VPL = kBlk / kWg;
+    const int i0 = b * kBlk + l * VPL;
+    const B70_GLOBAL float* src = p.logits + static_cast<size_t>(m) * p.ld;
+    sycl::float4 vv[VPL / 4];
+#pragma unroll
+    for (int c = 0; c < VPL / 4; ++c) vv[c] = B70_CG4(src + sycl::min(i0 + c * 4, p.N - 4));
+    float v[VPL];
+    uint32_t k[VPL], best = 0;
+#pragma unroll
+    for (int e = 0; e < VPL; ++e) {
+      v[e] = vv[e / 4][e % 4];
+      k[e] = i0 + e < p.N ? sort_key(v[e], static_cast<uint32_t>(l * VPL + e)) : 0u;
+      best = sycl::max(best, k[e]);
+    }
+    const uint32_t top = wg_max(it, best, red);
+    const size_t row = static_cast<size_t>(m) * p.NB + b;
+    if (p.C == 1) {
+      if (l == 0) {
+        p.ws.bval[row] = key_value(top);
+        p.ws.bid[row] = p.id_base + b * kBlk + static_cast<int>(key_pos(top));
+      }
+      return;
+    }
+    const float mx = key_value(top);
+    float sum = 0.0f;
+    if (p.need_sum) {  // uniform branch
+      float se = 0.0f;
+#pragma unroll
+      for (int e = 0; e < VPL; ++e) se += k[e] ? sycl::exp((v[e] - mx) / p.temp) : 0.0f;
+      sum = wg_sum(it, se, reinterpret_cast<B70_LOCAL float*>(red));
+    }
+    select_top<VPL>(it, k, p.C, red, keys + kLmCand, keys);
+    if (l < p.C) {
+      const uint32_t kk = keys[l];
+      p.ws.bval[row * p.C + l] = kk ? key_value(kk) : -std::numeric_limits<float>::infinity();
+      p.ws.bid[row * p.C + l] = kk ? p.id_base + b * kBlk + static_cast<int>(key_pos(kk)) : -1;
+    }
+    if (l == 0) p.ws.bmax[row] = mx, p.ws.bsum[row] = sum;
+  }
+};
+
+struct RankParams {
+  Ws ws;
+  B70_GLOBAL uint32_t* rec;
+  int NB, C;
+  float temp;
+  int need_sum;
+};
+
+// One work-group per token row: merges the blocks' candidates into the rank's record.
+struct RankKernel {
+  RankParams p;
+  sycl::local_accessor<uint32_t, 1> slm;  // 2 * kLmCand keys + 64 reduction words
+
+  auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<16>}; }
+
+  void operator()(sycl::nd_item<1> it) const {
+    const int l = static_cast<int>(it.get_local_id(0));
+    const int m = static_cast<int>(it.get_group(0));
+    B70_LOCAL uint32_t* keys = (B70_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
+    B70_LOCAL uint32_t* red = keys + 2 * kLmCand;
+    B70_GLOBAL uint32_t* rec = p.rec + static_cast<size_t>(m) * kLmRecordWords;
+    const size_t base = static_cast<size_t>(m) * p.NB * p.C;
+    const int nslot = p.NB * p.C;
+    if (p.C == 1) {
+      uint32_t best = 0;
+      for (int s = l; s < nslot; s += kWg) best = sycl::max(best, sort_key(p.ws.bval[base + s], static_cast<uint32_t>(s)));
+      const uint32_t top = wg_max(it, best, red);
+      if (l == 0) {
+        rec[0] = sycl::bit_cast<uint32_t>(key_value(top));
+        rec[1] = sycl::bit_cast<uint32_t>(1.0f);
+        rec[2] = 1u;
+        rec[3] = 0u;
+        rec[4] = sycl::bit_cast<uint32_t>(key_value(top));
+        rec[4 + kLmCand] = static_cast<uint32_t>(p.ws.bid[base + key_pos(top)]);
+      }
+      return;
+    }
+    // Rank max and sum exp over all blocks.
+    float bm = -std::numeric_limits<float>::infinity();
+    for (int s = l; s < p.NB; s += kWg) bm = sycl::fmax(bm, p.ws.bmax[static_cast<size_t>(m) * p.NB + s]);
+    const float mx = key_value(wg_max(it, bm == -std::numeric_limits<float>::infinity() ? 0u : sort_key(bm, 0), red));
+    float sum = 0.0f;
+    if (p.need_sum) {
+      float se = 0.0f;
+      for (int s = l; s < p.NB; s += kWg) {
+        const size_t r = static_cast<size_t>(m) * p.NB + s;
+        se += p.ws.bsum[r] * sycl::exp((p.ws.bmax[r] - mx) / p.temp);
+      }
+      sum = wg_sum(it, se, reinterpret_cast<B70_LOCAL float*>(red));
+    }
+    constexpr int KPL = kSlots / kWg;
+    uint32_t k[KPL];
+#pragma unroll
+    for (int i = 0; i < KPL; ++i) {
+      const int s = l * KPL + i;
+      const float v = p.ws.bval[base + sycl::min(s, nslot - 1)];
+      k[i] = (s < nslot && v != -std::numeric_limits<float>::infinity()) ? sort_key(v, static_cast<uint32_t>(s)) : 0u;
+    }
+    select_top<KPL>(it, k, kLmCand, red, keys + kLmCand, keys);
+    if (l < kLmCand) {
+      const uint32_t kk = keys[l];
+      rec[4 + l] = sycl::bit_cast<uint32_t>(kk ? key_value(kk) : -std::numeric_limits<float>::infinity());
+      rec[4 + kLmCand + l] = kk ? static_cast<uint32_t>(p.ws.bid[base + key_pos(kk)]) : 0xFFFFFFFFu;
+    }
+    if (l == 0) {
+      rec[0] = sycl::bit_cast<uint32_t>(mx);
+      rec[1] = sycl::bit_cast<uint32_t>(sum);
+      rec[2] = static_cast<uint32_t>(sycl::min(nslot, kLmCand));
+      rec[3] = 0u;
+    }
+  }
+};
+
+inline uint64_t mix64(uint64_t z) {
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+struct SampleParams {
+  const B70_GLOBAL uint32_t* ra;
+  const B70_GLOBAL uint32_t* rb;
+  B70_GLOBAL int32_t* token;
+  B70_GLOBAL uint32_t* flags;
+  float temp, top_p;
+  int top_k;
+  uint64_t seed, step;
+};
+
+// One work-group of 2 * kLmCand lanes per token row: merge the two sorted candidate lists (rank of
+// each entry by binary search in the other list), then lane 0 walks the merged list.
+struct SampleKernel {
+  SampleParams p;
+  sycl::local_accessor<float, 1> sv;    // [2C] merged values
+  sycl::local_accessor<int32_t, 1> si;  // [2C] merged ids
+
+  auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<16>}; }
+
+  // Entries of the other list ordered before (v, id): larger value, or equal value and lower id.
+  static int count_before(const B70_GLOBAL uint32_t* rec, int n, float v, uint32_t id) {
+    int lo = 0, hi = n;  // first index not before
+    while (lo < hi) {
+      const int mid = (lo + hi) / 2;
+      const float w = sycl::bit_cast<float>(rec[4 + mid]);
+      const uint32_t wid = rec[4 + kLmCand + mid];
+      const bool before = w > v || (w == v && wid < id);
+      lo = before ? mid + 1 : lo;
+      hi = before ? hi : mid;
+    }
+    return lo;
+  }
+
+  void operator()(sycl::nd_item<1> it) const {
+    const int l = static_cast<int>(it.get_local_id(0));
+    const int m = static_cast<int>(it.get_group(0));
+    const B70_GLOBAL uint32_t* ra = p.ra + static_cast<size_t>(m) * kLmRecordWords;
+    const B70_GLOBAL uint32_t* rb = p.rb + static_cast<size_t>(m) * kLmRecordWords;
+    const int na = static_cast<int>(ra[2]), nb = static_cast<int>(rb[2]);
+    const bool in_a = l < kLmCand;
+    const int j = in_a ? l : l - kLmCand;
+    const B70_GLOBAL uint32_t* own = in_a ? ra : rb;
+    const B70_GLOBAL uint32_t* other = in_a ? rb : ra;
+    const int nown = in_a ? na : nb, nother = in_a ? nb : na;
+    if (j < nown) {
+      const float v = sycl::bit_cast<float>(own[4 + j]);
+      const uint32_t id = own[4 + kLmCand + j];
+      const int r = j + count_before(other, nother, v, id);
+      sv[r] = v;
+      si[r] = static_cast<int32_t>(id);
+    }
+    slm_barrier(it);
+    if (l != 0) return;
+    const int n = na + nb;
+    if (p.temp <= 0.0f) {
+      p.token[m] = si[0];
+      p.flags[m] = 0u;
+      return;
+    }
+    uint32_t fl = 0;
+    const float T = p.temp;
+    const float s0 = sv[0] / T;
+    // top-k: keep every score >= the k-th largest
+    int K = n;
+    float denom;
+    if (p.top_k > 0) {
+      const float kth = sv[sycl::min(p.top_k, n) - 1];
+      K = 0;
+      while (K < n && sv[K] >= kth) ++K;
+      const float la = sycl::bit_cast<float>(ra[4 + na - 1]), lb = sycl::bit_cast<float>(rb[4 + nb - 1]);
+      if (la >= kth || lb >= kth || p.top_k > n) fl |= 1u;  // the kept set may extend past the candidates
+      denom = 0.0f;
+      for (int i = 0; i < K; ++i) denom += sycl::exp(sv[i] / T - s0);
+    } else {
+      // full-vocab softmax denominator from the ranks' (max, sum) pairs
+      const float ma = sycl::bit_cast<float>(ra[0]), mb = sycl::bit_cast<float>(rb[0]);
+      const float sa = sycl::bit_cast<float>(ra[1]), sb = sycl::bit_cast<float>(rb[1]);
+      denom = sa * sycl::exp((ma - sv[0]) / T) + sb * sycl::exp((mb - sv[0]) / T);
+    }
+    // top-p over the post-top-k distribution, descending
+    int K2 = K;
+    float kept = 0.0f;
+    if (p.top_p < 1.0f) {
+      float before = 0.0f;
+      K2 = 0;
+      while (K2 < K && (K2 == 0 || before < p.top_p)) {
+        before += sycl::exp(sv[K2] / T - s0) / denom;
+        ++K2;
+      }
+      kept = before;
+      if (K2 == K && p.top_k <= 0 && before < p.top_p) fl |= 1u;
+    } else {
+      for (int i = 0; i < K; ++i) kept += sycl::exp(sv[i] / T - s0) / denom;
+      if (p.top_k <= 0) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
+    }
+    const uint64_t z = mix64(p.seed + 0x9E3779B97F4A7C15ull * (p.step * 64u + static_cast<uint64_t>(m) + 1u));
+    const float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+    const float target = u * kept;
+    float cum = 0.0f;
+    int pick = K2 - 1;
+    for (int i = 0; i < K2; ++i) {
+      cum += sycl::exp(sv[i] / T - s0) / denom;
+      if (cum > target) {
+        pick = i;
+        break;
+      }
+    }
+    p.token[m] = si[pick];
+    p.flags[m] = fl;
+  }
+};
+
+int nblocks(int N) { return (N + kBlk - 1) / kBlk; }
+
+}  // namespace
+
+int lm_candidates_max_n() { return kSlots / kLmCand * kBlk; }
+
+bool lm_candidates_supported(const LmCandArgs& a) {
+  return a.M >= 1 && a.M <= 8 && a.N % 4 == 0 && a.N >= kLmCand && a.N <= lm_candidates_max_n() && a.ld % 4 == 0 &&
+         a.ld >= a.N && reinterpret_cast<uintptr_t>(a.logits) % 16 == 0;
+}
+
+size_t lm_candidates_workspace_bytes(int M, int N) {
+  const size_t n = static_cast<size_t>(M) * nblocks(N);
+  return n * kLmCand * 8 + n * 8;
+}
+
+sycl::event lm_candidates(sycl::queue& q, const LmCandArgs& a, const LmSampleParams& sp, sycl::event* ev_parts) {
+  const int NB = nblocks(a.N);
+  const int C = sp.greedy() ? 1 : kLmCand;
+  const float temp = sp.greedy() ? 1.0f : sp.temperature;
+  BlockParams bp{};
+  bp.logits = G(a.logits), bp.ws = carve(a.workspace, a.M, NB);
+  bp.need_sum = sp.top_k <= 0 ? 1 : 0;
+  bp.ld = a.ld, bp.N = a.N, bp.NB = NB, bp.C = C, bp.id_base = a.id_base, bp.temp = temp;
+  sycl::event e1 = q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(2 * kLmCand + 64), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(a.M) * NB * kWg, kWg), BlockKernel{bp, slm});
+  });
+  RankParams rp{};
+  rp.need_sum = bp.need_sum;
+  rp.ws = bp.ws, rp.rec = G(a.record), rp.NB = NB, rp.C = C, rp.temp = temp;
+  sycl::event e2 = q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(2 * kLmCand + 64), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(a.M) * kWg, kWg), RankKernel{rp, slm});
+  });
+  if (ev_parts) ev_parts[0] = e1, ev_parts[1] = e2;
+  return e2;
+}
+
+sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32_t* rec_b, const LmSampleParams& sp,
+                      int32_t* token, uint32_t* flags) {
+  SampleParams p{};
+  p.ra = G(rec_a), p.rb = G(rec_b), p.token = G(token), p.flags = G(flags);
+  p.temp = sp.temperature, p.top_p = sp.top_p, p.top_k = sp.top_k, p.seed = sp.seed, p.step = sp.step;
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<float, 1> sv(sycl::range<1>(2 * kLmCand), cg);
+    sycl::local_accessor<int32_t, 1> si(sycl::range<1>(2 * kLmCand), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * 2 * kLmCand, 2 * kLmCand), SampleKernel{p, sv, si});
+  });
+}
+
+}  // namespace b70

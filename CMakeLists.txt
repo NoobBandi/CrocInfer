@@ -12,12 +12,20 @@ add_library(b70_sycl INTERFACE)
 target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
-add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp)
+add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp
+            src/kernels/gemv_nk.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
+
+add_executable(test_gdn tests/test_gdn.cpp)
+target_link_libraries(test_gdn b70_kernels)
+add_executable(test_moe_glue tests/test_moe_glue.cpp)
+target_link_libraries(test_moe_glue b70_kernels)
+add_executable(test_lm_sample tests/test_lm_sample.cpp)
+target_link_libraries(test_lm_sample b70_kernels)
 
 add_library(b70_runtime STATIC src/runtime/persistent.cpp)
 target_include_directories(b70_runtime PUBLIC include)
