@@ -52,6 +52,7 @@ struct Desc {
   bool scale_per_col = false;
   void* out = nullptr;           // [M, N], row stride ldo
   bool out_f32 = false;          // else bf16
+  bool out_round = false;        // out_f32 only: store bf16-rounded values as fp32
   int ldo = 0;
   const uint16_t* norm_gamma = nullptr;  // optional input RMSNorm: gamma [K] bf16
   int norm_d = 0;                        // group size: K % norm_d == 0, norm_d % 512 == 0, K / norm_d <= 4

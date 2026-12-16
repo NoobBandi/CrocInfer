@@ -61,8 +61,24 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
     for (auto& t : th) t.join();
   } else {
     auto& q = cl_.q[rank];
-    arena_ = sycl::malloc_device(bytes_, cl_.dev[rank], cl_.ctx);
-    if (!arena_) throw std::runtime_error("Weights: malloc_device failed for " + std::to_string(bytes_));
+    // Segments: [begin, end) data-region offsets, tensors in file order never split.
+    struct Seg {
+      uint64_t begin, end;
+    };
+    std::vector<Seg> segs;
+    std::vector<int> seg_of(pack_->tensors().size());
+    for (size_t i = 0; i < pack_->tensors().size(); ++i) {
+      const auto& t = pack_->tensors()[i];
+      const uint64_t b = t.offset - h.data_offset, e = b + t.nbytes;
+      if (segs.empty() || e - segs.back().begin > kSegmentBytes) segs.push_back({b, e});
+      else segs.back().end = e;
+      seg_of[i] = static_cast<int>(segs.size()) - 1;
+    }
+    for (const auto& sg : segs) {
+      void* p = sycl::malloc_device(sg.end - sg.begin, cl_.dev[rank], cl_.ctx);
+      if (!p) throw std::runtime_error("Weights: malloc_device failed for " + std::to_string(sg.end - sg.begin));
+      segments_.push_back(p);
+    }
     // Double-buffered staging through pinned host memory: the CPU copies chunk i+1 out of the mapping
     // while the card DMAs chunk i.
     constexpr uint64_t kChunk = 64ull << 20;
@@ -70,29 +86,43 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
     for (auto& s : stage) s = static_cast<uint8_t*>(sycl::malloc_host(kChunk, cl_.ctx));
     event inflight[2];
     bool busy[2] = {false, false};
-    for (uint64_t off = 0, i = 0; off < bytes_; off += kChunk, ++i) {
-      const int b = i & 1;
-      if (busy[b]) inflight[b].wait();
-      const uint64_t n = std::min(kChunk, bytes_ - off);
-      std::memcpy(stage[b], src + off, n);
-      inflight[b] = q.memcpy(static_cast<uint8_t*>(arena_) + off, stage[b], n);
-      busy[b] = true;
+    uint64_t i = 0;
+    for (size_t si = 0; si < segs.size(); ++si) {
+      const uint64_t len = segs[si].end - segs[si].begin;
+      for (uint64_t off = 0; off < len; off += kChunk, ++i) {
+        const int b = i & 1;
+        if (busy[b]) inflight[b].wait();
+        const uint64_t n = std::min(kChunk, len - off);
+        std::memcpy(stage[b], src + segs[si].begin + off, n);
+        inflight[b] = q.memcpy(static_cast<uint8_t*>(segments_[si]) + off, stage[b], n);
+        busy[b] = true;
+      }
     }
     q.wait();
     for (auto& s : stage) sycl::free(s, cl_.ctx);
+    for (size_t ti = 0; ti < pack_->tensors().size(); ++ti) {
+      const auto& t = pack_->tensors()[ti];
+      Tensor dt;
+      dt.meta = &t;
+      dt.ptr = static_cast<uint8_t*>(segments_[seg_of[ti]]) + (t.offset - h.data_offset - segs[seg_of[ti]].begin);
+      by_name_.emplace(t.name, dt);
+    }
   }
   upload_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
-  for (const auto& t : pack_->tensors()) {
-    Tensor dt;
-    dt.meta = &t;
-    dt.ptr = static_cast<uint8_t*>(arena_) + (t.offset - h.data_offset);
-    by_name_.emplace(t.name, dt);
+  if (host) {
+    for (const auto& t : pack_->tensors()) {
+      Tensor dt;
+      dt.meta = &t;
+      dt.ptr = static_cast<uint8_t*>(arena_) + (t.offset - h.data_offset);
+      by_name_.emplace(t.name, dt);
+    }
   }
 }
 
 Weights::~Weights() {
   if (arena_) sycl::free(arena_, cl_.ctx);
+  for (void* p : segments_) sycl::free(p, cl_.ctx);
 }
 
 const Tensor& Weights::get(std::string_view name) const {
@@ -253,6 +283,39 @@ event AllReduce::end_step(int rank, const std::vector<event>& deps) {
   return cl_.q[rank].submit([&](sycl::handler& h) {
     h.depends_on(deps);
     h.single_task([=] { *step += 1; });
+  });
+}
+
+event AllReduce::barrier(int rank, int site, const std::vector<event>& deps) {
+  if (site < 0 || site >= max_sites_) throw std::runtime_error("AllReduce: bad site");
+  const size_t slot = static_cast<size_t>(site) * kWorld;
+  uint32_t* my_flag = flags_ + (slot + rank) * groups_max_ * kLine;
+  const uint32_t* peer_flag = flags_ + (slot + 1 - rank) * groups_max_ * kLine;
+  uint32_t* err = error_ + rank * kLine;
+  const uint32_t* step = step_[rank];
+  const uint32_t spin_max = max_spins_;
+  return cl_.q[rank].submit([&](sycl::handler& h) {
+    h.depends_on(deps);
+    h.single_task([=] {
+      const uint32_t tag = *step + 1;
+      fence_rel();
+      *reinterpret_cast<volatile uint32_t*>(my_flag) = tag;
+      fence_rel();
+      uint32_t spins = 0;
+      for (;;) {
+        fence_acq();
+        const uint32_t f = *reinterpret_cast<const volatile uint32_t*>(peer_flag);
+        if (static_cast<int32_t>(f - tag) >= 0) break;
+        if (++spins >= spin_max) {
+          volatile uint32_t* e = err;
+          e[1] = tag;
+          e[2] = 0xffffffffu;
+          e[0] = 1;
+          break;
+        }
+      }
+      fence_acq();
+    });
   });
 }
 

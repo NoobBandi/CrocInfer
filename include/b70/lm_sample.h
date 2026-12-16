@@ -41,6 +41,9 @@ struct LmSampleParams {
   float top_p = 0.95f;       // >= 1: disabled
   uint64_t seed = 0;
   uint64_t step = 0;         // decode step counter (part of the RNG counter)
+  // Optional device word added to `step` when the kernel runs (a captured SYCL graph keeps the
+  // scalars it was recorded with, so the per-step value has to come from memory).
+  const uint32_t* step_dev = nullptr;
   bool greedy() const { return temperature <= 0.0f; }
 };
 

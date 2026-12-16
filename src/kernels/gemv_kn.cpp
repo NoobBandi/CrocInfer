@@ -82,7 +82,7 @@ struct XParams {
   void* out;
   float* part;
   uint32_t* cnt;
-  int ldx, ldo, out_f32, K, N, ncg, T, ks, reduce;
+  int ldx, ldo, out_f32, K, N, ncg, T, ks, reduce, out_round;
   int Mr;  // token rows present (PAD variants: < the kernel's M; rows Mr.. are not stored)
 };
 
@@ -94,6 +94,11 @@ inline void xmx_store(const XParams& p, esimd::simd<float, M * NC> y, int n0) SY
       if (m >= p.Mr) break;
     esimd::simd<float, NC> row = y.template select<NC, 1>(m * NC);
     if (p.out_f32) {
+      if (p.out_round) {
+        esimd::simd<uint32_t, NC> u = row.template bit_cast_view<uint32_t>();
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        row = u.template bit_cast_view<float>().read();
+      }
       bst<float, NC>(static_cast<float*>(p.out) + static_cast<size_t>(m) * p.ldo + n0, row);
       continue;
     }
@@ -292,6 +297,7 @@ inline void acquire_l1() {
 inline float bf16_lo(uint32_t w) { return sycl::bit_cast<float>(w << 16); }
 inline float bf16_hi(uint32_t w) { return sycl::bit_cast<float>(w & 0xFFFF0000u); }
 inline float bf16_to_float(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
+inline float rbf_kn(float f) { return sycl::bit_cast<float>(float_to_bf16(f) << 16); }
 
 struct SParams {
   const uint16_t* x;
@@ -300,7 +306,7 @@ struct SParams {
   float* part;
   uint32_t* cnt;
   size_t chunks;  // K * N / 8
-  int ldx, ldo, out_f32, Mr, nwg;
+  int ldx, ldo, out_f32, Mr, nwg, out_round;
 };
 
 // Halving butterfly over a 16-lane sub-group (transpose-reduce): at the step with xor distance X a
@@ -448,7 +454,7 @@ struct SkinnyKernel {
       if (p.nwg == 1) {
         if (o / N < p.Mr) {
           const size_t idx = static_cast<size_t>(o / N) * p.ldo + o % N;
-          if (p.out_f32) static_cast<float*>(p.out)[idx] = s;
+          if (p.out_f32) static_cast<float*>(p.out)[idx] = p.out_round ? rbf_kn(s) : s;
           else static_cast<uint16_t*>(p.out)[idx] = static_cast<uint16_t>(float_to_bf16(s));
         }
       } else {
@@ -482,7 +488,7 @@ struct SkinnyKernel {
       }
       for (; q < p.nwg; ++q) s += p.part[static_cast<size_t>(q) * O + o];
       const size_t idx = static_cast<size_t>(o / N) * p.ldo + o % N;
-      if (p.out_f32) static_cast<float*>(p.out)[idx] = s;
+      if (p.out_f32) static_cast<float*>(p.out)[idx] = p.out_round ? rbf_kn(s) : s;
       else static_cast<uint16_t*>(p.out)[idx] = static_cast<uint16_t>(float_to_bf16(s));
     }
   }
@@ -672,6 +678,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
     xp.ldx = d.ldx;
     xp.ldo = d.ldo;
     xp.out_f32 = d.out_f32 ? 1 : 0;
+    xp.out_round = d.out_round ? 1 : 0;
     xp.K = d.K;
     xp.N = d.N;
     xp.ncg = d.N / c.nc;
@@ -694,6 +701,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   sp.ldx = d.ldx;
   sp.ldo = d.ldo;
   sp.out_f32 = d.out_f32 ? 1 : 0;
+  sp.out_round = d.out_round ? 1 : 0;
   sp.Mr = d.M;
   sp.nwg = k_slices(d, c);
   const size_t slm = simt_slm_floats(d, c);

@@ -15,8 +15,10 @@
 //   all-reduce, combine into h
 // final mixer -> lm_head (vocab half per rank) -> candidates -> exchange -> sample.
 //
-// This is the P1 (correctness) driver: eager submission, both queues fed from one thread. Kernel
-// launch overhead is not optimised here; graph capture comes in P2.
+// Both queues are fed from one thread. Projections read the pack's KN weights (FP8 with per-column
+// scales on gemv_small, BF16 on gemv_kn); a step is recorded once per (M, sampling parameters) as one
+// SYCL graph per rank and replayed (the ranks rendezvous on the device: all-reduces and the sampling
+// barrier spin on host-USM flags, so neither graph waits on the other's events).
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -86,6 +88,17 @@ class Qwen4 {
   void set_route_override(RouteOverride f) { route_ = std::move(f); }
   double load_seconds() const { return load_s_; }
 
+  // Replay each step as one recorded SYCL graph per rank (default on). Steps with scoring, probes,
+  // hooks or a route override always run eagerly.
+  void set_use_graphs(bool on) { use_graphs_ = on; }
+  // Profiling (needs a Cluster built with profiling; forces eager steps): per-call device time in
+  // ms of the steps since the last take_profile(), in submission order.
+  void set_profile(bool on) { profile_ = on; }
+  std::vector<std::pair<std::string, double>> take_profile(int rank);
+  // Graph-replayed timing of each section alone (us per call), rank 0 with layer 0 / 3 weights.
+  std::vector<std::pair<std::string, double>> bench_sections(int M, int reps = 40);
+  int graphs_recorded() const { return static_cast<int>(graphs_.size()); }
+
  private:
   struct Rank;
   rt::Cluster& cl_;
@@ -104,6 +117,18 @@ class Qwen4 {
   ProbeHook probe_;
   RouteOverride route_;
   double load_s_ = 0;
+  bool use_graphs_ = true;
+  bool profile_ = false;
+  struct Mark {
+    const char* name;
+    sycl::event gate, last;
+  };
+  std::vector<Mark> prof_[2];
+
+  struct GraphKey;
+  struct StepGraph;
+  std::vector<std::unique_ptr<StepGraph>> graphs_;
+  void submit_step(int M, const LmSampleParams& sp);
 };
 
 }  // namespace b70::model

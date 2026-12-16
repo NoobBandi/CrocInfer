@@ -63,7 +63,14 @@ class Weights {
   Cluster& cl_;
   int rank_;
   std::unique_ptr<io::PackFile> pack_;
-  void* arena_ = nullptr;  // one allocation, tensors at their pack-relative offsets
+  void* arena_ = nullptr;  // host pack: one host-USM allocation, tensors at their pack-relative offsets
+  // Device packs: consecutive tensors grouped into allocations of at most kSegmentBytes (a tensor
+  // larger than that gets its own). With one 19 GB device allocation, GEMVs replayed on L2-resident
+  // weights ran 2-4x slower than on a copy in a small allocation (2026-12-16: HC inject 11.7 -> 2.9
+  // us, HC down 16.5 -> 4.0 us; presumably translation reach). Decode, which streams the weights
+  // from DRAM, measured the same either way (113.7 vs 113.9 tok/s).
+  static constexpr uint64_t kSegmentBytes = 512ull << 20;
+  std::vector<void*> segments_;
   uint64_t bytes_ = 0;
   double upload_s_ = 0;
   std::unordered_map<std::string, Tensor> by_name_;
@@ -97,6 +104,10 @@ class AllReduce {
                          const std::vector<sycl::event>& deps = {});
   // Increments the rank's device step counter; call once per decode step after the last run().
   sycl::event end_step(int rank, const std::vector<sycl::event>& deps = {});
+  // Rendezvous at `site` (its first flag line; do not also use the site for run()): returns on each
+  // rank once both have reached it, with this rank's earlier host-USM writes visible to the peer.
+  // One work-item; graph-safe like run().
+  sycl::event barrier(int rank, int site, const std::vector<sycl::event>& deps = {});
   // Throws if any rank recorded a spin timeout.
   void check() const;
   void set_max_spins(uint32_t s) { max_spins_ = s; }

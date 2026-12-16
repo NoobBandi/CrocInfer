@@ -73,7 +73,7 @@ struct KParams {
   const uint16_t* res;
   float* part;
   uint32_t* cnt;
-  int ldx, ldo, ldr, out_f32;
+  int ldx, ldo, ldr, out_f32, out_round;
   int K, N, bn, nb, ks, nd, reduce, scol;
   float eps;
   uint64_t* ts;  // B70_GS_DBG & 16: per work-group phase timestamps [nwg][8] (sub-group clock)
@@ -86,7 +86,7 @@ inline void store_out(const KParams& p, int m, int n, float v) {
     v = round_bf16(v) + bf16_to_float(p.res[static_cast<size_t>(m) * p.ldr + n]);
     static_cast<uint16_t*>(p.out)[i] = static_cast<uint16_t>(float_to_bf16(v));
   } else if (p.out_f32) {
-    static_cast<float*>(p.out)[i] = v;
+    static_cast<float*>(p.out)[i] = p.out_round ? round_bf16(v) : v;
   } else {
     static_cast<uint16_t*>(p.out)[i] = static_cast<uint16_t>(float_to_bf16(v));
   }
@@ -490,7 +490,7 @@ struct XParams {
   float* part;
   uint32_t* cnt;
   size_t xp_stride;
-  int ldx, ldo, ldr, out_f32, K, N, ncg, T, ks, reduce, dbg, nd, xp_parts, xp_round;
+  int ldx, ldo, ldr, out_f32, K, N, ncg, T, ks, reduce, dbg, nd, xp_parts, xp_round, out_round;
   int Mr;  // token rows present (PAD variants: <= the kernel's M; rows Mr.. are not stored)
   float eps;
 };
@@ -503,6 +503,7 @@ inline void xmx_store(const XParams& p, esimd::simd<float, M * NC> y, int n0) SY
       if (m >= p.Mr) break;
     esimd::simd<float, NC> row = y.template select<NC, 1>(m * NC);
     if (p.out_f32) {
+      if (p.out_round) row = bf16_round_v<NC>(row);
       bst<float, NC>(static_cast<float*>(p.out) + static_cast<size_t>(m) * p.ldo + n0, row);
       continue;
     }
@@ -987,6 +988,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   kp.ldo = d.ldo;
   kp.ldr = d.ldr;
   kp.out_f32 = d.out_f32 ? 1 : 0;
+  kp.out_round = d.out_round ? 1 : 0;
   kp.K = d.K;
   kp.N = d.N;
   kp.bn = c.bn;
@@ -1023,6 +1025,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
     xp.ldo = d.ldo;
     xp.ldr = d.ldr;
     xp.out_f32 = d.out_f32 ? 1 : 0;
+    xp.out_round = d.out_round ? 1 : 0;
     xp.K = d.K;
     xp.N = d.N;
     xp.ncg = d.N / c.nc;

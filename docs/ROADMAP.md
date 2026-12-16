@@ -44,8 +44,18 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   logits, ties are frequent, and a 0.4% difference in MoE rounding flips expert choices (with the oracle's
   routing forced, the stream stays within 0.4-1.5% over 40 layers and the first token matches).
   **PASSED 2026-12-16: 1.9292 / 1.2669 / 0.8731; eager BF16 decode already 92-93 tok/s.**
+  Noise floor of this metric: replacing the hyper-connection kernels by a version whose outputs differ
+  in at most one element by one bf16 ulp moved zh by 0.016 (routing flips amplify it). Treat
+  differences below ~0.02 per text as equal.
 - P2 parity. Graph-captured decode step, gemv_small + moe_decode + LL all-reduce. Gate G1: >= 95 tok/s
   no-spec (the vLLM plugin does 94.8).
+  **PASSED 2026-12-16: 115.7 tok/s** (dense-FP8 pack, every projection read KN by gemv_small / gemv_kn,
+  one recorded graph per rank and step; NLL en/zh/code 1.9095 / 1.2825 / 0.8847). Graphs alone gave
+  ~1% (92.9 -> 93.7 on BF16): the step is kernel-bound, not launch-bound. Graph-mode ablation
+  (`B70_SKIP=<sections> b70-run --decode-bench N`), ms per token of 8.65: MoE experts 1.89, HC 1.79,
+  input projections 1.31, GDN core 1.26 (42 us per layer against a ~4 us state-traffic floor),
+  all-reduce 1.09 (13.6 us each), MoE glue 1.08 (27 us, BF16 router + dequantised shared expert),
+  proj_out 0.49, lm_head 0.46 (at the read floor), attention + QSA 0.38, PLE 0.15, combine 0.11.
 - P3 speed. Fusions, QSA indexer, rank-skew removal. Gate G2: >= 130 tok/s no-spec (go/no-go).
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
   (en/zh/code) by >= 15%.

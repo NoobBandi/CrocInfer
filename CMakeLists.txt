@@ -12,7 +12,7 @@ add_library(b70_sycl INTERFACE)
 target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
-add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp
+add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
@@ -90,9 +90,12 @@ add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
 target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)
 
 # ---- Qwen4 model on two cards + driver ---------------------------------------------------------------
-add_library(b70_model STATIC src/model/qwen4.cpp)
+add_library(b70_model STATIC src/model/qwen4.cpp src/model/hc_kn.cpp)
 target_include_directories(b70_model PUBLIC src)
 target_link_libraries(b70_model PUBLIC b70_rt b70_kernels b70_layers)
 add_executable(b70-run src/tools/run.cpp)
 target_include_directories(b70-run PRIVATE tests)
 target_link_libraries(b70-run b70_model b70_tokenizer)
+add_executable(probe_graph2 tests/probe_graph2.cpp)
+target_include_directories(probe_graph2 PRIVATE src)
+target_link_libraries(probe_graph2 b70_rt)

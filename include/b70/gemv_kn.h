@@ -44,6 +44,7 @@ struct Desc {
   const uint16_t* w = nullptr;  // [K, N] bf16 row major, 64 B aligned
   void* out = nullptr;          // [M, N], row stride ldo
   bool out_f32 = false;         // else bf16 (round to nearest even)
+  bool out_round = false;       // out_f32 only: store bf16-rounded values as fp32
   int ldo = 0;
 };
 

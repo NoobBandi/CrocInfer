@@ -274,6 +274,46 @@ int run_ppl(model::Qwen4& eng, const std::string& model_dir, const std::string& 
   return 0;
 }
 
+// Decode N tokens after a short prompt with per-call device profiling; prints ms per token by label.
+int run_profile(model::Qwen4& eng, int n) {
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  eng.reset();
+  int32_t tok = 9707, out[8];
+  for (int i = 0; i < 8; ++i) eng.step(&tok, 1, greedy, out), tok = out[0];
+  eng.set_profile(true);
+  eng.take_profile(0), eng.take_profile(1);
+  for (int i = 0; i < n; ++i) eng.step(&tok, 1, greedy, out), tok = out[0];
+  eng.set_profile(false);
+  for (int r = 0; r < 2; ++r) {
+    std::map<std::string, std::pair<double, int>> agg;
+    double total = 0;
+    for (auto& [k, v] : eng.take_profile(r)) agg[k].first += v, agg[k].second++, total += v;
+    std::vector<std::pair<double, std::string>> rows;
+    for (auto& [k, v] : agg) rows.emplace_back(v.first, k);
+    std::sort(rows.rbegin(), rows.rend());
+    std::printf("rank %d: device time %.3f ms per token\n", r, total / n);
+    for (auto& [t, k] : rows)
+      std::printf("  %-16s %7.3f ms  %5.1f%%  (%d calls/token, %.1f us each)\n", k.c_str(), t / n, 100 * t / total,
+                  agg[k].second / n, 1000 * t / agg[k].second);
+  }
+  return 0;
+}
+
+// Graph-mode decode timing without text: n greedy steps after an 8-token warm-up.
+int run_decode_bench(model::Qwen4& eng, int n) {
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  eng.reset();
+  int32_t tok = 9707, out[8];
+  for (int i = 0; i < 8; ++i) eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < n; ++i) eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("decode %d steps: %.3f ms/token, %.1f tok/s\n", n, 1e3 * s / n, n / s);
+  return 0;
+}
+
 int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::string& prompt, int max_new, float temp) {
   auto tk = tok::Tokenizer::from_dir(model_dir);
   tok::ChatMessage msg;
@@ -316,16 +356,26 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    rt::Cluster cl(2);
+    const int prof_n = std::stoi(arg(argc, argv, "--profile", "0"));
+    rt::Cluster cl(2, prof_n > 0);
     model::Qwen4Options opt;
     opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
     model::Qwen4 eng(cl, packs, opt);
     std::printf("loaded in %.1f s\n", eng.load_seconds());
+    eng.set_use_graphs(arg(argc, argv, "--graphs", "1") != "0");
     const std::string odir = arg(argc, argv, "--oracle");
     if (!odir.empty()) {
       const int f = run_oracle(eng, odir);
       std::printf(f ? "ORACLE CHECK: FAILED\n" : "ORACLE CHECK: passed\n");
       return f ? 1 : 0;
+    }
+    if (prof_n > 0) return run_profile(eng, prof_n);
+    const int dec_n = std::stoi(arg(argc, argv, "--decode-bench", "0"));
+    if (dec_n > 0) return run_decode_bench(eng, dec_n);
+    const int bench_m = std::stoi(arg(argc, argv, "--bench-sections", "0"));
+    if (bench_m > 0) {
+      for (auto& [k, v] : eng.bench_sections(bench_m)) std::printf("  %-14s %8.2f us\n", k.c_str(), v);
+      return 0;
     }
     const std::string ppl = arg(argc, argv, "--ppl");
     if (!ppl.empty()) {
