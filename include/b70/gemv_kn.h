@@ -16,8 +16,11 @@
 //   SIMT skinny (N a power of two <= 64, K * N % 8 == 0): for the shapes too narrow for 2D block
 //     loads (2048 x 1, 8192 x 4, 2048 x 16, 2048 x 32). The weight is read as a flat array of
 //     16-byte chunks spread over many work-groups (every load issued first); a lane always sees the
-//     same columns, so lanes are summed by sub-group butterflies and SLM, work-groups by the last
-//     arriver, in a fixed order.
+//     same columns, so lanes are summed by a transpose-reduce butterfly (the vector of M x 8 sums
+//     halves at every sub-group step) and SLM, work-groups by the last arriver, in a fixed order.
+// Measured on card 1 (tests/test_gemv_kn.cpp, docs/PACK.md): 85-102% of the 585 GB/s read floor on
+// 2048 x 2048 and larger, 69-83% on the 4 MB HC shapes, ~2 us per skinny call; faster than
+// row_gemv's [N, K] layout on every per-rank dense shape at M = 1, 4 and 8.
 // Both paths are deterministic (bit-identical between runs and between the two XMX reductions).
 //
 // Core-layer contract: raw device pointers, shapes and a sycl::queue; no allocation inside.
