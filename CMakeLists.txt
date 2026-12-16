@@ -10,7 +10,7 @@ add_compile_options(-fsycl -fsycl-targets=spir64_gen -Wall)
 add_link_options(-fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
 add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp
-            src/kernels/gemv_bf16.cpp src/kernels/moe_glue.cpp)
+            src/kernels/gemv_bf16.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
@@ -20,6 +20,8 @@ add_executable(test_gdn tests/test_gdn.cpp)
 target_link_libraries(test_gdn b70_kernels)
 add_executable(test_moe_glue tests/test_moe_glue.cpp)
 target_link_libraries(test_moe_glue b70_kernels)
+add_executable(test_lm_sample tests/test_lm_sample.cpp)
+target_link_libraries(test_lm_sample b70_kernels)
 
 add_library(b70_runtime STATIC src/runtime/persistent.cpp)
 target_include_directories(b70_runtime PUBLIC include)
