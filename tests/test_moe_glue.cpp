@@ -12,7 +12,9 @@
 #include "b70/moe_glue.h"
 #include "test_util.h"
 
+#include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <cstdlib>
 #include <random>
 #include <set>
@@ -421,6 +423,88 @@ int timing(sycl::queue& q, int iters) {
   return 0;
 }
 
+// moe_decode at M tokens whose top-8 sets draw from a pool of D distinct experts: the cost of
+// reading an expert once per (token, expert) row instead of once per distinct expert.
+int pool(sycl::queue& q, int iters) {
+  std::mt19937 g(11);
+  const int K = 2048, N2 = 512, H = 2048, E = 256, topk = 8;
+  const size_t n13 = static_cast<size_t>(E) * K * N2, n2 = static_cast<size_t>(E) * (N2 / 2) * H;
+  std::vector<uint8_t> hb(n13);
+  for (auto& b : hb) b = static_cast<uint8_t>(g()) & 0xB7u;
+  auto* w13 = tu::upload(q, hb);
+  hb.resize(n2);
+  auto* w2 = tu::upload(q, hb);
+  std::vector<float> hs(static_cast<size_t>(E) * 16 * 4, 0.01f);
+  auto* s13 = tu::upload(q, hs);
+  hs.assign(static_cast<size_t>(E) * 2 * 16, 0.01f);
+  auto* s2 = tu::upload(q, hs);
+  auto xs = rand_bf16(g, 8 * K, 1.f);
+  auto* dx = tu::upload(q, xs);
+  auto* dtw = sycl::malloc_device<float>(64, q);
+  auto* dti = sycl::malloc_device<int32_t>(64, q);
+  auto* dout = sycl::malloc_device<uint16_t>(8 * H, q);
+  b70::MoeDecodeShape ms8{8, K, N2, H, E, topk};
+  auto* mws = static_cast<float*>(sycl::malloc_device(b70::moe_decode_dedup_workspace_bytes(ms8), q));
+  auto* dout2 = sycl::malloc_device<uint16_t>(8 * H, q);
+  std::vector<float> tw(64);
+  for (auto& w : tw) w = rbf(0.05f + 0.2f * static_cast<float>(g() % 1000) / 1000.f);
+  q.memcpy(dtw, tw.data(), 64 * 4).wait();
+  tu::warm_up(q);
+  const double mb_per_expert = (static_cast<double>(K) * N2 + static_cast<double>(N2 / 2) * H) / 1e6;
+  std::printf("moe_decode vs moe_decode_dedup, per-rank shapes; top-8 sets drawn from a pool of D experts\n"
+              "(device us, median; dedup output compared bit for bit)\n");
+  bool ok = true;
+  for (int M : {1, 2, 4, 8}) {
+    for (int D : {8, 16, 24, 32, 48, 64}) {
+      if (D > 8 * M || (M == 1 && D != 8)) continue;
+      std::vector<double> t, td, tp[4], to[3];
+      size_t diff = 0;
+      for (int it = 0; it < iters; ++it) {
+        // D experts at random (so each iteration streams fresh weights), each token picks 8 of them
+        std::vector<int> all(E);
+        std::iota(all.begin(), all.end(), 0);
+        std::shuffle(all.begin(), all.end(), g);
+        std::vector<int32_t> ids(M * topk);
+        for (int m = 0; m < M; ++m) {
+          std::vector<int> pl(all.begin(), all.begin() + D);
+          // make sure every pool expert is used: token m takes experts (m * 8 + j) % D first
+          for (int j = 0; j < topk; ++j) ids[m * topk + j] = pl[(m * topk + j) % D];
+          std::sort(ids.begin() + m * topk, ids.begin() + (m + 1) * topk);
+          if (std::unique(ids.begin() + m * topk, ids.begin() + (m + 1) * topk) != ids.begin() + (m + 1) * topk) {
+            std::shuffle(pl.begin(), pl.end(), g);
+            std::copy(pl.begin(), pl.begin() + topk, ids.begin() + m * topk);
+          }
+        }
+        q.memcpy(dti, ids.data(), ids.size() * 4).wait();
+        b70::MoeDecodeShape ms{M, K, N2, H, E, topk};
+        b70::MoeDecodeArgs ma{dout, dx, nullptr, w13, s13, w2, s2, dtw, dti, mws};
+        sycl::event ev[3];
+        b70::moe_decode(q, ms, ma, ev).wait();
+        t.push_back(tu::event_us(ev[0]) + tu::event_us(ev[1]) + tu::event_us(ev[2]));
+        ma.out = dout2;
+        sycl::event ed[4];
+        b70::moe_decode_dedup(q, ms, ma, ed).wait();
+        td.push_back(tu::event_us(ed[0]) + tu::event_us(ed[1]) + tu::event_us(ed[2]) + tu::event_us(ed[3]));
+        for (int i = 0; i < 4; ++i) tp[i].push_back(tu::event_us(ed[i]));
+        for (int i = 0; i < 3; ++i) to[i].push_back(tu::event_us(ev[i]));
+        auto o1 = tu::download(q, dout, static_cast<size_t>(M) * H);
+        auto o2 = tu::download(q, dout2, static_cast<size_t>(M) * H);
+        for (size_t i = 0; i < o1.size(); ++i) diff += o1[i] != o2[i];
+      }
+      ok &= diff == 0;
+      std::printf("  M %d  D %2d  rows %2d: %6.1f us  dedup %6.1f us  (diffs %zu)  floor at 600 GB/s: rows %6.1f, distinct %6.1f\n",
+                  M, D, M * topk, tu::median(t), tu::median(td), diff, M * topk * mb_per_expert / 0.6,
+                  D * mb_per_expert / 0.6);
+      if (getenv("B70_PARTS"))
+        std::printf("      parts: decode %.1f / %.1f / %.1f   dedup plan %.1f gate_up %.1f down %.1f sum %.1f\n",
+                    tu::median(to[0]), tu::median(to[1]), tu::median(to[2]), tu::median(tp[0]), tu::median(tp[1]),
+                    tu::median(tp[2]), tu::median(tp[3]));
+    }
+  }
+  std::printf(ok ? "DEDUP MATCHES\n" : "DEDUP MISMATCH\n");
+  return ok ? 0 : 1;
+}
+
 // Config sweep for the glue / lm_head GEMV shapes (30 weight copies so they stream from VRAM).
 int sweep(sycl::queue& q, int iters) {
   std::mt19937 g(9);
@@ -466,6 +550,7 @@ int main(int argc, char** argv) {
   sycl::queue q(sycl::gpu_selector_v, {sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   if (mode == "oracle") return oracle(q, argc > 2 ? argv[2] : "build/oracle");
+  if (mode == "pool") return pool(q, argc > 2 ? std::atoi(argv[2]) : 20);
   if (mode == "sweep") return sweep(q, argc > 2 ? std::atoi(argv[2]) : 3);
   if (mode == "time") return timing(q, argc > 2 ? std::atoi(argv[2]) : 5);
   return check(q);

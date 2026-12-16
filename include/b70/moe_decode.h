@@ -44,4 +44,12 @@ bool moe_decode_supported(const MoeDecodeShape& s);
 sycl::event moe_decode(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a,
                        sycl::event* ev_parts = nullptr /* optional [3] per-kernel events */);
 
+// Expert-deduplicated variant for verify batches (M = 2..8; 8 tokens x top-8 hit ~30 distinct
+// experts): a plan kernel lists the distinct experts, then each distinct expert's weights are read
+// once and multiplied with every token routed to it. Same arguments and results (bit-identical) as
+// moe_decode; four kernels (plan, gate_up, down, sum). M * topk <= 64.
+size_t moe_decode_dedup_workspace_bytes(const MoeDecodeShape& s);
+sycl::event moe_decode_dedup(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a,
+                             sycl::event* ev_parts = nullptr /* optional [4] */);
+
 }  // namespace b70
