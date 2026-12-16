@@ -15,3 +15,6 @@ sim/spec_prune/traces/
 *.npz
 __pycache__/
 build-*/
+
+# oracle dumps (ref/oracle) stay local
+ref/dumps/
