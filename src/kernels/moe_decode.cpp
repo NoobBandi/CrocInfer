@@ -111,6 +111,7 @@ sycl::event moe_decode(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeA
   const float* tw = a.topk_w;
   const int32_t* tid = a.topk_ids;
   uint16_t* out = a.out;
+  const float* addp = a.add;
 
   // 1. gate_up -----------------------------------------------------------------------------------
   sycl::event e1 = q.submit([&](sycl::handler& cg) {
@@ -255,6 +256,7 @@ sycl::event moe_decode(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeA
           sycl::group_barrier(it.get_group());
           if (pg == 0) {
             for (int gi = 1; gi < kSumGroups; ++gi) acc += red[gi * (kSumCols / 4) + cl];
+            if (addp) acc += *reinterpret_cast<const sycl::float4*>(addp + static_cast<size_t>(tok) * H + n);
             sycl::vec<uint16_t, 4> o(float_to_bf16(acc[0]), float_to_bf16(acc[1]), float_to_bf16(acc[2]),
                                      float_to_bf16(acc[3]));
             *reinterpret_cast<sycl::vec<uint16_t, 4>*>(out + static_cast<size_t>(tok) * H + n) = o;
