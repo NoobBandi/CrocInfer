@@ -23,7 +23,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 
 | # | Problem (measured) | Engine component |
 |---|---|---|
-| 1 | Small dense GEMMs latency-bound: 445 calls/token, 11.8 us avg in oneDNN | gemv_small (done: 1.69x on the 40-layer chain) for every M<=8 projection |
+| 1 | Small dense GEMMs latency-bound: 445 calls/token, 11.8 us avg in oneDNN | gemv_small (FP8, done: 1.69x on the 40-layer chain) and gemv_kn (BF16, done: 85-102% of the read floor on the big shapes) for every M<=8 projection; `b70-pack --dense-fp8` (docs/PACK.md) |
 | 2 | oneCCL all-reduce 40 us eager, broadcast hangs, rank skew 2.2-2.5 ms/token | one process, one context, both cards; host-USM LL all-reduce (probe: 7 us @ 2 KiB) |
 | 3 | MoE grouped GEMM 82 us/layer (ideal ~20); verify batches gather the same experts repeatedly | moe_decode (done: 33.8 us) + expert-deduplicated verify kernel |
 | 4 | XPU flash attention ignores block stride / skips non-contiguous out; SDPA NaN at <=32 keys | own paged decode attention + QSA sparse attention |

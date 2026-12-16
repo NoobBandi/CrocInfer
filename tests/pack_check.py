@@ -6,6 +6,9 @@ byte for byte with the pack files (plus every CRC-32C and the header / directory
     tests/pack_check.py --synthetic
         builds a tiny random Qwen4Exp-shaped checkpoint (2 shards, FP8 experts with block scales, PLE,
         MTP, a vision tensor that must be skipped), packs it with build/b70-pack and checks EVERY tensor.
+    tests/pack_check.py --synthetic --dense-fp8
+        the same with b70-pack --dense-fp8 (and a min-numel threshold that keeps some projections BF16):
+        FP8 weights and per-column scales are re-derived with torch's float8_e4m3fn cast.
     tests/pack_check.py --real MODEL_DIR --pack-dir DIR [--layers 0,1,3,39]
         spot-checks real pack files: all tensors of the listed layers, embed / lm_head / mixer / MTP, and
         rows of the host n-gram table around every shard boundary.
@@ -31,7 +34,7 @@ SRC = "model.language_model."
 
 DT = {"F8_E4M3": ("u1", 1), "BF16": ("<u2", 2), "F32": ("<f4", 4), "I64": ("<i8", 8)}
 PACK_DT = {1: "F8_E4M3", 2: "BF16", 3: "F32", 4: "I64"}
-LAYOUT = {0: "row_major", 1: "kn", 2: "kn_block_scale", 3: "ekn", 4: "ekn_block_scale"}
+LAYOUT = {0: "row_major", 1: "kn", 2: "kn_block_scale", 3: "ekn", 4: "ekn_block_scale", 5: "kn_col_scale"}
 SPLIT = {0: "replicated", 1: "column", 2: "row", 3: "host"}
 HDR = struct.Struct("<8sIIiIII8QIIII")
 ENT = struct.Struct("<160sBBBBI4qQQII32s")
@@ -220,12 +223,53 @@ def expected(st: Safetensors, cfg, name: str, rank: int, world: int):
     return w, "row_major", "replicated"
 
 
+def dense_fp8_wanted(meta, name, shape):
+    """The --dense-fp8 filter, re-implemented: BF16 KN projections gemv_small runs with per-column
+    scales (N >= 64, N % 16 == 0, K % 32 == 0), at least min_numel, not matching the skip regex."""
+    import re
+    d = meta.get("dense_fp8", {})
+    if not d.get("enabled"):
+        return False
+    K, N = shape
+    if N < 64 or N % 16 or K % 32 or K * N < d["min_numel"]:
+        return False
+    return re.search(d["skip"], name) is None
+
+
+def fp8_reference(kn_bf16):
+    """FP8 e4m3 KN weight and fp32 [N] scales the way the vLLM plugin's dense_fp8.py makes them."""
+    import numpy as np
+    import torch
+    f = (kn_bf16.astype(np.uint32) << 16).view(np.float32)
+    t = torch.from_numpy(np.ascontiguousarray(f))
+    scale = t.abs().amax(dim=0).clamp(min=1e-12) / 448.0
+    q = (t / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+    return q, scale.numpy().astype(np.float32)
+
+
+def expected_packed(st, cfg, meta, name, rank, world, layout):
+    """expected() plus the --dense-fp8 conversion recorded in the pack metadata (`layout`: the pack's tag,
+    kn_col_scale marks a scale tensor `<weight>_scale`; the check of the tag itself is in check_pack)."""
+    if layout == "kn_col_scale" and name.endswith(".weight_scale"):
+        arr, lay, split = expected(st, cfg, name[:-len("_scale")], rank, world)
+        if lay == "kn" and arr.dtype == st.np.dtype("<u2") and dense_fp8_wanted(meta, name[:-len("_scale")], arr.shape):
+            return fp8_reference(arr)[1], "kn_col_scale", split
+        raise KeyError(f"unexpected scale tensor {name}")
+    arr, lay, split = expected(st, cfg, name, rank, world)
+    if lay == "kn" and arr.dtype == st.np.dtype("<u2") and dense_fp8_wanted(meta, name, arr.shape):
+        return fp8_reference(arr)[0], lay, split
+    return arr, lay, split
+
+
 def check_pack(st, cfg, pack: Pack, names, crc=True):
     bad = 0
     np = st.np
     for n in names:
         e = pack.e[n]
-        arr, lay, split = expected(st, cfg, n, pack.rank, pack.world)
+        arr, lay, split = expected_packed(st, cfg, pack.meta, n, pack.rank, pack.world, e["layout"])
+        if n + "_scale" not in pack.e and lay == "kn" and arr.dtype == np.uint8 and "experts" not in n:
+            bad += 1
+            print(f"  BAD {n}: FP8 projection without its _scale tensor")
         got = pack.array(n)
         ok = (lay == e["layout"] and split == e["split"] and list(arr.shape) == e["shape"]
               and np.array_equal(np.ascontiguousarray(arr).view(np.uint8).ravel(), np.asarray(got).view(np.uint8).ravel()))
@@ -361,7 +405,9 @@ def check_synthetic(model: Path, packs: Path):
         p = Pack(f)
         names = list(p.e)
         b = check_pack(st, cfg, p, names)
-        print(f"{f.name}: rank {p.rank}, {len(names)} tensors, {len(names) - b} identical to the numpy reference")
+        nf8 = sum(1 for n in names if p.e[n]["layout"] == "kn_col_scale")
+        print(f"{f.name}: rank {p.rank}, {len(names)} tensors ({nf8} dense FP8 projections), "
+              f"{len(names) - b} identical to the numpy reference")
         bad += b
         total += len(names)
     # every non-vision source tensor appears somewhere
@@ -423,6 +469,7 @@ def main():
     ap.add_argument("--real", metavar="MODEL_DIR")
     ap.add_argument("--pack-dir")
     ap.add_argument("--layers", default="0,1,3,39")
+    ap.add_argument("--dense-fp8", action="store_true", help="synthetic: pack with --dense-fp8")
     ap.add_argument("--inner", choices=["make", "check-synthetic", "check-real"], help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.inner == "make":
@@ -436,8 +483,9 @@ def main():
         work = REPO / WORK_REL
         subprocess.run(["rm", "-rf", str(work)], check=True)
         docker_py(["--inner", "make"], [])
+        fp8 = " --dense-fp8 --dense-fp8-min-numel 40000" if a.dense_fp8 else ""
         subprocess.run([str(REPO / "scripts/run.sh"),
-                        f"build/b70-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4 && "
+                        f"build/b70-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4{fp8} && "
                         f"build/b70-pack --verify {WORK_REL}/out/*.b70pack"], check=True)
         docker_py(["--inner", "check-synthetic"], [])
         return 0

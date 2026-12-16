@@ -13,7 +13,7 @@ target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
 
 add_library(b70_kernels STATIC src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp
-            src/kernels/gemv_nk.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp)
+            src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -55,6 +55,9 @@ target_link_libraries(b70_io PUBLIC Threads::Threads)
 
 add_executable(b70-pack src/tools/pack.cpp src/tools/pack_plan.cpp)
 target_link_libraries(b70-pack b70_io)
+# icpx defaults to -fp-model=fast (division by reciprocal multiply): the --dense-fp8 scales and FP8
+# bytes must be IEEE-exact to match torch's conversion bit for bit.
+target_compile_options(b70-pack PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 add_library(b70_tokenizer STATIC src/tokenizer/pretokenize.cpp src/tokenizer/tokenizer.cpp
             src/tokenizer/chat_template.cpp)
@@ -65,6 +68,7 @@ target_link_libraries(b70-tokenize b70_tokenizer)
 
 add_executable(test_io tests/test_io.cpp)
 target_link_libraries(test_io b70_io)
+target_compile_options(test_io PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 # Layer kernels (norms, hyper-connections, PLE, attention, QSA) with CPU-reference tests.
 add_library(b70_layers STATIC src/kernels/rmsnorm.cpp src/kernels/gemv_bf16.cpp src/kernels/hyper_connection.cpp src/kernels/attention.cpp src/kernels/qsa.cpp src/kernels/ple.cpp)
@@ -80,3 +84,7 @@ add_library(b70_rt STATIC src/runtime/cluster.cpp)
 target_link_libraries(b70_rt PUBLIC b70_io b70_sycl)
 add_executable(test_cluster tests/test_cluster.cpp)
 target_link_libraries(test_cluster b70_rt)
+
+# BF16 KN GEMV vs gemv_small (FP8) vs row_gemv ([N, K]) on the real per-rank dense shapes.
+add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
+target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)

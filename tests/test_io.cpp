@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Host-side unit tests: JSON parser, CRC-32C (hardware vs table, combine, parallel), safetensors reader.
+// Host-side unit tests: JSON parser, CRC-32C (hardware vs table, combine, parallel), safetensors reader,
+// FP8 e4m3 encoder (the packer's --dense-fp8).
 // Run: build/test_io (no GPU, no model needed).
 #include <cstdio>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +14,7 @@
 #include <vector>
 
 #include "io/crc32c.h"
+#include "io/fp8.h"
 #include "io/json.h"
 #include "io/safetensors.h"
 
@@ -102,8 +105,48 @@ static void test_safetensors() {
   fs::remove_all(dir);
 }
 
+// e4m3 encoder vs a brute-force nearest search over all finite codes (ties to the even code, i.e.
+// the even mantissa), on every code, every midpoint, and random values over the whole range.
+static void test_fp8() {
+  std::vector<float> val(127);
+  for (int c = 0; c < 127; ++c) val[c] = fp8::e4m3_to_float(static_cast<uint8_t>(c));
+  CHECK(val[0x7E] == 448.0f && val[1] == std::ldexp(1.0f, -9) && val[0x08] == std::ldexp(1.0f, -6));
+  auto brute = [&](float f) -> uint8_t {
+    const uint8_t s = std::signbit(f) ? 0x80 : 0;
+    const float a = std::fabs(f);
+    if (a >= 448.0f) return s | 0x7E;
+    int best = 0;
+    for (int c = 1; c < 127; ++c) {
+      const float d = std::fabs(val[c] - a), db = std::fabs(val[best] - a);
+      if (d < db || (d == db && (c & 1) == 0 && (best & 1) == 1)) best = c;
+    }
+    return s | static_cast<uint8_t>(best);
+  };
+  int bad = 0;
+  for (int c = 0; c < 127; ++c) {
+    bad += fp8::e4m3_from_float(val[c]) != c;
+    bad += fp8::e4m3_from_float(-val[c]) != (0x80 | c);
+    if (c < 126) {
+      const float mid = 0.5f * (val[c] + val[c + 1]);
+      bad += fp8::e4m3_from_float(mid) != brute(mid);
+      bad += fp8::e4m3_from_float(std::nextafter(mid, 0.f)) != c;
+      bad += fp8::e4m3_from_float(std::nextafter(mid, 1e9f)) != c + 1;
+    }
+  }
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> ex(-14.f, 9.5f), sg(-1.f, 1.f);
+  for (int i = 0; i < 200000; ++i) {
+    const float f = std::copysign(std::exp2(ex(rng)), sg(rng));
+    bad += fp8::e4m3_from_float(f) != brute(f);
+  }
+  CHECK(fp8::e4m3_from_float(1000.f) == 0x7E && fp8::e4m3_from_float(-1000.f) == 0xFE);
+  CHECK(fp8::e4m3_from_float(-0.0f) == 0x80 && fp8::e4m3_from_float(NAN) == 0x7F);
+  CHECK(bad == 0);
+}
+
 int main() {
   test_json();
+  test_fp8();
   test_crc();
   test_safetensors();
   if (g_fail) {
