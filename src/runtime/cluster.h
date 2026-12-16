@@ -92,6 +92,9 @@ class AllReduce {
   // out_f32. Must be called for both ranks with the same site.
   sycl::event run(int rank, int site, const float* in, float* out_f32, uint16_t* out_bf16, int n,
                   const std::vector<sycl::event>& deps = {});
+  // Same with bf16 partials as input (summed in fp32).
+  sycl::event run_bf16in(int rank, int site, const uint16_t* in, float* out_f32, uint16_t* out_bf16, int n,
+                         const std::vector<sycl::event>& deps = {});
   // Increments the rank's device step counter; call once per decode step after the last run().
   sycl::event end_step(int rank, const std::vector<sycl::event>& deps = {});
   // Throws if any rank recorded a spin timeout.
@@ -101,6 +104,9 @@ class AllReduce {
   int max_elems() const { return max_elems_; }
 
  private:
+  template <typename TIn>
+  sycl::event run_impl(int rank, int site, const TIn* in, float* out_f32, uint16_t* out_bf16, int n,
+                       const std::vector<sycl::event>& deps);
   Cluster& cl_;
   int max_elems_, max_sites_, groups_max_;
   uint32_t max_spins_ = 1u << 20;

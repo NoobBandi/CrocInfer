@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 namespace b70::rt {
 
@@ -162,6 +163,17 @@ AllReduce::~AllReduce() {
 
 event AllReduce::run(int rank, int site, const float* in, float* out_f32, uint16_t* out_bf16, int n,
                      const std::vector<event>& deps) {
+  return run_impl(rank, site, in, out_f32, out_bf16, n, deps);
+}
+
+event AllReduce::run_bf16in(int rank, int site, const uint16_t* in, float* out_f32, uint16_t* out_bf16, int n,
+                            const std::vector<event>& deps) {
+  return run_impl(rank, site, in, out_f32, out_bf16, n, deps);
+}
+
+template <typename TIn>
+event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uint16_t* out_bf16, int n,
+                          const std::vector<event>& deps) {
   if (site < 0 || site >= max_sites_) throw std::runtime_error("AllReduce: bad site");
   if (n <= 0 || n > max_elems_ || n % kPerLane) throw std::runtime_error("AllReduce: bad n");
   const int groups = (n + kChunk - 1) / kChunk;
@@ -185,7 +197,12 @@ event AllReduce::run(int rank, int site, const float* in, float* out_f32, uint16
       const uint32_t tag = *step + 1;  // 0 never used: flags start at 0
       V x{};
       if (active) {
-        x = *reinterpret_cast<const V*>(in + base);
+        if constexpr (std::is_same_v<TIn, float>) {
+          x = *reinterpret_cast<const V*>(in + base);
+        } else {
+          const sycl::vec<uint16_t, kPerLane> b = *reinterpret_cast<const sycl::vec<uint16_t, kPerLane>*>(in + base);
+          for (int i = 0; i < kPerLane; ++i) x[i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
+        }
         *reinterpret_cast<V*>(mine + base) = x;
       }
       fence_rel();

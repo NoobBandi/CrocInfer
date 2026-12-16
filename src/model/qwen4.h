@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Qwen4-35B-A3B (Qwen4Exp text model) forward on two B70s, tensor parallel 2, one process.
+//
+// One call runs M = 1..8 consecutive tokens of one sequence through all 40 layers on both ranks and
+// returns the greedy (or sampled) next token for every row. Prefill is a sequence of such calls.
+//
+// Per layer and rank (see docs/ROADMAP.md for the split):
+//   [layer 1 only] PLE: h += ple(h, tokens)                                   replicated
+//   attn GatedResidual: h -> mixed, inj                                        replicated
+//   GDN layer : x @ [qkv|z|a|b] (one GEMV) -> gdn core -> out_proj partial    this rank's heads
+//   attn layer: x @ [q+gate|k|v|indexer qk] -> QSA select, attn prep, attention -> o_proj partial
+//   all-reduce (fp32 partials -> bf16), combine into h
+//   mlp GatedResidual: h -> mixed, inj
+//   MoE: router + shared expert (glue) + routed experts (moe_decode) -> bf16 partial
+//   all-reduce, combine into h
+// final mixer -> lm_head (vocab half per rank) -> candidates -> exchange -> sample.
+//
+// This is the P1 (correctness) driver: eager submission, both queues fed from one thread. Kernel
+// launch overhead is not optimised here; graph capture comes in P2.
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "b70/lm_sample.h"
+#include "runtime/cluster.h"
+
+namespace b70::model {
+
+struct Qwen4Dims {
+  static constexpr int kLayers = 40;
+  static constexpr int kHidden = 2048;
+  static constexpr int kStream = 8192;  // hc_count 4 x hidden
+  static constexpr int kVocab = 248320;
+  static constexpr int kVocabRank = 124160;
+  static constexpr int kMaxM = 8;
+  static constexpr int kPleLayer = 1;
+  static constexpr int32_t kEos = 248044;  // <|endoftext|>, the PLE padding token
+  static bool is_attention(int layer) { return layer % 4 == 3; }
+};
+
+struct Qwen4Options {
+  int capacity = 8192;      // max sequence length (KV / indexer caches)
+  bool profile = false;
+};
+
+// Called after every layer with rank 0's stream h [M, 8192] bf16 (device pointer), for checks.
+using LayerHook = std::function<void(int layer, int M, const uint16_t* h_dev, sycl::queue& q)>;
+// Called for intermediate bf16 tensors of rank 0 (name in {"attn_mixed", "mixer_out", "mlp_mixed", "moe_out",
+// "final_mixed"}), rows of `width` elements, for checks.
+using ProbeHook = std::function<void(int layer, const char* name, int M, int width, const uint16_t* dev, sycl::queue& q)>;
+
+class Qwen4 {
+ public:
+  Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& opt = {});
+  ~Qwen4();
+
+  void reset();  // start a new sequence (clears every state and cache position)
+  int position() const { return pos_; }
+
+  // Runs tokens[0..M) at positions position() .. position()+M-1, then advances position().
+  // out_tokens[M]: the selected next token after each row. When out_top is non-null it receives
+  // each row's merged greedy candidates (rank records), for checks.
+  void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out_tokens);
+
+  // Last step's lm candidate records [rank][M][kLmRecordWords] (host USM, valid after step()).
+  const uint32_t* records(int rank) const { return rec_[rank]; }
+
+  // Scoring (teacher-forced NLL): when set, the next step() also writes log p(targets[m] | rows <= m)
+  // for every row into logprob_out[m] (full-vocabulary log-softmax over the bf16-rounded logits).
+  void set_scoring(const int32_t* targets, float* logprob_out) {
+    score_tgt_ = targets;
+    score_out_ = logprob_out;
+  }
+
+  void set_layer_hook(LayerHook h) { hook_ = std::move(h); }
+  void set_probe_hook(ProbeHook h) { probe_ = std::move(h); }
+  // Checks only: replaces the router's choice for a layer. `logits` [M][256] are this step's router
+  // logits (bf16-rounded, as fp32). Fill ids/weights [M][8] and return true to use them.
+  using RouteOverride = std::function<bool(int layer, int M, const float* logits, int32_t* ids, float* weights)>;
+  void set_route_override(RouteOverride f) { route_ = std::move(f); }
+  double load_seconds() const { return load_s_; }
+
+ private:
+  struct Rank;
+  rt::Cluster& cl_;
+  Qwen4Options opt_;
+  std::unique_ptr<rt::Weights> host_;
+  std::vector<std::unique_ptr<Rank>> ranks_;
+  std::unique_ptr<rt::AllReduce> ar_;
+  uint32_t* rec_[2] = {};       // host USM candidate records
+  int32_t* tok_host_ = nullptr;  // host USM [2][8] sampled tokens
+  float* score_host_ = nullptr;  // host USM [2][8][3]: max, sumexp, target logit (or -inf)
+  const int32_t* score_tgt_ = nullptr;
+  float* score_out_ = nullptr;
+  int pos_ = 0;
+  uint64_t step_no_ = 0;
+  LayerHook hook_;
+  ProbeHook probe_;
+  RouteOverride route_;
+  double load_s_ = 0;
+};
+
+}  // namespace b70::model

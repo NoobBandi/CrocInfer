@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+// b70-run: drive the Qwen4 engine on both cards.
+//
+//   b70-run --packs DIR --oracle DUMPDIR/en     P1 gate checks against the HF oracle:
+//        1. prefill (chunks of 8) with every layer's output stream compared to the dump
+//        2. teacher-forced decode over the oracle's 128 tokens: does the engine pick the same token?
+//        3. free-running greedy decode: first step where the engine's text leaves the oracle's
+//   b70-run --packs DIR --model MODELDIR --prompt "text" [--max-new N] [--temp T]
+//        chat-formatted generation with timing
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "model/qwen4.h"
+#include "oracle_io.h"
+#include "tokenizer/chat_template.h"
+#include "tokenizer/tokenizer.h"
+
+using namespace b70;
+using D = model::Qwen4Dims;
+
+namespace {
+
+float bf2f(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+struct Err {
+  double se = 0, sr = 0, maxabs = 0;
+  long n = 0;
+  void add(const uint16_t* got, const uint16_t* want, size_t cnt) {
+    for (size_t i = 0; i < cnt; ++i) {
+      const double g = bf2f(got[i]), w = bf2f(want[i]);
+      se += (g - w) * (g - w);
+      sr += w * w;
+      maxabs = std::max(maxabs, std::fabs(g - w));
+    }
+    n += static_cast<long>(cnt);
+  }
+  double rel() const { return sr > 0 ? std::sqrt(se / sr) : 0; }
+};
+
+// Top-1 value of a rank record and the value for a given id if it is among the candidates.
+struct RecView {
+  const uint32_t* r;
+  float value(int i) const {
+    float f;
+    std::memcpy(&f, &r[4 + i], 4);
+    return f;
+  }
+  int32_t id(int i) const { return static_cast<int32_t>(r[4 + kLmCand + i]); }
+  bool find(int32_t tok, float* v) const {
+    for (int i = 0; i < kLmCand; ++i)
+      if (id(i) == tok) {
+        *v = value(i);
+        return true;
+      }
+    return false;
+  }
+};
+
+std::string arg(int argc, char** argv, const std::string& key, const std::string& def = "") {
+  for (int i = 1; i + 1 < argc; ++i)
+    if (key == argv[i]) return argv[i + 1];
+  return def;
+}
+
+std::vector<int32_t> ids_of(const oracle::Array& a) {
+  std::vector<int32_t> v(a.shape.empty() ? 0 : a.shape[0]);
+  for (size_t i = 0; i < v.size(); ++i)
+    v[i] = a.dtype == "<i8" ? static_cast<int32_t>(a.as<int64_t>()[i]) : a.as<int32_t>()[i];
+  return v;
+}
+
+// torch.topk on the CPU as the HF reference runs it (std::nth_element + std::sort of the first k-1 over
+// the fp32 softmax, comparator "greater"): reproduces the reference's choice among tied bf16 logits.
+// Weights: renormalised over the chosen 8, rounded to bf16 (as moe_glue does).
+void hf_route(const float* logits, int32_t* ids, float* w) {
+  constexpr int E = 256, K = 8;
+  float mx = -INFINITY;
+  for (int e = 0; e < E; ++e) mx = std::max(mx, logits[e]);
+  std::vector<std::pair<float, int64_t>> qv(E);
+  float sum = 0;
+  for (int e = 0; e < E; ++e) sum += (qv[e].first = std::exp(logits[e] - mx)), qv[e].second = e;
+  for (auto& v : qv) v.first /= sum;
+  auto gt = [](const std::pair<float, int64_t>& a, const std::pair<float, int64_t>& b) { return a.first > b.first; };
+  std::nth_element(qv.begin(), qv.begin() + K - 1, qv.end(), gt);
+  std::sort(qv.begin(), qv.begin() + K - 1, gt);
+  float s = 0;
+  for (int j = 0; j < K; ++j) s += qv[j].first;
+  for (int j = 0; j < K; ++j) {
+    ids[j] = static_cast<int32_t>(qv[j].second);
+    uint32_t u;
+    float f = qv[j].first / s;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    u &= 0xffff0000u;
+    std::memcpy(&w[j], &u, 4);
+  }
+}
+
+int run_oracle(model::Qwen4& eng, const std::string& dir) {
+  if (std::getenv("B70_HF_ROUTE")) {
+    std::printf("(router ties broken like the HF CPU reference: B70_HF_ROUTE)\n");
+    eng.set_route_override([](int, int M, const float* lg, int32_t* ids, float* w) {
+      for (int m = 0; m < M; ++m) hf_route(lg + m * 256, ids + m * 8, w + m * 8);
+      return true;
+    });
+  }
+  const auto input = ids_of(oracle::load_npy(dir + "/input_ids.npy"));
+  const auto gen = ids_of(oracle::load_npy(dir + "/generated_ids.npy"));
+  const auto top20 = oracle::load_npy(dir + "/greedy_top20_logits.npy");
+  const auto top20id = oracle::load_npy(dir + "/greedy_top20_ids.npy");
+  const int T = static_cast<int>(input.size());
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  int fails = 0;
+
+  // ---- 1. prefill with per-layer checks ----
+  std::vector<oracle::Array> want(D::kLayers);
+  for (int l = 0; l < D::kLayers; ++l) {
+    char nm[64];
+    std::snprintf(nm, sizeof nm, "/prefill/L%02d.layer_out.npy", l);
+    want[l] = oracle::load_npy(dir + nm);
+  }
+  std::vector<Err> err(D::kLayers);
+  int row0 = 0;
+  eng.set_layer_hook([&](int l, int M, const uint16_t* h, sycl::queue& q) {
+    std::vector<uint16_t> got(static_cast<size_t>(M) * D::kStream);
+    q.memcpy(got.data(), h, got.size() * 2).wait();
+    err[l].add(got.data(), want[l].as<uint16_t>() + static_cast<size_t>(row0) * D::kStream, got.size());
+  });
+  const char* pnames[4] = {"attn_mixed", "mixer_out", "mlp_mixed", "moe_out"};
+  const char* dnames[4] = {"attn_hc.mixed_input", "mixer_out", "mlp_hc.mixed_input", "moe.out"};
+  std::map<std::string, oracle::Array> pwant;
+  std::map<std::string, Err> perr;
+  for (int l = 0; l < D::kLayers; ++l)
+    for (int i = 0; i < 4; ++i) {
+      char nm[96];
+      std::snprintf(nm, sizeof nm, "/prefill/L%02d.%s.npy", l, dnames[i]);
+      if (oracle::exists(dir + nm)) pwant[std::to_string(l) + pnames[i]] = oracle::load_npy(dir + nm);
+    }
+  eng.set_probe_hook([&](int l, const char* name, int M, int width, const uint16_t* d, sycl::queue& q) {
+    auto it = pwant.find(std::to_string(l) + name);
+    if (it == pwant.end()) return;
+    std::vector<uint16_t> got(static_cast<size_t>(M) * width);
+    q.memcpy(got.data(), d, got.size() * 2).wait();
+    perr[std::to_string(l) + name].add(got.data(), it->second.as<uint16_t>() + static_cast<size_t>(row0) * width,
+                                       got.size());
+  });
+  std::vector<oracle::Array> rid(D::kLayers), rw(D::kLayers);
+  const bool force_route = std::getenv("B70_ORACLE_ROUTE") != nullptr;
+  if (force_route) {
+    for (int l = 0; l < D::kLayers; ++l) {
+      char nm[96];
+      std::snprintf(nm, sizeof nm, "/prefill/L%02d.router.topk_ids.npy", l);
+      rid[l] = oracle::load_npy(dir + nm);
+      std::snprintf(nm, sizeof nm, "/prefill/L%02d.router.topk_weights.npy", l);
+      rw[l] = oracle::load_npy(dir + nm);
+    }
+    std::printf("(prefill uses the oracle's router choices: B70_ORACLE_ROUTE)\n");
+    eng.set_route_override([&](int l, int M, const float*, int32_t* ids, float* w) {
+      for (int i = 0; i < M * 8; ++i) {
+        ids[i] = static_cast<int32_t>(rid[l].as<int64_t>()[static_cast<size_t>(row0) * 8 + i]);
+        w[i] = bf2f(rw[l].as<uint16_t>()[static_cast<size_t>(row0) * 8 + i]);
+      }
+      return true;
+    });
+  }
+  eng.reset();
+  int32_t out[8];
+  auto t0 = std::chrono::steady_clock::now();
+  for (row0 = 0; row0 < T; row0 += 8) {
+    const int M = std::min(8, T - row0);
+    eng.step(input.data() + row0, M, greedy, out);
+  }
+  const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("prefill %d tokens in %.3f s (eager, with per-layer checks)\n", T, pre_s);
+  std::printf("layer  stream rel_rms (max_abs)   attn_mixed  mixer_out  mlp_mixed  moe_out   (rel_rms vs oracle)\n");
+  for (int l = 0; l < D::kLayers; ++l) {
+    std::printf("  L%02d  %.2e (%.4g)  ", l, err[l].rel(), err[l].maxabs);
+    for (auto* pn : pnames) {
+      auto it = perr.find(std::to_string(l) + pn);
+      if (it == perr.end()) std::printf("   -      ");
+      else std::printf(" %.2e ", it->second.rel());
+    }
+    std::printf("\n");
+  }
+  eng.set_layer_hook(nullptr);
+  eng.set_probe_hook(nullptr);
+  if (force_route) eng.set_route_override(nullptr);
+  const int first = out[(T - 1) % 8];
+  std::printf("prefill next token: engine %d, oracle %d  %s\n", first, gen[0], first == gen[0] ? "OK" : "MISMATCH");
+  fails += first != gen[0];
+
+  // ---- 2. teacher-forced decode ----
+  int tf_bad = 0, tf_bad_clear = 0;
+  double max_dlogit = 0;
+  for (int s = 1; s < static_cast<int>(gen.size()); ++s) {
+    eng.step(&gen[s - 1], 1, greedy, out);
+    const float* tl = top20.as<float>() + static_cast<size_t>(s) * 20;
+    const float margin = tl[0] - tl[1];
+    // engine's logit of the oracle's top token vs the oracle's value
+    float v;
+    const int32_t otop = static_cast<int32_t>(top20id.as<int64_t>()[static_cast<size_t>(s) * 20]);
+    RecView r0{eng.records(0)}, r1{eng.records(1)};
+    if (r0.find(otop, &v) || r1.find(otop, &v)) max_dlogit = std::max(max_dlogit, std::fabs(static_cast<double>(v - tl[0])));
+    if (out[0] != gen[s]) {
+      ++tf_bad;
+      const bool clear = margin > 0.25f;
+      tf_bad_clear += clear;
+      std::printf("  step %3d: engine %d, oracle %d (oracle top1-top2 margin %.4g)%s\n", s, out[0], gen[s], margin,
+                  clear ? "  <-- not a near-tie" : "");
+    }
+  }
+  std::printf("teacher-forced decode: %d / %zu steps differ, %d of them with an oracle margin > 0.25; "
+              "max |logit(oracle top) - oracle| = %.4g\n",
+              tf_bad, gen.size() - 1, tf_bad_clear, max_dlogit);
+  fails += tf_bad_clear;
+
+  // ---- 3. free-running greedy ----
+  eng.reset();
+  for (int r0 = 0; r0 < T; r0 += 8) eng.step(input.data() + r0, std::min(8, T - r0), greedy, out);
+  int tok = out[(T - 1) % 8], same = 0;
+  t0 = std::chrono::steady_clock::now();
+  int steps = 0;
+  for (int s = 0; s < static_cast<int>(gen.size()); ++s) {
+    if (tok != gen[s]) break;
+    ++same;
+    if (s + 1 == static_cast<int>(gen.size())) break;
+    eng.step(&tok, 1, greedy, out);
+    ++steps;
+    tok = out[0];
+  }
+  const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("free-running greedy: first %d of %zu tokens identical to the oracle (%.1f tok/s eager)\n", same,
+              gen.size(), steps / std::max(dec_s, 1e-9));
+  return fails;
+}
+
+// Teacher-forced NLL of a plain text (no chat template), like qwen4-xpu/ppl_check.py with vLLM
+// prompt_logprobs: mean -log p(t_i | t_<i) over i >= 1.
+int run_ppl(model::Qwen4& eng, const std::string& model_dir, const std::string& path) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  const auto ids = tk.encode(oracle::slurp(path), false);
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  eng.reset();
+  int32_t out[8];
+  float lp[8];
+  double nll = 0;
+  long n = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  for (size_t r0 = 0; r0 < ids.size(); r0 += 8) {
+    const int M = static_cast<int>(std::min<size_t>(8, ids.size() - r0));
+    int32_t tgt[8];
+    for (int m = 0; m < M; ++m) tgt[m] = r0 + m + 1 < ids.size() ? ids[r0 + m + 1] : 0;
+    eng.set_scoring(tgt, lp);
+    eng.step(ids.data() + r0, M, greedy, out);
+    for (int m = 0; m < M; ++m)
+      if (r0 + m + 1 < ids.size()) nll -= lp[m], ++n;
+  }
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("PPL %s tokens %ld nll %.4f ppl %.3f  (%.1f s)\n", path.c_str(), n, nll / n, std::exp(nll / n), s);
+  return 0;
+}
+
+int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::string& prompt, int max_new, float temp) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  tok::ChatMessage msg;
+  msg.role = "user";
+  msg.content = {prompt};
+  tok::ChatOptions opt;
+  opt.reasoning_effort = "off";
+  const auto ids = tok::render_chat_tokens(tk, {msg}, opt);
+  LmSampleParams sp;
+  sp.temperature = temp;
+  sp.seed = 1;
+  eng.reset();
+  int32_t out[8];
+  auto t0 = std::chrono::steady_clock::now();
+  for (size_t r0 = 0; r0 < ids.size(); r0 += 8)
+    eng.step(ids.data() + r0, static_cast<int>(std::min<size_t>(8, ids.size() - r0)), sp, out);
+  const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  int tok = out[(ids.size() - 1) % 8];
+  std::vector<int32_t> gen;
+  t0 = std::chrono::steady_clock::now();
+  for (int s = 0; s < max_new; ++s) {
+    gen.push_back(tok);
+    if (tok == tk.eos_id() || tok == tk.pad_id()) break;
+    eng.step(&tok, 1, sp, out);
+    tok = out[0];
+  }
+  const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("%s\n", tk.decode(gen).c_str());
+  std::printf("--- prompt %zu tokens, prefill %.2f s (%.1f tok/s); %zu tokens generated, %.1f tok/s decode\n",
+              ids.size(), pre_s, ids.size() / pre_s, gen.size(), (gen.size() - 1) / std::max(dec_s, 1e-9));
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string packs = arg(argc, argv, "--packs");
+  if (packs.empty()) {
+    std::fprintf(stderr, "usage: b70-run --packs DIR (--oracle DUMPDIR/<prompt> | --model DIR --prompt TEXT)\n");
+    return 2;
+  }
+  try {
+    rt::Cluster cl(2);
+    model::Qwen4Options opt;
+    opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
+    model::Qwen4 eng(cl, packs, opt);
+    std::printf("loaded in %.1f s\n", eng.load_seconds());
+    const std::string odir = arg(argc, argv, "--oracle");
+    if (!odir.empty()) {
+      const int f = run_oracle(eng, odir);
+      std::printf(f ? "ORACLE CHECK: FAILED\n" : "ORACLE CHECK: passed\n");
+      return f ? 1 : 0;
+    }
+    const std::string ppl = arg(argc, argv, "--ppl");
+    if (!ppl.empty()) {
+      size_t a = 0;
+      while (a <= ppl.size()) {
+        size_t b = ppl.find(',', a);
+        if (b == std::string::npos) b = ppl.size();
+        run_ppl(eng, arg(argc, argv, "--model"), ppl.substr(a, b - a));
+        a = b + 1;
+      }
+      return 0;
+    }
+    return run_prompt(eng, arg(argc, argv, "--model"), arg(argc, argv, "--prompt", "Hello"),
+                      std::stoi(arg(argc, argv, "--max-new", "128")), std::stof(arg(argc, argv, "--temp", "0")));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
+}

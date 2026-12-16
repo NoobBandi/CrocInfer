@@ -88,3 +88,11 @@ target_link_libraries(test_cluster b70_rt)
 # BF16 KN GEMV vs gemv_small (FP8) vs row_gemv ([N, K]) on the real per-rank dense shapes.
 add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
 target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)
+
+# ---- Qwen4 model on two cards + driver ---------------------------------------------------------------
+add_library(b70_model STATIC src/model/qwen4.cpp)
+target_include_directories(b70_model PUBLIC src)
+target_link_libraries(b70_model PUBLIC b70_rt b70_kernels b70_layers)
+add_executable(b70-run src/tools/run.cpp)
+target_include_directories(b70-run PRIVATE tests)
+target_link_libraries(b70-run b70_model b70_tokenizer)
