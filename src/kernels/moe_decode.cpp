@@ -78,7 +78,7 @@ inline int h_pos(int col, int lr) { return (col % 16) * lr + col / 16; }
 
 // sum: adds the top-k x I-slice partials p [R, KS2, H] (+ add) into the bf16 output.
 sycl::event submit_sum(sycl::queue& q, const MoeDecodeShape& s, int KS2, const float* p, uint16_t* out,
-                       const float* addp, sycl::event dep) {
+                       const float* addp, sycl::event dep, const float* adds = nullptr) {
   const int topk = s.topk, H = s.H;
   const int parts = topk * KS2;
   // A work-group covers 64 columns: 16 column lanes x 8 groups that split the partials, so a
@@ -104,7 +104,10 @@ sycl::event submit_sum(sycl::queue& q, const MoeDecodeShape& s, int KS2, const f
           sycl::group_barrier(it.get_group());
           if (pg == 0) {
             for (int gi = 1; gi < kSumGroups; ++gi) acc += red[gi * (kSumCols / 4) + cl];
-            if (addp) acc += *reinterpret_cast<const sycl::float4*>(addp + static_cast<size_t>(tok) * H + n);
+            if (addp) {
+              const sycl::float4 av = *reinterpret_cast<const sycl::float4*>(addp + static_cast<size_t>(tok) * H + n);
+              acc += adds ? av * adds[tok] : av;
+            }
             sycl::vec<uint16_t, 4> o(float_to_bf16(acc[0]), float_to_bf16(acc[1]), float_to_bf16(acc[2]),
                                      float_to_bf16(acc[3]));
             *reinterpret_cast<sycl::vec<uint16_t, 4>*>(out + static_cast<size_t>(tok) * H + n) = o;
@@ -275,7 +278,7 @@ sycl::event moe_decode(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeA
   });
 
   // 3. sum ---------------------------------------------------------------------------------------
-  sycl::event e3 = submit_sum(q, s, KS2, p, out, addp, e2);
+  sycl::event e3 = submit_sum(q, s, KS2, p, out, addp, e2, a.add_scale);
 
   if (ev_parts) {
     ev_parts[0] = e1;
@@ -533,7 +536,7 @@ void submit_dedup(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& 
                    kc::G(static_cast<const int32_t*>(plan)), kc::G(p), I, H, R, KS1, KS2, NH, t.bk2, G, LR, N2, red, act};
     cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(R) * KS2 * NH * kWg, kWg), k);
   });
-  ev[3] = submit_sum(q, s, KS2, p, a.out, a.add, ev[2]);
+  ev[3] = submit_sum(q, s, KS2, p, a.out, a.add, ev[2], a.add_scale);
 }
 
 }  // namespace

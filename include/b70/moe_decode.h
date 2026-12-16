@@ -32,6 +32,7 @@ struct MoeDecodeArgs {
   const int32_t* topk_ids;// [M, topk]
   float* workspace;       // moe_decode_workspace_bytes()
   const float* add = nullptr;  // optional [M, H] fp32 added before the bf16 store (gated shared expert)
+  const float* add_scale = nullptr;  // optional [M]: add row m is multiplied by add_scale[m] first
 };
 
 // Bytes of scratch moe_decode needs for this shape.

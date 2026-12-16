@@ -32,6 +32,7 @@ namespace {
 constexpr int kAttnProjN = 4096 + 256 + 256 + 640;  // q+gate (8 heads x 512) | k | v | indexer qk
 constexpr int kGdnProjN = 4096 + 2048 + 16 + 16;    // qkv | z | a | b
 constexpr int kAttnParts = 32;
+constexpr int kGlueLd = 272 + 512;  // MoE glue GEMV outputs per token: router | sgate | pad, gate | up
 
 std::string L(int l) { return "layers." + std::to_string(l) + "."; }
 
@@ -132,6 +133,25 @@ struct Qwen4::Rank {
     return l;
   }
   Linear lin(const std::string& name, int K) { return lin_cat({name}, K); }
+  // Router and shared_expert_gate (both BF16 KN, N = 256 and 1) side by side, padded to 272 columns.
+  Linear lin_router(const std::string& router, const std::string& sgate) {
+    const auto& a = w->get(router, Layout::KN, DType::BF16);
+    const auto& b = w->get(sgate, Layout::KN, DType::BF16);
+    if (a.meta->dim(1) != 256 || b.meta->dim(1) != 1) throw std::runtime_error("Qwen4: router shapes");
+    Linear l;
+    l.K = D::kHidden;
+    l.N = 272;
+    uint16_t* dst = dev<uint16_t>(static_cast<size_t>(l.K) * l.N);
+    q->memset(dst, 0, static_cast<size_t>(l.K) * l.N * 2);
+    q->ext_oneapi_memcpy2d(dst, l.N * 2, a.ptr, 256 * 2, 256 * 2, l.K);
+    q->ext_oneapi_memcpy2d(dst + 256, l.N * 2, b.ptr, 2, 2, l.K);
+    l.w = dst;
+    const std::string e = linear_prepare(l);
+    if (!e.empty()) throw std::runtime_error("Qwen4: router: " + e);
+    lin_part = std::max(lin_part, linear_part_floats(l));
+    lin_ctr = std::max(lin_ctr, linear_counter_words(l));
+    return l;
+  }
   int kn_n(const std::string& name) const { return static_cast<int>(w->get(name).meta->dim(1)); }
   uint16_t* nk(const std::string& name, int expect_k) {
     uint16_t* p = dev<uint16_t>(static_cast<size_t>(kn_n(name)) * expect_k);
@@ -163,7 +183,9 @@ struct Qwen4::Rank {
     const uint16_t *q_norm = nullptr, *k_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr, *ikeys = nullptr, *pooled = nullptr;
     // MoE
-    uint16_t *wcat = nullptr, *wdown = nullptr;
+    Linear router;  // BF16 [2048][272]: mlp.gate (256) | shared_expert_gate (1) | zero pad
+    Linear sgu;     // shared expert gate_proj | up_proj of this rank [2048][512]
+    Linear sdown;   // shared expert down_proj rows of this rank [256][2048]
     const uint8_t *w13 = nullptr, *w2 = nullptr;
     const float *s13 = nullptr, *s2 = nullptr;
   } layer[D::kLayers];
@@ -187,6 +209,8 @@ struct Qwen4::Rank {
         *moe_ws = nullptr, *logits = nullptr;
   uint32_t* attn_ctr = nullptr;
   float* router_logits = nullptr;
+  float *glue_y = nullptr, *sgate = nullptr;  // [8][kGlueLd] router | gate | up outputs, [8] gate
+  uint16_t* glue_act = nullptr;               // [8][256]
   int32_t *topk_ids = nullptr, *sel_blocks = nullptr, *sel_count = nullptr;
   HcKnScratch hcs;
   LinScratch ls;
@@ -260,11 +284,10 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
         Ly.conv_state = R->dev<uint16_t>(3 * 4096);
       }
       const std::string m = p + "mlp.";
-      int n = 0;
-      Ly.wcat = R->nk_cat({m + "gate.weight", m + "shared_expert.gate_proj.weight", m + "shared_expert.up_proj.weight",
-                           m + "shared_expert_gate.weight"}, D::kHidden, &n);
-      if (n != 256 + 2 * 256 + 1) throw std::runtime_error("Qwen4: MoE glue width " + std::to_string(n));
-      Ly.wdown = R->nk(m + "shared_expert.down_proj.weight", 256);  // [2048][256]
+      Ly.router = R->lin_router(m + "gate.weight", m + "shared_expert_gate.weight");
+      Ly.sgu = R->lin_cat({m + "shared_expert.gate_proj.weight", m + "shared_expert.up_proj.weight"}, D::kHidden);
+      Ly.sdown = R->lin(m + "shared_expert.down_proj.weight", 256);
+      if (Ly.sgu.N != 512 || Ly.sdown.N != D::kHidden) throw std::runtime_error("Qwen4: shared expert shapes");
       Ly.w13 = R->w->get(m + "experts.w13", Layout::EKN, DType::F8_E4M3).as<uint8_t>();
       Ly.s13 = R->w->get(m + "experts.s13", Layout::EKNBlockScale, DType::F32).as<float>();
       Ly.w2 = R->w->get(m + "experts.w2", Layout::EKN, DType::F8_E4M3).as<uint8_t>();
@@ -360,6 +383,9 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->glue_ws = R->dev<uint8_t>(moe_glue_workspace_bytes(gls));
     R->topk_w = R->dev<float>(M8 * 8);
     R->router_logits = R->dev<float>(M8 * 256);
+    R->glue_y = R->dev<float>(M8 * kGlueLd);
+    R->sgate = R->dev<float>(M8);
+    R->glue_act = R->dev<uint16_t>(M8 * 256);
     R->topk_ids = R->dev<int32_t>(M8 * 8);
     R->shared = R->dev<float>(M8 * D::kHidden);
     MoeDecodeShape ms{M8, D::kHidden, 512, D::kHidden, 256, 8};
@@ -523,7 +549,9 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
       if (l == D::kPleLayer) MK("ple", ple_forward(q, M, R->tok, R->h, R->ple, R->hp, R->ple_st, R->ple_sc));
 
       // ---- mixer ----
-      MK("hc.attn", hc_kn_forward(q, M, Ly.attn_hc, R->h, R->hcs, R->ls, R->mixed, R->inj));
+      // hc_norm of this HC was fused into the previous combine, except after the embedding and PLE
+      if (l == 0 || l == D::kPleLayer) MK("hc.attn", hc_kn_forward(q, M, Ly.attn_hc, R->h, R->hcs, R->ls, R->mixed, R->inj));
+      else MK("hc.attn", hc_kn_mix(q, M, Ly.attn_hc, R->hcs, R->ls, R->mixed, R->inj));
       if (probe_ && r == 0) probe_(l, "attn_mixed", M, D::kHidden, R->mixed, q);
       if (D::is_attention(l)) {
         MK("proj_in.attn", linear(q, Ly.in, M, R->mixed, D::kHidden, R->proj, kAttnProjN, LinOut::Bf16, R->ls));
@@ -606,7 +634,7 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
       }
       MK("proj_out", linear(q, Ly.out, M, R->core, D::kHidden, R->part, D::kHidden, LinOut::F32, R->ls));
       MK("allreduce", ar_->run(r, 2 * l, R->part, nullptr, R->y, M * D::kHidden));
-      MK("hc_combine", hc_combine(q, M, R->h, R->y, R->inj, R->h));
+      MK("hc_combine", hc_combine_norm(q, M, R->h, R->y, R->inj, R->h, Ly.mlp_hc.norm_w, R->hcs.normed));
 
     }
     // Both ranks' mixer work (and its all-reduce) is submitted: probes may now wait on rank 0.
@@ -616,13 +644,16 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
       auto& Ly = R->layer[l];
       const int r = R->r;
       // ---- MoE ----
-      MK("hc.mlp", hc_kn_forward(q, M, Ly.mlp_hc, R->h, R->hcs, R->ls, R->mixed, R->inj));
+      MK("hc.mlp", hc_kn_mix(q, M, Ly.mlp_hc, R->hcs, R->ls, R->mixed, R->inj));
       if (probe_ && r == 0) probe_(l, "mlp_mixed", M, D::kHidden, R->mixed, q);
       MoeGlueShape gls;
       gls.M = M;
-      MoeGlueArgs ga{R->mixed, D::kHidden, Ly.wcat, Ly.wdown, R->topk_w, R->topk_ids, R->shared, R->glue_ws};
-      if (route_) ga.logits_out = R->router_logits;
-      MK("moe_glue", moe_glue(q, gls, ga));
+      MK("moe_router", linear(q, Ly.router, M, R->mixed, D::kHidden, R->glue_y, kGlueLd, LinOut::F32Round, R->ls));
+      MK("moe_shared_gu", linear(q, Ly.sgu, M, R->mixed, D::kHidden, R->glue_y + 272, kGlueLd, LinOut::F32Round, R->ls));
+      MoeRouteArgs ra{R->glue_y, kGlueLd, 272, 272 + 256, 256, R->topk_w, R->topk_ids, R->glue_act, R->sgate};
+      if (route_) ra.logits_out = R->router_logits;
+      MK("moe_route", moe_route(q, gls, ra));
+      MK("moe_shared_down", linear(q, Ly.sdown, M, R->glue_act, 256, R->shared, D::kHidden, LinOut::F32, R->ls));
       if (route_) {
         int32_t ids[D::kMaxM * 8];
         float wts[D::kMaxM * 8];
@@ -636,10 +667,15 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
       }
       MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
       MoeDecodeArgs ma{R->moe_out, R->mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, R->topk_w, R->topk_ids,
-                       R->moe_ws, R->shared};
+                       R->moe_ws, R->shared, R->sgate};
       MK("moe_decode", moe_decode(q, ms, ma));
       MK("allreduce", ar_->run_bf16in(r, 2 * l + 1, R->moe_out, nullptr, R->y, M * D::kHidden));
-      MK("hc_combine", hc_combine(q, M, R->h, R->y, R->inj, R->h));
+      if (l + 1 == D::kPleLayer) {
+        MK("hc_combine", hc_combine(q, M, R->h, R->y, R->inj, R->h));
+      } else {
+        const uint16_t* nw = l + 1 < D::kLayers ? R->layer[l + 1].attn_hc.norm_w : R->final_hc.norm_w;
+        MK("hc_combine", hc_combine_norm(q, M, R->h, R->y, R->inj, R->h, nw, R->hcs.normed));
+      }
     }
     if (probe_) probe_(l, "moe_out", M, D::kHidden, ranks_[0]->y, *ranks_[0]->q);
     if (hook_) hook_(l, M, ranks_[0]->h, *ranks_[0]->q);
@@ -648,7 +684,7 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in) {
   // ---- head ----
   for (auto& R : ranks_) {
     auto& q = *R->q;
-    MK("hc.final", hc_kn_forward(q, M, R->final_hc, R->h, R->hcs, R->ls, R->mixed, R->inj));
+    MK("hc.final", hc_kn_mix(q, M, R->final_hc, R->hcs, R->ls, R->mixed, R->inj));
     MK("lm_head", linear(q, R->lm_head, M, R->mixed, D::kHidden, R->logits, D::kVocabRank, LinOut::F32Round, R->ls));
     if (score_tgt_) {
       // One work-group per row: max and sum exp over this rank's vocab half, plus the target's logit.
@@ -720,10 +756,26 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
   auto& R = *ranks_[0];
   auto& q = *R.q;
   q.wait();
-  auto time_graph = [&](const std::function<void()>& body) {
+  // B70_FLUSH=1: read a 256 MB buffer before every call (weights and state come from DRAM, as in a
+  // real step); the flushes are timed alone and subtracted.
+  const bool flush = std::getenv("B70_FLUSH") != nullptr;
+  const size_t fl_n = (size_t(256) << 20) / 16;
+  sycl::uint4* fl = flush ? sycl::malloc_device<sycl::uint4>(fl_n, q) : nullptr;
+  uint32_t* fl_sink = flush ? sycl::malloc_device<uint32_t>(1, q) : nullptr;
+  if (flush) q.memset(fl, 0, fl_n * 16).wait();
+  auto do_flush = [&] {
+    q.parallel_for(sycl::range<1>(fl_n), [=](sycl::id<1> i) {
+      const sycl::uint4 v = fl[i];
+      if (v[0] == 0x12345u) fl_sink[0] = v[1];
+    });
+  };
+  auto replay = [&](const std::function<void()>& body, bool with_flush) {
     syclex::command_graph<syclex::graph_state::modifiable> g(q.get_context(), q.get_device());
     g.begin_recording(q);
-    for (int i = 0; i < reps; ++i) body();
+    for (int i = 0; i < reps; ++i) {
+      if (with_flush) do_flush();
+      body();
+    }
     g.end_recording(q);
     auto ex = g.finalize();
     q.ext_oneapi_graph(ex).wait();
@@ -735,6 +787,8 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
     }
     return best / reps;
   };
+  const double flush_us = flush ? replay([] {}, true) : 0.0;
+  auto time_graph = [&](const std::function<void()>& body) { return replay(body, flush) - flush_us; };
   std::vector<std::pair<std::string, double>> out;
   auto& G = R.layer[0];
   auto& A = R.layer[3];
@@ -760,12 +814,15 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
   out.emplace_back("moe_glue", time_graph([&] {
     MoeGlueShape gls;
     gls.M = M;
-    MoeGlueArgs ga{R.mixed, D::kHidden, G.wcat, G.wdown, R.topk_w, R.topk_ids, R.shared, R.glue_ws};
-    moe_glue(q, gls, ga);
+    linear(q, G.router, M, R.mixed, D::kHidden, R.glue_y, kGlueLd, LinOut::F32Round, R.ls);
+    linear(q, G.sgu, M, R.mixed, D::kHidden, R.glue_y + 272, kGlueLd, LinOut::F32Round, R.ls);
+    MoeRouteArgs ra{R.glue_y, kGlueLd, 272, 272 + 256, 256, R.topk_w, R.topk_ids, R.glue_act, R.sgate};
+    moe_route(q, gls, ra);
+    linear(q, G.sdown, M, R.glue_act, 256, R.shared, D::kHidden, LinOut::F32, R.ls);
   }));
   out.emplace_back("moe_decode", time_graph([&] {
     MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
-    MoeDecodeArgs ma{R.moe_out, R.mixed, nullptr, G.w13, G.s13, G.w2, G.s2, R.topk_w, R.topk_ids, R.moe_ws, R.shared};
+    MoeDecodeArgs ma{R.moe_out, R.mixed, nullptr, G.w13, G.s13, G.w2, G.s2, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate};
     moe_decode(q, ms, ma);
   }));
   out.emplace_back("empty kernel", time_graph([&] { q.single_task([] {}); }));

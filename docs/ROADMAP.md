@@ -61,6 +61,15 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   column): 31 -> 6.2 us per layer in a graph (L2-flushed: 10.5), decode 115.7 -> 128.7 tok/s.
   The host-USM n-gram table is now touched every 64 KiB at load: a card's first access to an
   untouched region stalled a decode step for 10-12 s.
+  2026-12-17 MoE glue on KN Linear (BF16 router + shared_expert_gate padded to 272 columns, FP8
+  shared gate|up and down, moe_route, the gate product in moe_decode's sum via add_scale) and every
+  combine fused with the next HC norm (hc_combine_norm; NLL bit-identical): **130.3 tok/s, gate G2
+  PASSED**. Measurement lesson: ablating a section that feeds the router (B70_SKIP=moe_glue) freezes
+  the expert choice, the experts then stay in L2 and the saving is overstated (it "cost" 1.08 ms,
+  replacing it saved nothing measurable). Trust `B70_FLUSH=1 b70-run --bench-sections 1` (L2
+  flushed before every call, sums to the measured step). Cold costs per token now: MoE experts
+  1.78 ms (44.5 us x 40, read floor 21), HC 1.70 (21 us x 81, floor 7.2), all-reduce ~1.0,
+  in-projections 1.09, MoE glue 0.60, lm_head 0.44, proj_out 0.39, GDN 0.32.
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
   (en/zh/code) by >= 15%.
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with

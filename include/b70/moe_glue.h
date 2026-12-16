@@ -55,4 +55,20 @@ bool moe_glue_supported(const MoeGlueShape& s);
 sycl::event moe_glue(sycl::queue& q, const MoeGlueShape& s, const MoeGlueArgs& a,
                      sycl::event* ev_parts = nullptr /* optional [3] per-kernel events */);
 
+// The route kernel alone, for callers that produce the GEMV outputs themselves (e.g. on KN / FP8
+// weights): y [M][ldy] fp32 holds bf16-rounded values, router logits in columns 0 .. E-1, the shared
+// gate / up projections at off_gate / off_up (Is each) and the shared_expert_gate logit at
+// off_sgate. Writes topk_w / topk_ids, act [M][Is] bf16 = bf16(bf16(silu(gate)) * up) and
+// sgate [M] = bf16(sigmoid(logit)). The shared down projection and the gate product are the
+// caller's (moe_decode's add / add_scale do the latter).
+struct MoeRouteArgs {
+  const float* y;
+  int ldy, off_gate, off_up, off_sgate;
+  float* topk_w;
+  int32_t* topk_ids;
+  uint16_t* act;
+  float* sgate;
+  float* logits_out = nullptr;
+};
+sycl::event moe_route(sycl::queue& q, const MoeGlueShape& s, const MoeRouteArgs& a);
 }  // namespace b70
