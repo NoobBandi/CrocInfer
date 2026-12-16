@@ -8,6 +8,7 @@
 //   test_gdn time [iters]     decode timing T = 1..8 for NS = 1..16 (30 layer-sized state buffers)
 
 #include "b70/gdn.h"
+#include "test_util.h"
 
 #include <algorithm>
 #include <chrono>
@@ -269,6 +270,103 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
   return ok;
 }
 
+// Layer 0 of the HF oracle (tests/oracle/export_cases.py): both ranks, decode1 (T = 1, state from
+// the dump) and the prompt prefill (T = 34, zero state). Also runs the CPU reference on the same
+// inputs, so a mismatch can be told apart as kernel vs reference math.
+int oracle(sycl::queue& q, const std::string& dir) {
+  bool ok = true;
+  b70::GdnShape s{};
+  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  for (const char* step : {"decode1", "prefill"}) {
+    for (int r = 0; r < 2; ++r) {
+      const std::string d = dir + "/gdn_" + step + "/r" + std::to_string(r) + "/";
+      int T = 0;
+      {
+        FILE* f = std::fopen((d + "meta.txt").c_str(), "r");
+        if (!f || std::fscanf(f, "%d", &T) != 1) return std::fprintf(stderr, "no %smeta.txt\n", d.c_str()), 2;
+        std::fclose(f);
+      }
+      s.T = T;
+      Weights w;
+      w.conv_w = tu::read_file<uint16_t>(d + "conv_w.bin", static_cast<size_t>(C) * 4);
+      w.A_log = tu::read_file<uint16_t>(d + "A_log.bin", Hv);
+      w.dt_bias = tu::read_file<uint16_t>(d + "dt_bias.bin", Hv);
+      w.norm_w = tu::read_file<uint16_t>(d + "norm_w.bin", D);
+      Inputs in;
+      in.T = T;
+      in.qkv = tu::read_file<uint16_t>(d + "qkv.bin", static_cast<size_t>(T) * C);
+      in.z = tu::read_file<uint16_t>(d + "z.bin", static_cast<size_t>(T) * Hv * D);
+      in.a = tu::read_file<uint16_t>(d + "a.bin", static_cast<size_t>(T) * Hv);
+      in.b = tu::read_file<uint16_t>(d + "b.bin", static_cast<size_t>(T) * Hv);
+      State st;
+      st.conv = tu::read_file<uint16_t>(d + "conv_state.bin", static_cast<size_t>(3) * C);
+      st.S = tu::read_file<float>(d + "state.bin", static_cast<size_t>(Hv) * D * D);
+      auto e_out = tu::read_file<uint16_t>(d + "exp_out.bin", static_cast<size_t>(T) * Hv * D);
+      auto e_S = tu::read_file<float>(d + "exp_state.bin", static_cast<size_t>(Hv) * D * D);
+      auto e_conv = tu::read_file<uint16_t>(d + "exp_conv_state.bin", static_cast<size_t>(3) * C);
+
+      for (int NS : {2, 8, 16}) {
+        s.NS = NS;
+        auto* d_qkv = tu::upload(q, in.qkv);
+        auto* d_z = tu::upload(q, in.z);
+        auto* d_a = tu::upload(q, in.a);
+        auto* d_b = tu::upload(q, in.b);
+        auto* d_cw = tu::upload(q, w.conv_w);
+        auto* d_al = tu::upload(q, w.A_log);
+        auto* d_dt = tu::upload(q, w.dt_bias);
+        auto* d_nw = tu::upload(q, w.norm_w);
+        auto* d_conv = tu::upload(q, st.conv);
+        auto* d_S = tu::upload(q, st.S);
+        auto* d_out = sycl::malloc_device<uint16_t>(e_out.size(), q);
+        void* d_ws = sycl::malloc_device(b70::gdn_workspace_bytes(s), q);
+        q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+        b70::GdnArgs a{};
+        a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
+        a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
+        a.conv_state = d_conv, a.state = d_S, a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
+        b70::gdn_forward(q, s, a).wait();
+        auto out = tu::download(q, d_out, e_out.size());
+        auto S = tu::download(q, d_S, e_S.size());
+        auto cv = tu::download(q, d_conv, e_conv.size());
+        double smax = 0;
+        for (float v : e_S) smax = std::max(smax, static_cast<double>(std::fabs(v)));
+        tu::Cmp co, cs;
+        size_t cbad = 0, oexact = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+          co.add(bf16f(out[i]), bf16f(e_out[i]), 0.02, 0.02);
+          oexact += out[i] == e_out[i];
+        }
+        for (size_t i = 0; i < S.size(); ++i) cs.add(S[i], e_S[i], 1e-4 * smax, 1e-3);
+        for (size_t i = 0; i < cv.size(); ++i) cbad += cv[i] != e_conv[i];
+        std::printf("oracle gdn %-7s rank %d NS %2d T %2d: out bit-exact %zu / %zu, conv state mismatches %zu (state |max| %.3g)\n",
+                    step, r, NS, T, oexact, out.size(), cbad, smax);
+        co.print("out (norm_out)");
+        cs.print("state");
+        ok &= co.ok() && cs.ok() && cbad == 0;
+        for (void* p : {static_cast<void*>(d_qkv), static_cast<void*>(d_z), static_cast<void*>(d_a),
+                        static_cast<void*>(d_b), static_cast<void*>(d_cw), static_cast<void*>(d_al),
+                        static_cast<void*>(d_dt), static_cast<void*>(d_nw), static_cast<void*>(d_conv),
+                        static_cast<void*>(d_S), static_cast<void*>(d_out), d_ws})
+          sycl::free(p, q);
+      }
+      // CPU reference on the same inputs vs the oracle.
+      std::vector<uint16_t> ref_out;
+      State st2 = st;
+      reference(s, w, in, st2, ref_out);
+      tu::Cmp ro, rs;
+      double smax = 0;
+      for (float v : e_S) smax = std::max(smax, static_cast<double>(std::fabs(v)));
+      for (size_t i = 0; i < ref_out.size(); ++i) ro.add(bf16f(ref_out[i]), bf16f(e_out[i]), 0.02, 0.02);
+      for (size_t i = 0; i < e_S.size(); ++i) rs.add(st2.S[i], e_S[i], 1e-4 * smax, 1e-3);
+      std::printf("  CPU reference vs oracle:\n");
+      ro.print("out (norm_out)");
+      rs.print("state");
+    }
+  }
+  std::printf(ok ? "ORACLE OK\n" : "ORACLE FAILED\n");
+  return ok ? 0 : 1;
+}
+
 int check(sycl::queue& q) {
   std::mt19937 g(42);
   b70::GdnShape s{1};
@@ -435,6 +533,7 @@ int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "check";
   sycl::queue q(sycl::gpu_selector_v, {sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+  if (mode == "oracle") return oracle(q, argc > 2 ? argv[2] : "build/oracle");
   if (mode == "time") return timing(q, argc > 2 ? std::atoi(argv[2]) : 20);
   if (mode == "clock") {  // sub-group clock ticks per ns: one work-item spins 1e6 ticks (~0.4 ms)
     namespace sx = sycl::ext::oneapi::experimental;
