@@ -3,14 +3,14 @@
 // requests queue for the engine).
 //
 //   b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
-//             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1]
+//             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
 //
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
 // Chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the reasoning
 // comes back as reasoning_content (and reasoning), tool calls as OpenAI tool_calls. Sampling defaults
 // are the checkpoint's generation_config.json (temperature 1, top_k 20, top_p 0.95). Every request
 // decodes speculatively with the MTP layer (sampled ones by exact speculative sampling: --spec 0 turns
-// speculation off).
+// speculation off). Prompts run through Qwen4::prefill() (16 tokens or more after a reused prefix).
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -166,8 +166,15 @@ struct Server {
     reused = static_cast<long>(from);
     snap_ok = false;  // until the new snapshot is taken
     int32_t out[8];
-    for (size_t r0 = from; r0 < body; r0 += 8)
-      eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
+    const auto tp = std::chrono::steady_clock::now();
+    if (body - from >= kPrefillMin) {
+      eng.prefill(prompt.data() + from, static_cast<int>(body - from), prompt[body]);
+    } else {
+      // a few tokens (a reused prefix): recorded 8-row steps beat the eager prefill's launches
+      for (size_t r0 = from; r0 < body; r0 += 8)
+        eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
+    }
+    prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
     if (reuse) {
       eng.save_prefix();
       snap_tokens.assign(prompt.begin(), prompt.begin() + static_cast<long>(body));
@@ -252,6 +259,8 @@ struct Server {
   }
 
   long reused = 0;  // prompt tokens taken from the snapshot by the last generate()
+  double prefill_s = 0;  // time of the last generate()'s prompt pass (before its last token)
+  static constexpr size_t kPrefillMin = 16;
 
   struct Usage {
     long prompt = 0, completion = 0;
@@ -495,8 +504,10 @@ struct Server {
 
   void log(const http::Request& rq, const Usage& u, double secs, const char* how) {
     ++served;
-    std::fprintf(stderr, "%s: prompt %ld (%ld reused), generated %ld in %.2f s (%.1f tok/s), %s\n", rq.path.c_str(),
-                 u.prompt, reused, u.completion, secs, u.completion / std::max(secs, 1e-9), how);
+    const long ran = std::max(0L, u.prompt - reused - 1);
+    std::fprintf(stderr, "%s: prompt %ld (%ld reused, %ld run in %.2f s, %.0f tok/s), generated %ld in %.2f s (%.1f tok/s), %s\n",
+                 rq.path.c_str(), u.prompt, reused, ran, prefill_s, ran / std::max(prefill_s, 1e-9), u.completion, secs,
+                 u.completion / std::max(secs, 1e-9), how);
   }
 };
 
@@ -512,7 +523,7 @@ int main(int argc, char** argv) {
   if (packs.empty() || model_dir.empty()) {
     std::fprintf(stderr,
                  "usage: b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
-                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1]\n");
+                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]\n");
     return 2;
   }
   try {
@@ -522,6 +533,7 @@ int main(int argc, char** argv) {
     rt::Cluster cl(2, false);
     model::Qwen4Options opt;
     opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
+    opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
     model::Qwen4 eng(cl, packs, opt);
     std::fprintf(stderr, "loaded in %.1f s\n", eng.load_seconds());
     Server s{eng, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity};

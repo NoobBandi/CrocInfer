@@ -112,8 +112,8 @@ void ple_gather_host(const PleHashParams& p, const uint8_t* table, float scale, 
     }
     return t;
   }();
-  int64_t ids[8 * kPleHeads];
-  ple_ngram_ids_host(p, ctx, tokens, M, ids);
+  std::vector<int64_t> ids(static_cast<size_t>(M) * kPleHeads);  // any M (prefill chunks)
+  ple_ngram_ids_host(p, ctx, tokens, M, ids.data());
   for (int m = 0; m < M; ++m)
     for (int h = 0; h < kPleHeads; ++h) {
       const uint8_t* row = table + static_cast<size_t>(ids[m * kPleHeads + h]) * kPleHeadDim;
@@ -126,10 +126,12 @@ void ple_gather_host(const PleHashParams& p, const uint8_t* table, float scale, 
         dst[i] = static_cast<uint16_t>(u >> 16);
       }
     }
-  int32_t hist[10];
-  hist[0] = ctx[0], hist[1] = ctx[1];
-  for (int i = 0; i < M; ++i) hist[i + 2] = tokens[i];
-  ctx[0] = hist[M], ctx[1] = hist[M + 1];
+  // the context advances to the last two of [ctx | tokens]
+  if (M >= 2) {
+    ctx[0] = tokens[M - 2], ctx[1] = tokens[M - 1];
+  } else if (M == 1) {
+    ctx[0] = ctx[1], ctx[1] = tokens[0];
+  }
 }
 
 size_t ple_part_floats() { return static_cast<size_t>(kPleDim / kRowGemvSlice) * 8 * kKv; }

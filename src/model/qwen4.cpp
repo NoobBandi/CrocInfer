@@ -11,6 +11,7 @@
 
 #include "b70/attention.h"
 #include "b70/gdn.h"
+#include "b70/gemm.h"
 #include "b70/gemv_nk.h"
 #include "b70/linear.h"
 #include "model/hc_kn.h"
@@ -36,6 +37,7 @@ constexpr int kGdnProjN = 4096 + 2048 + 16 + 16;    // qkv | z | a | b
 constexpr int kAttnParts = 32;
 constexpr int kGlueLd = 272 + 512;
 constexpr int kGdnLayers = 30;  // MoE glue GEMV outputs per token: router | sgate | pad, gate | up
+constexpr int kPfSites = 4;     // prefill all-reduce sites, used in a ring
 
 std::string L(int l) { return "layers." + std::to_string(l) + "."; }
 
@@ -239,6 +241,21 @@ struct Qwen4::Rank {
   QsaScratch qs;
   void *gdn_ws = nullptr, *glue_ws = nullptr, *cand_ws = nullptr;
 
+  // prefill(): the step's activations at chunk size (C = Qwen4Options::prefill_chunk rows). The MTP
+  // pass reuses them: token embeddings in core / y, the normed input stream in hcs.u, fc_hidden's
+  // output and the joined stream in h.
+  struct Pf {
+    int32_t* in = nullptr;  // [tokens C | positions C | next tokens C]
+    int32_t *tok = nullptr, *pos = nullptr, *next = nullptr;
+    uint16_t *emb = nullptr, *h = nullptr, *mixed = nullptr, *proj = nullptr, *core = nullptr, *y = nullptr,
+             *glue_act = nullptr, *moe_out = nullptr;
+    float *inj = nullptr, *part = nullptr, *glue_y = nullptr, *sgate = nullptr, *topk_w = nullptr, *shared = nullptr;
+    int32_t* topk_ids = nullptr;
+    HcKnScratch hcs;
+    LinScratch ls;  // the step's split-K scratch plus a GEMM workspace
+    void* gdn_ws = nullptr;
+  } pf;
+
   ~Rank() {
     for (void* p : owned) sycl::free(p, *q);
   }
@@ -247,11 +264,15 @@ struct Qwen4::Rank {
 Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& opt) : cl_(cl), opt_(opt) {
   if (cl_.world() != 2) throw std::runtime_error("Qwen4: needs two ranks");
   if (opt_.capacity % 64 || opt_.capacity > kQsaMaxCapacity) throw std::runtime_error("Qwen4: bad capacity");
+  if (opt_.prefill_chunk < 8 || opt_.prefill_chunk > 8192) throw std::runtime_error("Qwen4: prefill_chunk must be 8..8192");
   auto t0 = std::chrono::steady_clock::now();
   const std::string prefix = pack_dir + "/qwen4-35b-a3b.";
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   // sites: 2 per layer, the sampling barrier, then the MTP layer's two all-reduces and barrier
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * D::kHidden, 2 * D::kLayers + 4);
+  par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * D::kHidden, kPfSites);
+  pf_in_host_ = sycl::malloc_host<int32_t>(3 * opt_.prefill_chunk, cl_.ctx);
+  pf_emb_host_ = sycl::malloc_host<uint16_t>(static_cast<size_t>(opt_.prefill_chunk) * kPleDim, cl_.ctx);
   for (int r = 0; r < 2; ++r) {
     rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
     rec_draft_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
@@ -464,6 +485,38 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->cand_ws = R->dev<uint8_t>(lm_candidates_workspace_bytes(M8, D::kVocabRank));
     R->rope = R->dev<uint16_t>(rope_host.size());
     q.memcpy(R->rope, rope_host.data(), rope_host.size() * 2);
+    {
+      const size_t C = opt_.prefill_chunk;
+      auto& P = R->pf;
+      P.in = R->dev<int32_t>(3 * C);
+      P.tok = P.in, P.pos = P.in + C, P.next = P.in + 2 * C;
+      P.emb = R->dev<uint16_t>(C * kPleDim);
+      P.h = R->dev<uint16_t>(C * D::kStream);
+      P.mixed = R->dev<uint16_t>(C * D::kHidden);
+      P.inj = R->dev<float>(C * 4);
+      P.proj = R->dev<uint16_t>(C * std::max(kAttnProjN, kGdnProjN));
+      P.core = R->dev<uint16_t>(C * D::kHidden);
+      P.part = R->dev<float>(C * D::kHidden);
+      P.y = R->dev<uint16_t>(C * D::kHidden);
+      P.hcs.normed = R->dev<uint16_t>(C * D::kStream);
+      P.hcs.dn = R->dev<float>(C * (256 + 4));
+      P.hcs.act = R->dev<uint16_t>(C * 256);
+      P.hcs.u = R->dev<uint16_t>(C * D::kStream);
+      P.ls = R->ls;
+      // the largest x a GEMM converts: hc down (C x 8192) and fc_hidden (4C x 2048)
+      P.ls.gemm_ws_bytes = gemm::workspace_bytes(static_cast<int>(C), D::kStream);
+      P.ls.gemm_ws = R->dev<uint8_t>(P.ls.gemm_ws_bytes);
+      GdnShape gs{static_cast<int>(C)};
+      P.gdn_ws = R->dev<uint8_t>(gdn_workspace_bytes(gs));
+      q.memset(P.gdn_ws, 0, gdn_counter_bytes(gs));
+      P.glue_y = R->dev<float>(C * kGlueLd);
+      P.sgate = R->dev<float>(C);
+      P.glue_act = R->dev<uint16_t>(C * 256);
+      P.topk_w = R->dev<float>(C * 8);
+      P.topk_ids = R->dev<int32_t>(C * 8);
+      P.shared = R->dev<float>(C * D::kHidden);
+      P.moe_out = R->dev<uint16_t>(C * D::kHidden);
+    }
     q.wait();
     ranks_.push_back(std::move(R));
   }
@@ -481,6 +534,8 @@ Qwen4::~Qwen4() {
   if (tok_host_) sycl::free(tok_host_, cl_.ctx);
   if (in_host_) sycl::free(in_host_, cl_.ctx);
   if (score_host_) sycl::free(score_host_, cl_.ctx);
+  if (pf_in_host_) sycl::free(pf_in_host_, cl_.ctx);
+  if (pf_emb_host_) sycl::free(pf_emb_host_, cl_.ctx);
 }
 
 void Qwen4::reset() {
@@ -651,12 +706,20 @@ bool skipped(const char* label) {
 // QSA selection, attention -> R->core.
 void Qwen4::sub_attention(Rank* R, int l, int M, const int32_t* pos) {
   auto& q = *R->q;
+  MK("proj_in.attn", linear(q, R->layer_at(l).in, M, R->mixed, D::kHidden, R->proj, kAttnProjN, LinOut::Bf16, R->ls));
+  attn_rows(R, l, M, pos, R->proj, R->core);
+}
+
+// After the projections (proj [M, kAttnProjN]) of M <= 8 rows at positions pos: QSA selection (which
+// also appends the indexer keys and pools completed blocks), attention prep (q, and the KV cache
+// rows) and, unless core is null, the attention -> core [M, 2048].
+void Qwen4::attn_rows(Rank* R, int l, int M, const int32_t* pos, const uint16_t* proj, uint16_t* core) {
+  auto& q = *R->q;
   auto& Ly = R->layer_at(l);
-  MK("proj_in.attn", linear(q, Ly.in, M, R->mixed, D::kHidden, R->proj, kAttnProjN, LinOut::Bf16, R->ls));
   QsaDesc qd;
   qd.M = M;
   qd.pos = pos;
-  qd.qk = R->proj + 4608;
+  qd.qk = proj + 4608;
   qd.ldqk = kAttnProjN;
   qd.q_norm_w = Ly.iq_norm;
   qd.k_norm_w = Ly.ik_norm;
@@ -673,11 +736,11 @@ void Qwen4::sub_attention(Rank* R, int l, int M, const int32_t* pos) {
   AttnPrepDesc pd;
   pd.M = M;
   pd.pos = pos;
-  pd.qg = R->proj;
+  pd.qg = proj;
   pd.ldqg = kAttnProjN;
-  pd.k = R->proj + 4096;
+  pd.k = proj + 4096;
   pd.ldk = kAttnProjN;
-  pd.v = R->proj + 4352;
+  pd.v = proj + 4352;
   pd.ldv = kAttnProjN;
   pd.q_norm_w = Ly.q_norm;
   pd.k_norm_w = Ly.k_norm;
@@ -686,17 +749,18 @@ void Qwen4::sub_attention(Rank* R, int l, int M, const int32_t* pos) {
   pd.k_cache = Ly.kc;
   pd.v_cache = Ly.vc;
   MK("attn_prep", attn_prep(q, pd));
+  if (!core) return;
   AttnSelection sel{R->sel_blocks, R->sel_count, kQsaTopBlocks};
   AttnDesc ad;
   ad.M = M;
   ad.pos = pos;
   ad.q = R->qrope;
-  ad.gate = R->proj + 256;
+  ad.gate = proj + 256;
   ad.ldg = kAttnProjN;
   ad.k_cache = Ly.kc;
   ad.v_cache = Ly.vc;
   ad.sel = &sel;
-  ad.out = R->core;
+  ad.out = core;
   ad.parts = kAttnParts;
   ad.scratch = R->attn_scr;
   ad.counters = R->attn_ctr;
@@ -1165,6 +1229,199 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
     submit_mtp(M, 2 * D::kLayers + 1, kMtpMain);
   }
   for (auto& R : ranks_) MK("end_step", ar_->end_step(R->r));
+}
+
+// ---- prefill -------------------------------------------------------------------------------------
+
+void Qwen4::prefill(const int32_t* tokens, int n, int32_t next) {
+  if (n < 1) return;
+  if (pos_ + n > opt_.capacity) throw std::runtime_error("Qwen4::prefill: sequence exceeds capacity");
+  if (route_) throw std::runtime_error("Qwen4::prefill: route overrides are for step() only");
+  const int C = opt_.prefill_chunk;
+  for (int i = 0; i < n; i += C) {
+    const int c = std::min(C, n - i);
+    prefill_chunk(tokens + i, c, i + c < n ? tokens[i + c] : next);
+  }
+}
+
+// All-reduce of n elements of this rank's partial into pf.y (bf16). The sites are reused around a
+// ring with a new tag per call (end_step): a rank starts a site's next use only after the call before
+// it, which waited for the peer's flag of that call, so the peer had finished reading this site's
+// data (in-order queues).
+sycl::event Qwen4::pf_allreduce(Rank* R, const void* in, bool bf16_in, int n) {
+  const int r = R->r;
+  const int site = par_calls_[r]++ % kPfSites;
+  sycl::event e = bf16_in ? par_->run_bf16in(r, site, static_cast<const uint16_t*>(in), nullptr, R->pf.y, n)
+                          : par_->run(r, site, static_cast<const float*>(in), nullptr, R->pf.y, n);
+  par_->end_step(r);
+  return e;
+}
+
+// Attention of layer l (D::kLayers: the MTP layer) for a chunk's n rows of pf.mixed: one GEMM for the
+// projections, then QSA, prep and (with core) attention on 8-row slices in position order, each slice
+// seeing the cache rows the slices before it wrote.
+void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
+  auto& q = *R->q;
+  auto& P = R->pf;
+  MK("proj_in.attn", linear(q, R->layer_at(l).in, n, P.mixed, D::kHidden, P.proj, kAttnProjN, LinOut::Bf16, P.ls));
+  for (int m0 = 0; m0 < n; m0 += D::kMaxM)
+    attn_rows(R, l, std::min(D::kMaxM, n - m0), P.pos + m0, P.proj + static_cast<size_t>(m0) * kAttnProjN,
+              core ? P.core + static_cast<size_t>(m0) * D::kHidden : nullptr);
+}
+
+// MoE block of layer l for a chunk (as sub_moe): router, shared expert and routing over all rows, the
+// routed experts on 8-row slices -> pf.moe_out.
+void Qwen4::pf_moe(Rank* R, int l, int n) {
+  constexpr int H = D::kHidden;
+  auto& q = *R->q;
+  auto& Ly = R->layer_at(l);
+  auto& P = R->pf;
+  MK("hc.mlp", hc_kn_mix(q, n, Ly.mlp_hc, P.hcs, P.ls, P.mixed, P.inj));
+  if (probe_ && R->r == 0) probe_(l, "mlp_mixed", n, H, P.mixed, q);
+  MoeGlueShape gls;
+  gls.M = n;
+  MK("moe_router", linear(q, Ly.router, n, P.mixed, H, P.glue_y, kGlueLd, LinOut::F32Round, P.ls));
+  MK("moe_shared_gu", linear(q, Ly.sgu, n, P.mixed, H, P.glue_y + 272, kGlueLd, LinOut::F32Round, P.ls));
+  MoeRouteArgs ra{P.glue_y, kGlueLd, 272, 272 + 256, 256, P.topk_w, P.topk_ids, P.glue_act, P.sgate};
+  MK("moe_route", moe_route(q, gls, ra));
+  MK("moe_shared_down", linear(q, Ly.sdown, n, P.glue_act, 256, P.shared, H, LinOut::F32, P.ls));
+  for (int m0 = 0; m0 < n; m0 += D::kMaxM) {
+    const int M = std::min(D::kMaxM, n - m0);
+    const size_t o = static_cast<size_t>(m0) * H;
+    MoeDecodeShape ms{M, H, 512, H, 256, 8};
+    MoeDecodeArgs ma{P.moe_out + o, P.mixed + o, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w + m0 * 8,
+                     P.topk_ids + m0 * 8, R->moe_ws, P.shared + o, P.sgate + m0};
+    MK("moe_decode", moe_decode(q, ms, ma));
+  }
+}
+
+void Qwen4::prefill_chunk(const int32_t* tokens, int n, int32_t next) {
+  constexpr int H = D::kHidden, S = D::kStream;
+  const int C = opt_.prefill_chunk;
+  int32_t* in = pf_in_host_;
+  for (int m = 0; m < n; ++m) {
+    in[m] = tokens[m];
+    in[C + m] = pos_ + m;
+    in[2 * C + m] = m + 1 < n ? tokens[m + 1] : next;
+  }
+  ple_gather_host(ranks_[0]->hp, ple_table_, ranks_[0]->ple.scale, ple_ctx_, tokens, n, pf_emb_host_);
+  for (auto& Rp : ranks_) {
+    Rank* R = Rp.get();
+    auto& q = *R->q;
+    auto& P = R->pf;
+    q.memcpy(P.in, in, static_cast<size_t>(3 * C) * 4);
+    q.memcpy(P.emb, pf_emb_host_, static_cast<size_t>(n) * kPleDim * 2);
+    const uint16_t* emb = R->embed;
+    const int32_t* tok = P.tok;
+    uint16_t* h = P.h;
+    MK("embed", q.parallel_for(sycl::range<2>(n, S / 8), [=](sycl::id<2> i) {
+      const int m = i[0], c = i[1] * 8;
+      const size_t src = static_cast<size_t>(tok[m]) * H + (c % H);
+      *reinterpret_cast<sycl::vec<uint16_t, 8>*>(h + static_cast<size_t>(m) * S + c) =
+          *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + src);
+    }));
+  }
+
+  for (int l = 0; l < D::kLayers; ++l) {
+    for (auto& Rp : ranks_) {
+      Rank* R = Rp.get();
+      auto& q = *R->q;
+      auto& Ly = R->layer[l];
+      auto& P = R->pf;
+      if (l == D::kPleLayer)
+        for (int m0 = 0; m0 < n; m0 += D::kMaxM) {
+          PleScratch sc = R->ple_sc;
+          sc.emb = P.emb + static_cast<size_t>(m0) * kPleDim;
+          MK("ple", ple_apply(q, std::min(D::kMaxM, n - m0), P.h + static_cast<size_t>(m0) * S, R->ple, R->ple_st, sc,
+                              false));
+        }
+      if (l == 0 || l == D::kPleLayer) MK("hc.attn", hc_kn_forward(q, n, Ly.attn_hc, P.h, P.hcs, P.ls, P.mixed, P.inj));
+      else MK("hc.attn", hc_kn_mix(q, n, Ly.attn_hc, P.hcs, P.ls, P.mixed, P.inj));
+      if (probe_ && R->r == 0) probe_(l, "attn_mixed", n, H, P.mixed, q);
+      if (D::is_attention(l)) {
+        pf_attention(R, l, n, true);
+      } else {
+        MK("proj_in.gdn", linear(q, Ly.in, n, P.mixed, H, P.proj, kGdnProjN, LinOut::Bf16, P.ls));
+        MK("proj_in.ab", linear(q, Ly.in_ab, n, P.mixed, H, P.proj + Ly.in.N, kGdnProjN, LinOut::Bf16, P.ls));
+        GdnArgs ga{};
+        ga.qkv = P.proj;
+        ga.ld_qkv = kGdnProjN;
+        ga.z = P.proj + 4096;
+        ga.ld_z = kGdnProjN;
+        ga.a = P.proj + 6144;
+        ga.ld_a = kGdnProjN;
+        ga.b = P.proj + 6160;
+        ga.ld_b = kGdnProjN;
+        ga.conv_w = Ly.conv_w;
+        ga.A_log = Ly.A_log;
+        ga.dt_bias = Ly.dt_bias;
+        ga.norm_w = Ly.gnorm;
+        ga.conv_state = Ly.conv_state;
+        ga.state = Ly.state;
+        ga.out = P.core;
+        ga.ld_out = H;
+        ga.workspace = P.gdn_ws;
+        MK("gdn", gdn_forward(q, GdnShape{n}, ga));
+      }
+      MK("proj_out", linear(q, Ly.out, n, P.core, H, P.part, H, LinOut::F32, P.ls));
+      MK("allreduce", pf_allreduce(R, P.part, false, n * H));
+      MK("hc_combine", hc_combine_norm(q, n, P.h, P.y, P.inj, P.h, Ly.mlp_hc.norm_w, P.hcs.normed));
+    }
+    if (probe_) probe_(l, "mixer_out", n, H, ranks_[0]->pf.y, *ranks_[0]->q);
+    for (auto& Rp : ranks_) {
+      Rank* R = Rp.get();
+      auto& q = *R->q;
+      auto& P = R->pf;
+      pf_moe(R, l, n);
+      MK("allreduce", pf_allreduce(R, P.moe_out, true, n * H));
+      if (l + 1 == D::kPleLayer) {
+        MK("hc_combine", hc_combine(q, n, P.h, P.y, P.inj, P.h));
+      } else {
+        const uint16_t* nw = l + 1 < D::kLayers ? R->layer[l + 1].attn_hc.norm_w : R->final_hc.norm_w;
+        MK("hc_combine", hc_combine_norm(q, n, P.h, P.y, P.inj, P.h, nw, P.hcs.normed));
+      }
+    }
+    if (probe_) probe_(l, "moe_out", n, H, ranks_[0]->pf.y, *ranks_[0]->q);
+    if (hook_) hook_(l, n, ranks_[0]->pf.h, *ranks_[0]->q);
+  }
+
+  // MTP layer: only its cache writes matter for the prompt (indexer keys, pooled blocks, KV), so it
+  // stops after attention prep. Row m joins the final stream at position p with the token at p + 1.
+  if (mtp_) {
+    for (auto& Rp : ranks_) {
+      Rank* R = Rp.get();
+      auto& q = *R->q;
+      auto& P = R->pf;
+      const uint16_t* emb = R->embed;
+      const int32_t* tok = P.next;
+      uint16_t *e = P.core, *e2 = P.y, *hn = P.hcs.u, *h = P.h;
+      MK("mtp.embed", q.parallel_for(sycl::range<2>(n, H / 8), [=](sycl::id<2> i) {
+        const int m = i[0], c = i[1] * 8;
+        *reinterpret_cast<sycl::vec<uint16_t, 8>*>(e + static_cast<size_t>(m) * H + c) =
+            *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + static_cast<size_t>(tok[m]) * H + c);
+      }));
+      RmsNormDesc ne;
+      ne.rows = n, ne.n = H, ne.group = H, ne.x = e, ne.ldx = H, ne.out = e, ne.ldo = H, ne.w = R->mtp_norm_emb,
+      ne.w_len = H, ne.eps = 1e-6f;
+      MK("mtp.norm", rmsnorm(q, ne));
+      RmsNormDesc nh;
+      nh.rows = n, nh.n = S, nh.group = S, nh.x = h, nh.ldx = S, nh.out = hn, nh.ldo = S, nh.w = R->mtp_norm_hid,
+      nh.w_len = S, nh.eps = 1e-6f;
+      MK("mtp.norm", rmsnorm(q, nh));
+      MK("mtp.fc", linear(q, R->fc_emb, n, e, H, e2, H, LinOut::Bf16, P.ls));
+      MK("mtp.fc", linear(q, R->fc_hid, 4 * n, hn, H, h, H, LinOut::Bf16, P.ls));  // [n][4][2048] rows
+      MK("mtp.join", q.parallel_for(sycl::range<2>(n, S), [=](sycl::id<2> i) {
+        const int m = i[0], c = i[1];
+        const size_t o = static_cast<size_t>(m) * S + c;
+        h[o] = dev::float_to_bf16(dev::bf16_to_float(e2[static_cast<size_t>(m) * H + c % H]) + dev::bf16_to_float(h[o]));
+      }));
+      MK("hc.attn", hc_kn_forward(q, n, R->mtp.attn_hc, P.h, P.hcs, P.ls, P.mixed, P.inj));
+      pf_attention(R, D::kLayers, n, false);
+    }
+  }
+  for (auto& q : cl_.q) q.wait();
+  par_->check();
+  pos_ += n;
 }
 #undef MK
 

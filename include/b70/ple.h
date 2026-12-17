@@ -48,7 +48,7 @@ PleHashParams ple_hash_params(int64_t vocab_size, int64_t ngram_vocab_size_base,
 void ple_ngram_ids_host(const PleHashParams& p, const int32_t ctx[2], const int32_t* tokens, int M, int64_t* ids);
 
 // Host-side hash + gather (the table stays in ordinary host memory, never mapped into the GPU):
-// n-gram ids of tokens [M] after the context ctx, rows dequantised exactly as ple_forward's gather
+// n-gram ids of tokens [M] (any M) after the context ctx, rows dequantised exactly as ple_forward's gather
 // (bf16(e4m3 * scale)) into emb [M][2048]; ctx advances to the last two of [ctx | tokens]. Upload
 // emb to PleScratch::emb and run ple_apply.
 void ple_gather_host(const PleHashParams& p, const uint8_t* table, float scale, int32_t ctx[2], const int32_t* tokens,

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// One decode projection y[M, N] = x[M, K] (bf16) @ W[K, N] for a KN weight as the pack stores it:
-// FP8 e4m3 with a per-output-column fp32 scale (the dense-FP8 pack) runs on gemv_small, BF16 on
-// gemv_kn. Both are deterministic and graph-safe; the tile configuration comes from each kernel's
-// tuned choose() and is resolved once per M when the Linear is described.
+// One projection y[M, N] = x[M, K] (bf16) @ W[K, N] for a KN weight as the pack stores it: FP8 e4m3
+// with a per-output-column fp32 scale (the dense-FP8 pack) or BF16.
+//   M = 1..8 (decode): gemv_small (FP8) or gemv_kn (BF16), tile configuration from each kernel's
+//     tuned choose(), resolved once per M when the Linear is described;
+//   M > 8 (prefill): the DPAS GEMM (gemm.h) when the shape and pointers allow it and the scratch
+//     has a GEMM workspace, else the decode kernels on 8-row slices (e.g. N = 4).
+// All paths are deterministic and graph-safe.
 //
 // Core-layer contract: raw device pointers and a sycl::queue; no allocation inside.
 #pragma once
@@ -34,6 +37,8 @@ struct LinScratch {
   size_t part_floats = 0;
   uint32_t* counters = nullptr;  // zeroed once
   size_t counter_words = 0;
+  void* gemm_ws = nullptr;       // M > 8 only: gemm::workspace_bytes(M, K) for the largest call
+  size_t gemm_ws_bytes = 0;
 };
 
 // Resolves the configurations and checks every M; returns "" or the reason it is unsupported.

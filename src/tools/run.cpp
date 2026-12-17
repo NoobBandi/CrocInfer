@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -108,7 +109,7 @@ void hf_route(const float* logits, int32_t* ids, float* w) {
   }
 }
 
-int run_oracle(model::Qwen4& eng, const std::string& dir) {
+int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
   if (std::getenv("B70_HF_ROUTE")) {
     std::printf("(router ties broken like the HF CPU reference: B70_HF_ROUTE)\n");
     eng.set_route_override([](int, int M, const float* lg, int32_t* ids, float* w) {
@@ -138,6 +139,7 @@ int run_oracle(model::Qwen4& eng, const std::string& dir) {
     std::vector<uint16_t> got(static_cast<size_t>(M) * D::kStream);
     q.memcpy(got.data(), h, got.size() * 2).wait();
     err[l].add(got.data(), want[l].as<uint16_t>() + static_cast<size_t>(row0) * D::kStream, got.size());
+    if (use_prefill && l == D::kLayers - 1) row0 += M;  // prefill: chunks of any size, then the last row
   });
   const char* pnames[4] = {"attn_mixed", "mixer_out", "mlp_mixed", "moe_out"};
   const char* dnames[4] = {"attn_hc.mixed_input", "mixer_out", "mlp_hc.mixed_input", "moe.out"};
@@ -179,12 +181,21 @@ int run_oracle(model::Qwen4& eng, const std::string& dir) {
   eng.reset();
   int32_t out[8];
   auto t0 = std::chrono::steady_clock::now();
-  for (row0 = 0; row0 < T; row0 += 8) {
-    const int M = std::min(8, T - row0);
-    eng.step(input.data() + row0, M, greedy, out);
+  if (use_prefill) {
+    // prefill() over all but the last token, then the last one through step() (as the server does)
+    row0 = 0;
+    eng.prefill(input.data(), T - 1, input[T - 1]);
+    eng.step(&input[T - 1], 1, greedy, out);
+    out[(T - 1) % 8] = out[0];
+  } else {
+    for (row0 = 0; row0 < T; row0 += 8) {
+      const int M = std::min(8, T - row0);
+      eng.step(input.data() + row0, M, greedy, out);
+    }
   }
   const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("prefill %d tokens in %.3f s (eager, with per-layer checks)\n", T, pre_s);
+  std::printf("prefill %d tokens in %.3f s (%s, with per-layer checks)\n", T, pre_s,
+              use_prefill ? "prefill() + one step" : "eager 8-row steps");
   std::printf("layer  stream rel_rms (max_abs)   attn_mixed  mixer_out  mlp_mixed  moe_out   (rel_rms vs oracle)\n");
   for (int l = 0; l < D::kLayers; ++l) {
     std::printf("  L%02d  %.2e (%.4g)  ", l, err[l].rel(), err[l].maxabs);
@@ -229,8 +240,16 @@ int run_oracle(model::Qwen4& eng, const std::string& dir) {
 
   // ---- 3. free-running greedy ----
   eng.reset();
-  for (int r0 = 0; r0 < T; r0 += 8) eng.step(input.data() + r0, std::min(8, T - r0), greedy, out);
-  int tok = out[(T - 1) % 8], same = 0;
+  int tok;
+  if (use_prefill) {
+    eng.prefill(input.data(), T - 1, input[T - 1]);
+    eng.step(&input[T - 1], 1, greedy, out);
+    tok = out[0];
+  } else {
+    for (int r0 = 0; r0 < T; r0 += 8) eng.step(input.data() + r0, std::min(8, T - r0), greedy, out);
+    tok = out[(T - 1) % 8];
+  }
+  int same = 0;
   t0 = std::chrono::steady_clock::now();
   int steps = 0;
   for (int s = 0; s < static_cast<int>(gen.size()); ++s) {
@@ -245,6 +264,155 @@ int run_oracle(model::Qwen4& eng, const std::string& dir) {
   std::printf("free-running greedy: first %d of %zu tokens identical to the oracle (%.1f tok/s eager)\n", same,
               gen.size(), steps / std::max(dec_s, 1e-9));
   return fails;
+}
+
+// prefill() against the 8-row step path on one long prompt (text from `file`, cut to n tokens, then a
+// question): timing of both, the final-layer stream of every prompt row, the next-token candidates,
+// a greedy continuation, and speculative decoding after each (its drafts read the MTP caches the
+// prefill wrote). With profile (a profiling cluster) also the device time of one prefill() by section.
+int run_prefill_check(model::Qwen4& eng, const std::string& model_dir, int n, const std::string& file, int gen_n,
+                      bool profile) {
+  constexpr int S = D::kStream;
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  const std::string text = oracle::slurp(file);
+  std::vector<int32_t> body;
+  while (static_cast<int>(body.size()) < n) {
+    const auto t = tk.encode(text, false);
+    body.insert(body.end(), t.begin(), t.end());
+  }
+  body.resize(n);
+  tok::ChatMessage msg;
+  msg.role = "user";
+  msg.content = {tk.decode(body) + "\n\nSummarize the text above in three sentences."};
+  tok::ChatOptions copt;
+  copt.reasoning_effort = "off";
+  const auto ids = tok::render_chat_tokens(tk, {msg}, copt);
+  const int P = static_cast<int>(ids.size());
+  std::printf("prompt %d tokens (%s)\n", P, file.c_str());
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  eng.set_mtp(true);
+  int32_t out[8];
+  // the server's two ways to run all but the last token
+  int step_rows = 8;
+  auto steps = [&] {
+    for (int r0 = 0; r0 < P - 1; r0 += step_rows) eng.step(ids.data() + r0, std::min(step_rows, P - 1 - r0), greedy, out);
+  };
+  auto pre = [&] { eng.prefill(ids.data(), P - 1, ids[P - 1]); };
+  auto timed = [&](const std::function<void()>& f) {
+    eng.reset();
+    const auto t0 = std::chrono::steady_clock::now();
+    f();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+  timed(pre);  // warm-up
+  const double ts = timed(steps), tp = timed(pre);
+  std::printf("time: 8-row steps %.3f s (%.0f tok/s), prefill() %.3f s (%.0f tok/s), %.1fx\n", ts, (P - 1) / ts, tp,
+              (P - 1) / tp, ts / tp);
+
+  // final-layer streams of every prompt row, the first token's candidates and a greedy continuation
+  struct Run {
+    std::vector<uint16_t> fin;
+    std::vector<uint32_t> rec[2];
+    std::vector<int32_t> gen;
+  } run[3];
+  // 0: 8-row steps, 1: prefill(), 2: 4-row steps (the noise between two step shapes, for scale)
+  for (int k = 0; k < 3; ++k) {
+    auto& R = run[k];
+    step_rows = k == 2 ? 4 : 8;
+    R.fin.assign(static_cast<size_t>(P) * S, 0);
+    int row0 = 0;
+    eng.set_layer_hook([&](int l, int M, const uint16_t* h, sycl::queue& q) {
+      if (l != D::kLayers - 1 || row0 >= P) return;
+      q.memcpy(R.fin.data() + static_cast<size_t>(row0) * S, h, static_cast<size_t>(M) * S * 2).wait();
+      row0 += M;
+    });
+    eng.reset();
+    k == 1 ? pre() : steps();
+    eng.step(&ids[P - 1], 1, greedy, out);
+    for (int r = 0; r < 2; ++r) R.rec[r].assign(eng.records(r), eng.records(r) + kLmRecordWords);
+    eng.set_layer_hook(nullptr);
+    R.gen.push_back(out[0]);
+    for (int g = 1; g < gen_n; ++g) {
+      eng.step(&R.gen.back(), 1, greedy, out);
+      R.gen.push_back(out[0]);
+    }
+  }
+  // final-layer streams against the 8-row steps, overall and per block of 256 positions
+  for (int k : {1, 2}) {
+    Err all, last;
+    std::vector<Err> blk((P + 255) / 256);
+    std::vector<std::pair<double, int>> worst;
+    for (int i = 0; i < P; ++i) {
+      const size_t o = static_cast<size_t>(i) * S;
+      Err row;
+      row.add(run[k].fin.data() + o, run[0].fin.data() + o, S);
+      all.add(run[k].fin.data() + o, run[0].fin.data() + o, S);
+      blk[i / 256].add(run[k].fin.data() + o, run[0].fin.data() + o, S);
+      if (i == P - 1) last = row;
+      worst.emplace_back(row.rel(), i);
+    }
+    std::sort(worst.rbegin(), worst.rend());
+    std::printf("final-layer stream, %s vs 8-row steps: rel_rms %.2e (max abs %.4g) over %d rows; last row %.2e\n",
+                k == 1 ? "prefill()" : "4-row steps", all.rel(), all.maxabs, P, last.rel());
+    std::printf("  per 256 positions:");
+    for (auto& b : blk) std::printf(" %.2e", b.rel());
+    std::printf("\n  worst rows:");
+    for (int i = 0; i < 6 && i < P; ++i) std::printf(" %d (%.2e)", worst[i].second, worst[i].first);
+    std::printf("\n");
+  }
+  {
+    RecView a0{run[0].rec[0].data()}, a1{run[0].rec[1].data()}, b0{run[1].rec[0].data()}, b1{run[1].rec[1].data()};
+    auto top = [](RecView x, RecView y, int32_t* id) {
+      const bool second = y.value(0) > x.value(0);
+      *id = second ? y.id(0) : x.id(0);
+      return second ? y.value(0) : x.value(0);
+    };
+    int32_t ia, ib;
+    const float va = top(a0, a1, &ia), vb = top(b0, b1, &ib);
+    std::printf("next token: steps %d (logit %.4f), prefill %d (logit %.4f)  %s\n", ia, va, ib, vb,
+                ia == ib ? "same" : "DIFFERENT");
+  }
+  int same = 0, same4 = 0;
+  while (same < gen_n && run[0].gen[same] == run[1].gen[same]) ++same;
+  while (same4 < gen_n && run[0].gen[same4] == run[2].gen[same4]) ++same4;
+  std::printf("greedy continuation: prefill() first %d of %d tokens as the 8-row steps (4-row steps: %d)\n", same,
+              gen_n, same4);
+  std::printf("  steps  : %s\n", tk.decode(std::vector<int32_t>(run[0].gen.begin(), run[0].gen.begin() + std::min(gen_n, 48))).c_str());
+  if (same < gen_n)
+    std::printf("  prefill: %s\n", tk.decode(std::vector<int32_t>(run[1].gen.begin(), run[1].gen.begin() + std::min(gen_n, 48))).c_str());
+
+  // speculative decoding right after each (MTP caches of the prompt)
+  model::Qwen4::SpecConfig sc;
+  for (int k = 0; k < 2; ++k) {
+    eng.reset();
+    k == 0 ? steps() : pre();
+    eng.step(&ids[P - 1], 1, greedy, out);
+    std::vector<int32_t> g{out[0]};
+    const auto st = eng.spec_generate(out[0], 255, sc, g, &greedy);
+    std::printf("spec after %-7s: %.2f tokens/cycle, drafts %d accepted %d (%.3f)\n", k == 0 ? "steps" : "prefill",
+                255.0 / st.cycles, st.drafted, st.accepted, st.drafted ? double(st.accepted) / st.drafted : 0.0);
+  }
+  if (profile) {
+    eng.reset();
+    eng.set_profile(true);
+    eng.take_profile(0), eng.take_profile(1);
+    pre();
+    eng.set_profile(false);
+    for (int r = 0; r < 2; ++r) {
+      std::map<std::string, std::pair<double, int>> agg;
+      double total = 0;
+      for (auto& [k, v] : eng.take_profile(r)) agg[k].first += v, agg[k].second++, total += v;
+      std::vector<std::pair<double, std::string>> rows;
+      for (auto& [k, v] : agg) rows.emplace_back(v.first, k);
+      std::sort(rows.rbegin(), rows.rend());
+      std::printf("rank %d: prefill device time %.1f ms (%.0f tok/s)\n", r, total, (P - 1) / total * 1e3);
+      for (auto& [t, k] : rows)
+        std::printf("  %-16s %8.2f ms  %5.1f%%  (%d calls, %.1f us each)\n", k.c_str(), t, 100 * t / total,
+                    agg[k].second, 1000 * t / agg[k].second);
+    }
+  }
+  return same == gen_n ? 0 : 1;
 }
 
 // Teacher-forced NLL of a plain text (no chat template), like qwen4-xpu/ppl_check.py with vLLM
@@ -507,19 +675,25 @@ int main(int argc, char** argv) {
   }
   try {
     const int prof_n = std::stoi(arg(argc, argv, "--profile", "0"));
-    rt::Cluster cl(2, prof_n > 0);
+    const bool pf_prof = arg(argc, argv, "--prefill-profile", "0") != "0";
+    rt::Cluster cl(2, prof_n > 0 || pf_prof);
     model::Qwen4Options opt;
     opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
+    opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
     model::Qwen4 eng(cl, packs, opt);
     std::printf("loaded in %.1f s\n", eng.load_seconds());
     eng.set_use_graphs(arg(argc, argv, "--graphs", "1") != "0");
     const std::string odir = arg(argc, argv, "--oracle");
     if (!odir.empty()) {
-      const int f = run_oracle(eng, odir);
+      const int f = run_oracle(eng, odir, arg(argc, argv, "--prefill", "0") != "0");
       std::printf(f ? "ORACLE CHECK: FAILED\n" : "ORACLE CHECK: passed\n");
       return f ? 1 : 0;
     }
     if (prof_n > 0) return run_profile(eng, prof_n);
+    const int pf_n = std::stoi(arg(argc, argv, "--prefill-check", "0"));
+    if (pf_n > 0)
+      return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "docs/ROADMAP.md"),
+                               std::stoi(arg(argc, argv, "--gen", "64")), pf_prof);
     const int dec_n = std::stoi(arg(argc, argv, "--decode-bench", "0"));
     if (dec_n > 0) return run_decode_bench(eng, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));
     const int spec_n = std::stoi(arg(argc, argv, "--spec-bench", "0"));

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Qwen4-35B-A3B (Qwen4Exp text model) forward on two B70s, tensor parallel 2, one process.
 //
-// One call runs M = 1..8 consecutive tokens of one sequence through all 40 layers on both ranks and
-// returns the greedy (or sampled) next token for every row. Prefill is a sequence of such calls.
+// One step() runs M = 1..8 consecutive tokens of one sequence through all 40 layers on both ranks and
+// returns the greedy (or sampled) next token for every row. prefill() runs a prompt in chunks of
+// hundreds of rows (GEMMs, the chunked GDN kernel) and fills the same caches and states without
+// sampling.
 //
 // Per layer and rank (see docs/ROADMAP.md for the split):
 //   [layer 1 only] PLE: h += ple(h, tokens)                                   replicated
@@ -50,6 +52,7 @@ struct Qwen4Dims {
 
 struct Qwen4Options {
   int capacity = 8192;      // max sequence length (KV / indexer caches)
+  int prefill_chunk = 1024; // rows per prefill() pass (buffers scale with it: ~0.2 MB per row and card)
   bool profile = false;
 };
 
@@ -81,6 +84,15 @@ class Qwen4 {
   // out_tokens[M]: the selected next token after each row. When out_top is non-null it receives
   // each row's merged greedy candidates (rank records), for checks.
   void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out_tokens);
+
+  // Runs tokens[0..n) at positions position() .. position()+n-1 through every layer (and the MTP
+  // layer's cache writes when set_mtp(true)), leaving every cache and state as the same tokens
+  // through step() would, up to rounding, and advances position(). Chunks of
+  // Qwen4Options::prefill_chunk rows; projections on the DPAS GEMM, GDN on the chunked kernel,
+  // attention, QSA, PLE and the routed experts on 8-row slices in order. No logits: step() the next
+  // token for its distribution. `next` is the token after tokens[n-1] (the MTP layer pairs every
+  // row with the token that follows it). Hooks and probes see each chunk's rows; eager only.
+  void prefill(const int32_t* tokens, int n, int32_t next);
 
   // Run the MTP layer after every step() (teacher-forced on the step's rows), so its caches cover
   // the prompt and spec_generate() can start drafting right after the prefill.
@@ -207,9 +219,19 @@ class Qwen4 {
   void read_draft(int row, int32_t* draft, float* prob) const;
   std::unique_ptr<StepGraph> draft_graph_;
   void sub_attention(Rank* R, int l, int M, const int32_t* pos);
+  void attn_rows(Rank* R, int l, int M, const int32_t* pos, const uint16_t* proj, uint16_t* core);
   void sub_moe(Rank* R, int l, int M);
   void sub_head(int M, const LmSampleParams& sp, int site, bool score, bool draft);
   void submit_mtp(int M, int site, int src_kind);
+  // prefill: a chunk-sized all-reduce whose sites are used in a ring (end_step after every call)
+  std::unique_ptr<rt::AllReduce> par_;
+  int par_calls_[2] = {0, 0};
+  int32_t* pf_in_host_ = nullptr;     // host USM [tokens C | positions C | next tokens C]
+  uint16_t* pf_emb_host_ = nullptr;   // host USM PLE emb [C][2048]
+  void prefill_chunk(const int32_t* tokens, int n, int32_t next);
+  sycl::event pf_allreduce(Rank* R, const void* in, bool bf16_in, int n);
+  void pf_attention(Rank* R, int l, int n, bool core);
+  void pf_moe(Rank* R, int l, int n);
 };
 
 }  // namespace b70::model
