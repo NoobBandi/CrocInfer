@@ -19,6 +19,7 @@
 #include "b70/hyper_connection.h"
 #include "b70/moe_decode.h"
 #include "b70/moe_glue.h"
+#include "b70/moe_prefill.h"
 #include "b70/ple.h"
 #include "b70/qsa.h"
 #include "b70/rmsnorm.h"
@@ -253,7 +254,7 @@ struct Qwen4::Rank {
     int32_t* topk_ids = nullptr;
     HcKnScratch hcs;
     LinScratch ls;  // the step's split-K scratch plus a GEMM workspace
-    void* gdn_ws = nullptr;
+    void *gdn_ws = nullptr, *moe_ws = nullptr;
   } pf;
 
   ~Rank() {
@@ -516,6 +517,9 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       P.topk_ids = R->dev<int32_t>(C * 8);
       P.shared = R->dev<float>(C * D::kHidden);
       P.moe_out = R->dev<uint16_t>(C * D::kHidden);
+      const MoeDecodeShape ms{static_cast<int>(C), D::kHidden, 512, D::kHidden, 256, 8};
+      if (const std::string e = moe_prefill_check(ms); !e.empty()) throw std::runtime_error("Qwen4: moe_prefill: " + e);
+      P.moe_ws = R->dev<uint8_t>(moe_prefill_workspace_bytes(ms));
     }
     q.wait();
     ranks_.push_back(std::move(R));
@@ -1269,8 +1273,8 @@ void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
               core ? P.core + static_cast<size_t>(m0) * D::kHidden : nullptr);
 }
 
-// MoE block of layer l for a chunk (as sub_moe): router, shared expert and routing over all rows, the
-// routed experts on 8-row slices -> pf.moe_out.
+// MoE block of layer l for a chunk (as sub_moe): router, shared expert and routing over all rows, then
+// the routed experts grouped by expert (moe_prefill) -> pf.moe_out.
 void Qwen4::pf_moe(Rank* R, int l, int n) {
   constexpr int H = D::kHidden;
   auto& q = *R->q;
@@ -1285,14 +1289,10 @@ void Qwen4::pf_moe(Rank* R, int l, int n) {
   MoeRouteArgs ra{P.glue_y, kGlueLd, 272, 272 + 256, 256, P.topk_w, P.topk_ids, P.glue_act, P.sgate};
   MK("moe_route", moe_route(q, gls, ra));
   MK("moe_shared_down", linear(q, Ly.sdown, n, P.glue_act, 256, P.shared, H, LinOut::F32, P.ls));
-  for (int m0 = 0; m0 < n; m0 += D::kMaxM) {
-    const int M = std::min(D::kMaxM, n - m0);
-    const size_t o = static_cast<size_t>(m0) * H;
-    MoeDecodeShape ms{M, H, 512, H, 256, 8};
-    MoeDecodeArgs ma{P.moe_out + o, P.mixed + o, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w + m0 * 8,
-                     P.topk_ids + m0 * 8, R->moe_ws, P.shared + o, P.sgate + m0};
-    MK("moe_decode", moe_decode(q, ms, ma));
-  }
+  const MoeDecodeShape ms{n, H, 512, H, 256, 8};
+  MoeDecodeArgs ma{P.moe_out, P.mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w, P.topk_ids,
+                   static_cast<float*>(P.moe_ws), P.shared, P.sgate};
+  MK("moe_prefill", moe_prefill(q, ms, ma, H));
 }
 
 void Qwen4::prefill_chunk(const int32_t* tokens, int n, int32_t next) {

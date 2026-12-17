@@ -52,7 +52,7 @@ struct Qwen4Dims {
 
 struct Qwen4Options {
   int capacity = 8192;      // max sequence length (KV / indexer caches)
-  int prefill_chunk = 1024; // rows per prefill() pass (buffers scale with it: ~0.2 MB per row and card)
+  int prefill_chunk = 1024; // rows per prefill() pass (buffers scale with it: ~0.3 MB per row and card)
   bool profile = false;
 };
 
@@ -88,8 +88,8 @@ class Qwen4 {
   // Runs tokens[0..n) at positions position() .. position()+n-1 through every layer (and the MTP
   // layer's cache writes when set_mtp(true)), leaving every cache and state as the same tokens
   // through step() would, up to rounding, and advances position(). Chunks of
-  // Qwen4Options::prefill_chunk rows; projections on the DPAS GEMM, GDN on the chunked kernel,
-  // attention, QSA, PLE and the routed experts on 8-row slices in order. No logits: step() the next
+  // Qwen4Options::prefill_chunk rows; projections on the DPAS GEMM, the routed experts grouped by
+  // expert (moe_prefill), GDN on the chunked kernel, attention, QSA and PLE on 8-row slices in order. No logits: step() the next
   // token for its distribution. `next` is the token after tokens[n-1] (the MTP layer pairs every
   // row with the token that follows it). Hooks and probes see each chunk's rows; eager only.
   void prefill(const int32_t* tokens, int n, int32_t next);
