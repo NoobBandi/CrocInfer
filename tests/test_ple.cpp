@@ -244,6 +244,59 @@ int main(int argc, char** argv) {
     std::printf("  %s\n", good ? "OK" : "FAIL");
     ok &= good;
   }
+  // prefill: the same sequence in two batched calls (17 + 23 tokens), state carried
+  const int PM = 1024;  // rows of the prefill buffers (timing size)
+  uint16_t* kv_kn = sycl::malloc_device<uint16_t>(static_cast<size_t>(D) * (W + D), q);
+  b70::ple_kv_kn(q, wts, kv_kn).wait();
+  b70::PleScratch psc = sc;
+  psc.emb = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * D, q);
+  psc.kv = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * (W + D), q);
+  psc.gv = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
+  psc.gvn = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
+  uint16_t* ph = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
+  {
+    q.memset(b.conv, 0, static_cast<size_t>(b70::kPleConvState) * W * 2).wait();
+    std::vector<uint16_t> emb(static_cast<size_t>(T) * D);
+    int32_t hctx[2] = {kEos, kEos};
+    b70::ple_gather_host(small, table.data(), scale, hctx, toks.data(), T, emb.data());
+    std::vector<uint16_t> got(static_cast<size_t>(T) * W);
+    std::string why;
+    int t0 = 0;
+    for (int M : {17, 23}) {
+      q.memcpy(psc.emb, emb.data() + static_cast<size_t>(t0) * D, static_cast<size_t>(M) * D * 2);
+      q.memcpy(ph, h0.data() + static_cast<size_t>(t0) * W, static_cast<size_t>(M) * W * 2).wait();
+      if (why.empty()) why = b70::ple_prefill_check(M, kv_kn, psc);
+      b70::ple_apply_prefill(q, M, ph, wts, kv_kn, st, psc).wait();
+      auto o = ref::from_dev(q, ph, static_cast<size_t>(M) * W);
+      std::copy(o.begin(), o.end(), got.begin() + static_cast<size_t>(t0) * W);
+      t0 += M;
+    }
+    ref::Err e;
+    for (size_t i = 0; i < got.size(); ++i) e.add(ref::bf(got[i]), want[i]);
+    std::printf("PLE prefill, %d tokens in calls of 17 and 23: check %s\n", T, why.empty() ? "ok" : why.c_str());
+    e.print("h + ple(h)");
+    const bool good = why.empty() && e.rel_rms() < 2e-3 && e.max_abs < 0.07;
+    std::printf("  %s\n", good ? "OK" : "FAIL");
+    ok &= good;
+  }
+  {
+    std::vector<uint16_t> rnd(static_cast<size_t>(PM) * W);
+    for (auto& x : rnd) x = ref::tobf(0.5f * std::sin(0.001f * static_cast<float>(&x - rnd.data())));
+    q.memcpy(ph, rnd.data(), rnd.size() * 2);
+    q.memcpy(psc.emb, rnd.data(), static_cast<size_t>(PM) * D * 2).wait();
+    auto tp = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
+      b70::ple_apply_prefill(q, PM, ph, wts, kv_kn, st, psc, 1e-6f, &e);
+    });
+    auto ts = ref::time_it(q, std::max(1, iters / 10), [&](std::vector<sycl::event>& e) {
+      for (int m0 = 0; m0 < PM; m0 += 8) {
+        b70::PleScratch s8 = sc;
+        b70::ple_apply(q, 8, ph + static_cast<size_t>(m0) * W, wts, st, s8, false, 1e-6f, &e);
+      }
+    });
+    std::printf("M=%d prefill: key|value GEMM %.1f + gate/norms %.1f + conv %.1f + state %.1f = %.1f us; "
+                "8-row slices %.1f us\n", PM, tp.per_kernel[0], tp.per_kernel[1], tp.per_kernel[2], tp.per_kernel[3],
+                tp.kernels_us, ts.kernels_us);
+  }
   for (int M : {1, 2, 4, 8}) {
     auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
       b70::ple_forward(q, M, b.tok, b.h, wts, small, st, sc, 1e-6f, &e);

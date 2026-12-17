@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace b70 {
@@ -94,5 +95,15 @@ sycl::event ple_forward(sycl::queue& q, int M, const int32_t* tokens, uint16_t* 
 // gather + ple_apply). commit_ctx copies s.ctx_next (written by the hash) into st.ctx at the end.
 sycl::event ple_apply(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, PleState& st, PleScratch& s,
                       bool commit_ctx, float eps = 1e-6f, std::vector<sycl::event>* ev = nullptr);
+
+// Prefill: ple_apply for M > 9 tokens at once, with emb / kv / gv / gvn of s sized for M rows. The
+// key | value projections run as one bf16 DPAS GEMM on kv_kn [2048][8192 + 2048], a KN copy of
+// key_proj | value_proj that ple_kv_kn writes once; the gate is ple_apply's; the conv runs on every
+// token in parallel (same sums, same order). The device context (st.ctx) is not touched.
+sycl::event ple_kv_kn(sycl::queue& q, const PleWeights& w, uint16_t* kv_kn);
+std::string ple_prefill_check(int M, const uint16_t* kv_kn, const PleScratch& s);  // "" or the reason
+sycl::event ple_apply_prefill(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, const uint16_t* kv_kn,
+                              PleState& st, const PleScratch& s, float eps = 1e-6f,
+                              std::vector<sycl::event>* ev = nullptr);
 
 }  // namespace b70

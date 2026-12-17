@@ -5,7 +5,8 @@
 // head and reads 16 bytes of the FP8 row straight from host USM), row_gemv for key | value in one
 // launch, ple_gate (one 1024-lane work-group per token: the three grouped norms and the gate, SLM
 // segmented sums), ple_conv (8 channels per lane, all M tokens, then the new conv state and the
-// n-gram context).
+// n-gram context). Prefill (ple_apply_prefill): key | value on the bf16 DPAS GEMM, the same gate
+// kernel, the conv with one work-item per (token, 8 channels) and a separate state write.
 #include "b70/ple.h"
 
 #include <array>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <limits>
 
+#include "b70/gemm.h"
 #include "b70/gemv_bf16.h"
 #include "dev_util.h"
 
@@ -48,6 +50,68 @@ inline uint64_t ngram_mix(const int64_t* sh, const uint64_t* mult, int order) {
   uint64_t x = static_cast<uint64_t>(sh[0]) * mult[0];
   for (int s = 1; s < order; ++s) x ^= static_cast<uint64_t>(sh[s]) * mult[s];
   return x;
+}
+
+// Norms + gate: one 1024-lane work-group per token, 8 elements per lane, 256 lanes per stream;
+// kv [M][8192 + 2048] key | value in, gv / gvn [M][8192] out.
+sycl::event submit_gate(sycl::queue& q, int M, const uint16_t* kv, const uint16_t* h, const PleWeights& w,
+                        uint16_t* gv, uint16_t* gvn, float eps) {
+  const uint16_t* nk = w.norm_key;
+  const uint16_t* nq = w.norm_query;
+  const uint16_t* nc = w.norm_conv;
+  const uint16_t* hin = h;
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<float, 1> slm(sycl::range<1>(1024), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * 1024, 1024),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                      const int m = static_cast<int>(it.get_group(0));
+                      const int lid = static_cast<int>(it.get_local_id(0));
+                      const int c = lid * 8;            // channel in [0, 8192)
+                      const int j0 = c % kPleDim;       // position inside the stream
+                      float kx[8], hx[8], wk[8], wq[8], wc[8], vv[8];
+                      dev::unpack8(dev::ld16(kv + static_cast<size_t>(m) * kKv + c), kx);
+                      dev::unpack8(dev::ld16(hin + static_cast<size_t>(m) * kW + c), hx);
+                      dev::unpack8(dev::ld16(kv + static_cast<size_t>(m) * kKv + kW + j0), vv);
+                      dev::unpack8(dev::ld16(nk + c), wk);
+                      dev::unpack8(dev::ld16(nq + c), wq);
+                      dev::unpack8(dev::ld16(nc + c), wc);
+                      float sk = 0.f, sq = 0.f;
+#pragma unroll
+                      for (int j = 0; j < 8; ++j) {
+                        sk += kx[j] * kx[j];
+                        sq += hx[j] * hx[j];
+                      }
+                      sk = dev::seg_sum(it, &slm[0], sk, 256);
+                      sq = dev::seg_sum(it, &slm[0], sq, 256);
+                      const float rk = sycl::rsqrt(sk * (1.0f / kPleDim) + eps);
+                      const float rq = sycl::rsqrt(sq * (1.0f / kPleDim) + eps);
+                      float dot = 0.f;
+#pragma unroll
+                      for (int j = 0; j < 8; ++j) {
+                        const float kn = dev::rbf((kx[j] * rk) * (1.0f + wk[j]));
+                        const float qn = dev::rbf((hx[j] * rq) * (1.0f + wq[j]));
+                        dot += dev::rbf(kn * qn);
+                      }
+                      dot = dev::seg_sum(it, &slm[0], dot, 256);
+                      float g = dev::rbf(dev::rbf(dot) / 45.254833995939045f);  // sqrt(2048)
+                      const float ga = dev::rbf(sycl::sqrt(sycl::fmax(sycl::fabs(g), 9.98377799987793e-07f)));
+                      g = g > 0.f ? ga : (g < 0.f ? -ga : 0.f);
+                      const float sg = dev::rbf(dev::sigmoidf(g));
+                      float o[8];
+                      float sc = 0.f;
+#pragma unroll
+                      for (int j = 0; j < 8; ++j) {
+                        o[j] = dev::rbf(sg * vv[j]);
+                        sc += o[j] * o[j];
+                      }
+                      dev::st16(gv + static_cast<size_t>(m) * kW + c, dev::pack8(o));
+                      sc = dev::seg_sum(it, &slm[0], sc, 256);
+                      const float rc = sycl::rsqrt(sc * (1.0f / kPleDim) + eps);
+#pragma unroll
+                      for (int j = 0; j < 8; ++j) o[j] = (o[j] * rc) * (1.0f + wc[j]);
+                      dev::st16(gvn + static_cast<size_t>(m) * kW + c, dev::pack8(o));
+                    });
+  });
 }
 
 }  // namespace
@@ -202,67 +266,11 @@ sycl::event ple_apply(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, P
   d.out = s.kv;
   d.ldo = kKv;
   sycl::event e2 = row_gemv(q, d, s.part, s.counters);
-  // 3. norms + gate: one 1024-lane work-group per token, 8 elements per lane, 256 lanes per stream
-  const uint16_t* kv = s.kv;
-  const uint16_t* nk = w.norm_key;
-  const uint16_t* nq = w.norm_query;
-  const uint16_t* nc = w.norm_conv;
-  uint16_t* gv = s.gv;
-  uint16_t* gvn = s.gvn;
-  const uint16_t* hin = h;
-  sycl::event e3 = q.submit([&](sycl::handler& cg) {
-    sycl::local_accessor<float, 1> slm(sycl::range<1>(1024), cg);
-    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * 1024, 1024),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                      const int m = static_cast<int>(it.get_group(0));
-                      const int lid = static_cast<int>(it.get_local_id(0));
-                      const int c = lid * 8;            // channel in [0, 8192)
-                      const int j0 = c % kPleDim;       // position inside the stream
-                      float kx[8], hx[8], wk[8], wq[8], wc[8], vv[8];
-                      dev::unpack8(dev::ld16(kv + static_cast<size_t>(m) * kKv + c), kx);
-                      dev::unpack8(dev::ld16(hin + static_cast<size_t>(m) * kW + c), hx);
-                      dev::unpack8(dev::ld16(kv + static_cast<size_t>(m) * kKv + kW + j0), vv);
-                      dev::unpack8(dev::ld16(nk + c), wk);
-                      dev::unpack8(dev::ld16(nq + c), wq);
-                      dev::unpack8(dev::ld16(nc + c), wc);
-                      float sk = 0.f, sq = 0.f;
-#pragma unroll
-                      for (int j = 0; j < 8; ++j) {
-                        sk += kx[j] * kx[j];
-                        sq += hx[j] * hx[j];
-                      }
-                      sk = dev::seg_sum(it, &slm[0], sk, 256);
-                      sq = dev::seg_sum(it, &slm[0], sq, 256);
-                      const float rk = sycl::rsqrt(sk * (1.0f / kPleDim) + eps);
-                      const float rq = sycl::rsqrt(sq * (1.0f / kPleDim) + eps);
-                      float dot = 0.f;
-#pragma unroll
-                      for (int j = 0; j < 8; ++j) {
-                        const float kn = dev::rbf((kx[j] * rk) * (1.0f + wk[j]));
-                        const float qn = dev::rbf((hx[j] * rq) * (1.0f + wq[j]));
-                        dot += dev::rbf(kn * qn);
-                      }
-                      dot = dev::seg_sum(it, &slm[0], dot, 256);
-                      float g = dev::rbf(dev::rbf(dot) / 45.254833995939045f);  // sqrt(2048)
-                      const float ga = dev::rbf(sycl::sqrt(sycl::fmax(sycl::fabs(g), 9.98377799987793e-07f)));
-                      g = g > 0.f ? ga : (g < 0.f ? -ga : 0.f);
-                      const float sg = dev::rbf(dev::sigmoidf(g));
-                      float o[8];
-                      float sc = 0.f;
-#pragma unroll
-                      for (int j = 0; j < 8; ++j) {
-                        o[j] = dev::rbf(sg * vv[j]);
-                        sc += o[j] * o[j];
-                      }
-                      dev::st16(gv + static_cast<size_t>(m) * kW + c, dev::pack8(o));
-                      sc = dev::seg_sum(it, &slm[0], sc, 256);
-                      const float rc = sycl::rsqrt(sc * (1.0f / kPleDim) + eps);
-#pragma unroll
-                      for (int j = 0; j < 8; ++j) o[j] = (o[j] * rc) * (1.0f + wc[j]);
-                      dev::st16(gvn + static_cast<size_t>(m) * kW + c, dev::pack8(o));
-                    });
-  });
+  // 3. norms + gate
+  sycl::event e3 = submit_gate(q, M, s.kv, h, w, s.gv, s.gvn, eps);
   // 4. dilated depthwise conv over [state | gvn], silu, add, state update, context commit
+  const uint16_t* gv = s.gv;
+  const uint16_t* gvn = s.gvn;
   const uint16_t* cw = w.conv_w;
   uint16_t* cst = st.conv;
   int32_t* ctx_w = st.ctx;
@@ -306,6 +314,91 @@ sycl::event ple_apply(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, P
         if (commit_ctx && lid < 2) ctx_w[lid] = ctx_next[lid];
       });
   if (ev) {
+    ev->push_back(e2);
+    ev->push_back(e3);
+    ev->push_back(e4);
+  }
+  return e4;
+}
+
+
+sycl::event ple_kv_kn(sycl::queue& q, const PleWeights& w, uint16_t* kv_kn) {
+  const uint16_t* kp = w.key_proj;
+  const uint16_t* vp = w.value_proj;
+  // one-time: [k][n] = key_proj[n][k] for n < 8192, value_proj[n - 8192][k] above
+  return q.parallel_for(sycl::range<2>(kPleDim, kKv), [=](sycl::id<2> i) {
+    const int k = static_cast<int>(i[0]), n = static_cast<int>(i[1]);
+    kv_kn[static_cast<size_t>(k) * kKv + n] =
+        n < kW ? kp[static_cast<size_t>(n) * kPleDim + k] : vp[static_cast<size_t>(n - kW) * kPleDim + k];
+  });
+}
+
+std::string ple_prefill_check(int M, const uint16_t* kv_kn, const PleScratch& s) {
+  if (M <= kPleConvState) return "M must exceed the conv state (9 rows)";
+  gemm::Desc d;
+  d.M = M, d.K = kPleDim, d.N = kKv, d.x = s.emb, d.ldx = kPleDim, d.w = kv_kn, d.out = s.kv, d.ldo = kKv;
+  return gemm::check(d);
+}
+
+sycl::event ple_apply_prefill(sycl::queue& q, int M, uint16_t* h, const PleWeights& w, const uint16_t* kv_kn,
+                              PleState& st, const PleScratch& s, float eps, std::vector<sycl::event>* ev) {
+  // 1. key | value: one bf16 DPAS GEMM on the KN copy
+  gemm::Desc d;
+  d.M = M, d.K = kPleDim, d.N = kKv, d.x = s.emb, d.ldx = kPleDim, d.w = kv_kn, d.out = s.kv, d.ldo = kKv;
+  d.out_mode = gemm::kBf16;
+  sycl::event e1 = gemm::run(q, d);
+  // 2. norms + gate, as ple_apply
+  sycl::event e2 = submit_gate(q, M, s.kv, h, w, s.gv, s.gvn, eps);
+  // 3. conv: every (token, 8 channels) on its own, the same sums in the same order as ple_apply
+  const uint16_t* cw = w.conv_w;
+  const uint16_t* cst = st.conv;
+  const uint16_t* gv = s.gv;
+  const uint16_t* gvn = s.gvn;
+  uint16_t* hout = h;
+  sycl::event e3 = q.parallel_for(
+      sycl::nd_range<2>(sycl::range<2>(M, kW / 8), sycl::range<2>(1, 256)),
+      [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int t = static_cast<int>(it.get_global_id(0));
+        const int c0 = static_cast<int>(it.get_global_id(1)) * 8;
+        // padded sequence [state (9) | gvn]: taps at t, t + 3, t + 6, t + 9 (= gvn[t])
+        float a[4][8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int p = t + 3 * k;
+          const uint16_t* src = p < kPleConvState ? cst + static_cast<size_t>(p) * kW + c0
+                                                  : gvn + static_cast<size_t>(p - kPleConvState) * kW + c0;
+          dev::unpack8(dev::ld16(src), a[k]);
+        }
+        float wt[8][4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          float f[8];
+          dev::unpack8(dev::ld16(cw + static_cast<size_t>(c0) * 4 + u * 8), f);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) wt[u * 2 + j / 4][j % 4] = f[j];
+        }
+        float gvf[8], hf[8], o[8];
+        dev::unpack8(dev::ld16(gv + static_cast<size_t>(t) * kW + c0), gvf);
+        dev::unpack8(dev::ld16(hout + static_cast<size_t>(t) * kW + c0), hf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float acc = 0.f;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) acc += wt[j][k] * a[k][j];
+          const float cv = dev::rbf(dev::siluf(dev::rbf(acc)));
+          o[j] = dev::rbf(hf[j] + dev::rbf(gvf[j] + cv));
+        }
+        dev::st16(hout + static_cast<size_t>(t) * kW + c0, dev::pack8(o));
+      });
+  // 4. new state: the last 9 inputs (M > 9, so all from gvn), after every read of the old one
+  uint16_t* cst_w = st.conv;
+  sycl::event e4 = q.parallel_for(sycl::range<2>(kPleConvState, kW / 8), [=](sycl::id<2> i) {
+    const int t = static_cast<int>(i[0]), c0 = static_cast<int>(i[1]) * 8;
+    dev::st16(cst_w + static_cast<size_t>(t) * kW + c0,
+              dev::ld16(gvn + static_cast<size_t>(M - kPleConvState + t) * kW + c0));
+  });
+  if (ev) {
+    ev->push_back(e1);
     ev->push_back(e2);
     ev->push_back(e3);
     ev->push_back(e4);
