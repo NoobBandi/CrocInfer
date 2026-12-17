@@ -78,10 +78,10 @@ target_link_libraries(test_io b70_io)
 target_compile_options(test_io PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 # Layer kernels (norms, hyper-connections, PLE, attention, QSA) with CPU-reference tests.
-add_library(b70_layers STATIC src/kernels/rmsnorm.cpp src/kernels/gemv_bf16.cpp src/kernels/hyper_connection.cpp src/kernels/attention.cpp src/kernels/qsa.cpp src/kernels/ple.cpp)
+add_library(b70_layers STATIC src/kernels/rmsnorm.cpp src/kernels/gemv_bf16.cpp src/kernels/hyper_connection.cpp src/kernels/attention.cpp src/kernels/attn_prefill.cpp src/kernels/qsa.cpp src/kernels/ple.cpp)
 target_include_directories(b70_layers PUBLIC include)
 target_link_libraries(b70_layers PUBLIC b70_sycl)
-foreach(t rmsnorm hyper_connection attention qsa ple oracle_layers)
+foreach(t rmsnorm hyper_connection attention attn_prefill qsa ple oracle_layers)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} b70_layers)
 endforeach()

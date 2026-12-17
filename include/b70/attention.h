@@ -83,4 +83,23 @@ size_t attn_counter_words(int M);
 // the output gate. ev (optional) gets the event.
 sycl::event attention(sycl::queue& q, const AttnDesc& d, std::vector<sycl::event>* ev = nullptr);
 
+// Prefill: the rows of one chunk at consecutive positions pos0 .. pos0 + M - 1, their K / V already
+// in the cache (attn_prep). Same math as attention() on DPAS, one thread per row. Rows with more
+// than 512 complete blocks of 4 keys attend to the blocks set in their QSA bitmap (qsa_prefill) and
+// the tail; the others attend causally to every key.
+struct AttnPrefillDesc {
+  int M = 0;
+  int pos0 = 0;
+  const uint16_t* q = nullptr;        // [M, 8, 256] from attn_prep (64-byte aligned)
+  const uint16_t* gate = nullptr;     // as AttnDesc
+  int ldg = 0;
+  const uint16_t* k_cache = nullptr;  // 64-byte aligned
+  const uint16_t* v_cache = nullptr;
+  const uint32_t* bitmap = nullptr;   // qsa_prefill's bitmaps; needed once pos0 + M > 2051
+  int bitmap_ld = 0;                  // words per row: qsa_bitmap_ld(capacity)
+  uint16_t* out = nullptr;            // [M, 8 * 256]
+};
+const char* attention_prefill_check(const AttnPrefillDesc& d);
+sycl::event attention_prefill(sycl::queue& q, const AttnPrefillDesc& d);
+
 }  // namespace b70

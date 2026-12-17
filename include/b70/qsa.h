@@ -73,4 +73,36 @@ const char* qsa_check(const QsaDesc& d);
 // prep, score (+ pooling of the blocks completed in this step), 3 histogram passes, select.
 sycl::event qsa_select(sycl::queue& q, const QsaDesc& d, std::vector<sycl::event>* ev = nullptr);
 
+// Prefill: the rows of one chunk at consecutive positions pos0 .. pos0 + M - 1 (any M). Same math as
+// qsa_select, batched: prep of every row, the pooled keys of the blocks the chunk completes, and for
+// every row with more than 512 visible blocks its top-512 as a bitmap: bit b % 32 of word
+// bitmap[m * qsa_bitmap_ld(capacity) + b / 32] is set iff block b is selected (words 0 .. pos / 128 of the
+// row are written; bits of blocks past the row's complete blocks are zero). Rows with at most 512
+// visible blocks select everything and have no bitmap (attention_prefill attends causally). Scores
+// are formed kQsaPrefillRows rows at a time.
+constexpr int kQsaPrefillRows = 128;
+struct QsaPrefillDesc {
+  int M = 0;
+  int pos0 = 0;                   // host copy of the first position
+  const int32_t* pos = nullptr;   // [M] device: pos0 + m
+  const uint16_t* qk = nullptr;   // [M, ldqk] index_qk_proj output
+  int ldqk = 0;
+  const uint16_t* q_norm_w = nullptr;
+  const uint16_t* k_norm_w = nullptr;
+  const uint16_t* rope = nullptr;
+  uint16_t* keys = nullptr;       // raw key cache [capacity][128]
+  uint16_t* pooled = nullptr;     // pooled block-key cache [capacity / 4][128]
+  int capacity = 0;
+  uint16_t* q = nullptr;          // scratch [M][4][128]
+  float* scores = nullptr;        // scratch qsa_prefill_score_floats(capacity)
+  uint32_t* bitmap = nullptr;     // out qsa_bitmap_words(M, capacity)
+  bool select = true;             // false: only the caches (raw keys, pooled blocks)
+  float eps = 1e-6f;
+};
+inline int qsa_bitmap_ld(int capacity) { return (capacity + 127) / 128; }  // words per row
+size_t qsa_bitmap_words(int M, int capacity);
+size_t qsa_prefill_score_floats(int capacity);
+const char* qsa_prefill_check(const QsaPrefillDesc& d);
+sycl::event qsa_prefill(sycl::queue& q, const QsaPrefillDesc& d);
+
 }  // namespace b70

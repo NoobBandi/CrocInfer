@@ -252,6 +252,9 @@ struct Qwen4::Rank {
              *glue_act = nullptr, *moe_out = nullptr;
     float *inj = nullptr, *part = nullptr, *glue_y = nullptr, *sgate = nullptr, *topk_w = nullptr, *shared = nullptr;
     int32_t* topk_ids = nullptr;
+    uint16_t *qrope = nullptr, *qsa_q = nullptr;  // attention: normed + roped queries, QSA queries
+    float* qsa_scores = nullptr;
+    uint32_t* qsa_bitmap = nullptr;
     HcKnScratch hcs;
     LinScratch ls;  // the step's split-K scratch plus a GEMM workspace
     void *gdn_ws = nullptr, *moe_ws = nullptr;
@@ -520,6 +523,10 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       const MoeDecodeShape ms{static_cast<int>(C), D::kHidden, 512, D::kHidden, 256, 8};
       if (const std::string e = moe_prefill_check(ms); !e.empty()) throw std::runtime_error("Qwen4: moe_prefill: " + e);
       P.moe_ws = R->dev<uint8_t>(moe_prefill_workspace_bytes(ms));
+      P.qrope = R->dev<uint16_t>(C * 8 * 256);
+      P.qsa_q = R->dev<uint16_t>(C * kQsaHeads * kQsaDim);
+      P.qsa_scores = R->dev<float>(qsa_prefill_score_floats(cap));
+      P.qsa_bitmap = R->dev<uint32_t>(qsa_bitmap_words(static_cast<int>(C), cap));
     }
     q.wait();
     ranks_.push_back(std::move(R));
@@ -1267,10 +1274,58 @@ sycl::event Qwen4::pf_allreduce(Rank* R, const void* in, bool bf16_in, int n) {
 void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
   auto& q = *R->q;
   auto& P = R->pf;
-  MK("proj_in.attn", linear(q, R->layer_at(l).in, n, P.mixed, D::kHidden, P.proj, kAttnProjN, LinOut::Bf16, P.ls));
-  for (int m0 = 0; m0 < n; m0 += D::kMaxM)
-    attn_rows(R, l, std::min(D::kMaxM, n - m0), P.pos + m0, P.proj + static_cast<size_t>(m0) * kAttnProjN,
-              core ? P.core + static_cast<size_t>(m0) * D::kHidden : nullptr);
+  auto& Ly = R->layer_at(l);
+  MK("proj_in.attn", linear(q, Ly.in, n, P.mixed, D::kHidden, P.proj, kAttnProjN, LinOut::Bf16, P.ls));
+  // the whole chunk at once: QSA (caches; for attention also the selections), the K / V cache rows
+  // and normed queries, then attention over every row
+  QsaPrefillDesc qd;
+  qd.M = n;
+  qd.pos0 = pos_;
+  qd.pos = P.pos;
+  qd.qk = P.proj + 4608;
+  qd.ldqk = kAttnProjN;
+  qd.q_norm_w = Ly.iq_norm;
+  qd.k_norm_w = Ly.ik_norm;
+  qd.rope = R->rope;
+  qd.keys = Ly.ikeys;
+  qd.pooled = Ly.pooled;
+  qd.capacity = opt_.capacity;
+  qd.q = P.qsa_q;
+  qd.scores = P.qsa_scores;
+  qd.bitmap = P.qsa_bitmap;
+  qd.select = core;
+  if (const char* e = qsa_prefill_check(qd); *e) throw std::runtime_error(std::string("Qwen4: qsa_prefill: ") + e);
+  MK("qsa", qsa_prefill(q, qd));
+  AttnPrepDesc pd;
+  pd.M = n;
+  pd.pos = P.pos;
+  pd.qg = P.proj;
+  pd.ldqg = kAttnProjN;
+  pd.k = P.proj + 4096;
+  pd.ldk = kAttnProjN;
+  pd.v = P.proj + 4352;
+  pd.ldv = kAttnProjN;
+  pd.q_norm_w = Ly.q_norm;
+  pd.k_norm_w = Ly.k_norm;
+  pd.rope = R->rope;
+  pd.q_out = P.qrope;
+  pd.k_cache = Ly.kc;
+  pd.v_cache = Ly.vc;
+  MK("attn_prep", attn_prep(q, pd));
+  if (!core) return;
+  AttnPrefillDesc ad;
+  ad.M = n;
+  ad.pos0 = pos_;
+  ad.q = P.qrope;
+  ad.gate = P.proj + 256;
+  ad.ldg = kAttnProjN;
+  ad.k_cache = Ly.kc;
+  ad.v_cache = Ly.vc;
+  ad.bitmap = P.qsa_bitmap;
+  ad.bitmap_ld = qsa_bitmap_ld(opt_.capacity);
+  ad.out = P.core;
+  if (const char* e = attention_prefill_check(ad); *e) throw std::runtime_error(std::string("Qwen4: attention_prefill: ") + e);
+  MK("attention", attention_prefill(q, ad));
 }
 
 // MoE block of layer l for a chunk (as sub_moe): router, shared expert and routing over all rows, then
