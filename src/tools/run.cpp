@@ -485,18 +485,22 @@ int run_prefill_bench(model::Qwen4& eng, const std::string& model_dir, const std
     const auto t = tk.encode(text, false);
     ids.insert(ids.end(), t.begin(), t.end());
   }
-  struct Mode {
-    const char* name;
-    bool pair;
-    int split;
-  } modes[] = {{"one", false, 1}, {"split256", true, 256}, {"split384", true, 384}, {"split512", true, 512}};
+  // split thresholds to compare (B70_PF_BENCH_SPLITS, 0: unpaired)
+  std::vector<int> splits;
+  const std::string sl = std::getenv("B70_PF_BENCH_SPLITS") ? std::getenv("B70_PF_BENCH_SPLITS") : "0,128,160,256";
+  for (size_t a = 0; a < sl.size();) {
+    size_t b = sl.find(',', a);
+    if (b == std::string::npos) b = sl.size();
+    splits.push_back(std::stoi(sl.substr(a, b - a)));
+    a = b + 1;
+  }
   std::printf("prefill tok/s  ");
-  for (auto& m : modes) std::printf(" %9s", m.name);
+  for (int sp : splits) std::printf(" %9s", sp ? ("split" + std::to_string(sp)).c_str() : "one");
   std::printf("\n");
   for (int n : ns) {
     std::printf("  n=%-6d     ", n);
-    for (auto& m : modes) {
-      eng.set_prefill_pairing(m.pair, m.split);
+    for (int sp : splits) {
+      eng.set_prefill_pairing(sp > 0, sp);
       double best = 1e30;
       for (int rep = 0; rep < 3; ++rep) {
         eng.reset();
@@ -508,7 +512,7 @@ int run_prefill_bench(model::Qwen4& eng, const std::string& model_dir, const std
     }
     std::printf("\n");
   }
-  eng.set_prefill_pairing(true, 384);
+  eng.set_prefill_pairing(true, 160);
   return 0;
 }
 

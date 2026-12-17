@@ -235,7 +235,7 @@ class Qwen4 {
   std::unique_ptr<rt::AllReduce> par_;
   int par_calls_[2] = {0, 0};
   bool pf_pair_ = true;
-  int pf_min_split_ = 384;
+  int pf_min_split_ = 160;
   int32_t* pf_in_host_[2] = {};     // host USM per micro-batch [tokens C | positions C | next tokens C]
   uint16_t* pf_emb_host_[2] = {};   // host USM per micro-batch PLE emb [C][2048]
   void prefill_pass(const int32_t* tokens, int na, int nb, int32_t next);

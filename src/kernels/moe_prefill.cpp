@@ -131,7 +131,7 @@ struct GateUpKernel {
   auto get(syclex::properties_tag) const { return syclex::properties{sycl::ext::intel::experimental::grf_size<GRF>}; }
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     constexpr int NB = NC / 16, RB = kTM / 8;
-    const int g = static_cast<int>(it.get_group(0));
+    const int g = static_cast<int>(it.get_global_id(0));  // tile t's column blocks share a work-group
     const int t = g / p.nbc, n0 = (g % p.nbc) * NC;
     if (t >= p.meta[0]) return;
     const int e = p.tile_e[t], r0 = p.tile_r0[t], nrows = p.tile_n[t];
@@ -192,7 +192,7 @@ struct DownKernel {
   auto get(syclex::properties_tag) const { return syclex::properties{sycl::ext::intel::experimental::grf_size<GRF>}; }
   void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
     constexpr int NB = NC / 16, RB = kTM / 8;
-    const int g = static_cast<int>(it.get_group(0));
+    const int g = static_cast<int>(it.get_global_id(0));  // tile t's column blocks share a work-group
     const int t = g / p.nbc, n0 = (g % p.nbc) * NC;
     if (t >= p.meta[0]) return;
     const int e = p.tile_e[t], r0 = p.tile_r0[t], nrows = p.tile_n[t];
@@ -232,8 +232,8 @@ struct DownKernel {
 };
 
 template <typename Kern>
-sycl::event launch(sycl::queue& q, const GemmParams& p, int tiles) {
-  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(tiles) * p.nbc, 1), Kern{p});
+sycl::event launch(sycl::queue& q, const GemmParams& p, int tiles, int wg) {
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(tiles) * p.nbc, wg), Kern{p});
 }
 
 }  // namespace
@@ -325,15 +325,17 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
   }
 
   // 3. gate_up and 4. down (tile widths: gate_up 16 + 16 columns at 256 registers, down 32 columns at
-  // 128; measured at M 1024 against 32 / 16 / 64-column variants, 1.48 ms for the whole call)
+  // 128; measured at M 1024 against 32 / 16 / 64-column variants). gate_up's 16 column blocks of a
+  // tile form one work-group, so they share the tile's rows through L1: 795 -> 613 us at M 1024
+  // (the weights alone take ~460 us to read); the down projection gains nothing from it.
   GemmParams gp{};
   gp.a = w.xg, gp.w = a.w13, gp.s = a.s13, gp.tile_e = tile_e, gp.tile_r0 = tile_r0, gp.tile_n = tile_n;
   gp.meta = meta, gp.list = list, gp.topk_w = a.topk_w, gp.act = w.act, gp.y = w.y;
   gp.R = R, gp.K = K, gp.N = N2, gp.nbc = I / 16;
-  rec(launch<GateUpKernel<16, 256>>(q, gp, T));
+  rec(launch<GateUpKernel<16, 256>>(q, gp, T, gp.nbc % 16 ? 8 : 16));  // nbc = I / 16, a multiple of 8
   GemmParams dp = gp;
   dp.a = w.act, dp.w = a.w2, dp.s = a.s2, dp.K = I, dp.N = H, dp.nbc = H / 32;
-  rec(launch<DownKernel<32, 128>>(q, dp, T));
+  rec(launch<DownKernel<32, 128>>(q, dp, T, 1));
 
   // 5. sum over the slots (fixed order) + the gated shared expert
   const float* y = w.y;
