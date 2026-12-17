@@ -180,6 +180,25 @@ int timing(sycl::queue& q, int M) {
     sycl::free(x, q), sycl::free(w, q), sycl::free(out, q), sycl::free(de.ws, q);
     if (sc) sycl::free(sc, q);
   }
+  {  // the skinny path (HC inject: K 8192, N 4, BF16, fp32 out)
+    const Shape s{"hc inject (skinny)", 8192, 4, false};
+    Data d = make(s, M, g);
+    uint16_t* x = upload(q, d.x);
+    uint16_t* w = upload(q, d.w16);
+    float* out = sycl::malloc_device<float>(static_cast<size_t>(M) * 4, q);
+    b70::Linear l;
+    l.K = s.K, l.N = s.N, l.w = w;
+    std::vector<double> us;
+    for (int r = 0; r < 20; ++r) {
+      const auto t0 = std::chrono::steady_clock::now();
+      b70::linear(q, l, M, x, s.K, out, 4, b70::LinOut::F32, b70::LinScratch{}).wait();
+      us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    }
+    const double t = median(us);
+    std::printf("M %4d  %-18s K %5d N %5d bf16: %8.1f us  %6.1f GB/s\n", M, s.name, s.K, s.N, t,
+                2.0 * M * s.K / t * 1e-3);
+    sycl::free(x, q), sycl::free(w, q), sycl::free(out, q);
+  }
   return 0;
 }
 

@@ -13,6 +13,7 @@
 
 #include "b70/moe_decode.h"
 #include "b70/moe_prefill.h"
+#include "ref_util.h"
 #include "test_util.h"
 
 using namespace tu;
@@ -141,6 +142,10 @@ int main(int argc, char** argv) {
         }
         std::printf("time M %d: moe_decode x %d slices %.2f ms, moe_prefill %.3f ms (%.1fx)\n", M, (M + 7) / 8, median(td),
                     median(tp), median(td) / median(tp));
+        auto t = ref::time_it(q, 20, [&](std::vector<sycl::event>& e) { b70::moe_prefill(q, sp, ap, K, &e); });
+        std::printf("  device: count %.1f plan %.1f gather %.1f gate_up %.1f down %.1f combine %.1f = %.1f us\n",
+                    t.per_kernel[0], t.per_kernel[1], t.per_kernel[2], t.per_kernel[3], t.per_kernel[4], t.per_kernel[5],
+                    t.kernels_us);
       }
       for (void* p : {static_cast<void*>(x), static_cast<void*>(ids), static_cast<void*>(w), static_cast<void*>(add),
                       static_cast<void*>(adds), static_cast<void*>(o_ref), static_cast<void*>(o_new),

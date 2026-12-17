@@ -20,7 +20,8 @@ struct Params {
   const uint8_t* w;
   const float* scale;
   void* out;
-  int M, K, N, ldx, ldo, out_mode, ntiles_m, tpg;
+  float* part;  // split-K: [ksplit][M][N] fp32 partial sums (unscaled)
+  int M, K, N, ldx, ldo, out_mode, ntiles_m, tpg, ksplit, kchunk;
 };
 
 template <int N>
@@ -103,9 +104,12 @@ struct GemmKernel {
     const int t = static_cast<int>(it.get_local_id(0));
     const int g = static_cast<int>(it.get_group(0));
     const int groups_m = (p.ntiles_m + p.tpg - 1) / p.tpg;
-    const int tn = g / groups_m, tm = (g % groups_m) * p.tpg + t;
+    const int gps = groups_m * ((p.N + NC - 1) / NC);  // groups per K slice
+    const int kz = g / gps, gk = g % gps;
+    const int tn = gk / groups_m, tm = (gk % groups_m) * p.tpg + t;
     if (tm >= p.ntiles_m) return;
     const int m0 = tm * RM, n0 = tn * NC;
+    const int kb = kz * p.kchunk, ke = kb + p.kchunk < p.K ? kb + p.kchunk : p.K;
     esimd::simd<float, 128> acc[RB][NB];
 #pragma unroll
     for (int i = 0; i < RB; ++i)
@@ -113,20 +117,38 @@ struct GemmKernel {
       for (int b = 0; b < NB; ++b) acc[i][b] = 0.f;
 
     // K in steps of 16, two per iteration with ping-pong buffers (K % 32 == 16 runs one extra step)
-    esimd::simd<uint16_t, RM * 16> x0 = load_x(m0, 0), x1;
-    esimd::simd<uint32_t, WD> w0 = load_w(n0, 0), w1;
-    int k0 = 0;
-    for (; k0 + 32 <= p.K; k0 += 32) {
+    esimd::simd<uint16_t, RM * 16> x0 = load_x(m0, kb), x1;
+    esimd::simd<uint32_t, WD> w0 = load_w(n0, kb), w1;
+    int k0 = kb;
+    for (; k0 + 32 <= ke; k0 += 32) {
       x1 = load_x(m0, k0 + 16);
       w1 = load_w(n0, k0 + 16);
       step(acc, x0, w0);
-      if (k0 + 32 < p.K) {
+      if (k0 + 32 < ke) {
         x0 = load_x(m0, k0 + 32);
         w0 = load_w(n0, k0 + 32);
       }
       step(acc, x1, w1);
     }
-    if (k0 < p.K) step(acc, x0, w0);
+    if (k0 < ke) step(acc, x0, w0);
+
+    if (p.ksplit > 1) {  // raw partial sums; reduce_split scales, rounds and stores
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        const int n = n0 + 16 * b;
+        if (n >= p.N) break;
+#pragma unroll
+        for (int i = 0; i < RB; ++i)
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int m = m0 + 8 * i + r;
+            if (m >= p.M) break;
+            esimd::block_store<float, 16>(p.part + (static_cast<size_t>(kz) * p.M + m) * p.N + n,
+                                          acc[i][b].template select<16, 1>(r * 16).read());
+          }
+      }
+      return;
+    }
 
     // epilogue: scale (FP8: 2^8 of the decode times the column scale), round, store valid rows / columns
 #pragma unroll
@@ -163,8 +185,42 @@ sycl::event launch(sycl::queue& q, const Params& p0, int tpg) {
   p.tpg = tpg;
   const int groups_m = (p.ntiles_m + tpg - 1) / tpg;
   const int tiles_n = (p.N + NC - 1) / NC;
-  const size_t groups = static_cast<size_t>(groups_m) * tiles_n;
+  const size_t groups = static_cast<size_t>(groups_m) * tiles_n * p.ksplit;
   return q.parallel_for(sycl::nd_range<1>(groups * tpg, tpg), GemmKernel<RM, NC, FP8>{p});
+}
+
+// Split-K: out = (sum of the K slices' partials, in slice order) x (FP8: 2^8 x column scale), then the
+// same rounding and stores as the GEMM's own epilogue.
+sycl::event reduce_split(sycl::queue& q, const Params& p) {
+  const float* part = p.part;
+  const float* scale = p.scale;
+  void* out = p.out;
+  const int M = p.M, N = p.N, ldo = p.ldo, mode = p.out_mode, ks = p.ksplit;
+  const size_t mn = static_cast<size_t>(M) * N;
+  return q.parallel_for(sycl::range<1>(mn / 4), [=](sycl::id<1> i) {
+    const size_t e = i[0] * 4;
+    const int m = static_cast<int>(e / N), n = static_cast<int>(e % N);
+    sycl::float4 s = *reinterpret_cast<const sycl::float4*>(part + e);
+    for (int z = 1; z < ks; ++z) s += *reinterpret_cast<const sycl::float4*>(part + z * mn + e);
+    if (scale)
+      for (int j = 0; j < 4; ++j) s[j] *= scale[n + j] * 256.0f;
+    const size_t o = static_cast<size_t>(m) * ldo + n;
+    if (mode == kBf16) {
+      sycl::vec<uint16_t, 4> b;
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t u = sycl::bit_cast<uint32_t>(s[j]);
+        b[j] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+      }
+      *reinterpret_cast<sycl::vec<uint16_t, 4>*>(static_cast<uint16_t*>(out) + o) = b;
+    } else {
+      if (mode == kF32Round)
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t u = sycl::bit_cast<uint32_t>(s[j]);
+          s[j] = sycl::bit_cast<float>(((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16) << 16);
+        }
+      *reinterpret_cast<sycl::float4*>(static_cast<float*>(out) + o) = s;
+    }
+  });
 }
 
 // x (bf16) -> fp16 in the weight decode's K order: per 16 elements, the 8 even then the 8 odd.
@@ -189,7 +245,12 @@ sycl::event to_half(sycl::queue& q, const uint16_t* x, int ldx, int M, int K, ui
 
 }  // namespace
 
-size_t workspace_bytes(int M, int K) { return (static_cast<size_t>(M) * K * 2 + 63) / 64 * 64; }
+namespace {
+size_t half_bytes(int M, int K) { return (static_cast<size_t>(M) * K * 2 + 63) / 64 * 64; }
+}  // namespace
+
+// the FP8 pre-pass copy of x, then as much again for split-K partial sums
+size_t workspace_bytes(int M, int K) { return 2 * half_bytes(M, K); }
 
 std::string check(const Desc& d) {
   const auto al = [](const void* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
@@ -221,9 +282,20 @@ sycl::event run(sycl::queue& q, const Desc& d) {
     p.x = static_cast<const uint16_t*>(d.ws);
     p.ldx = d.K;
   }
+  // Split-K while the tiles alone would leave threads idle (2048 hardware threads at 128 registers):
+  // the slices keep at least 512 of K, and their partials fit in the workspace's second half.
+  const int tiles = (d.M + 15) / 16 * ((d.N + 31) / 32);
+  const size_t ws_bytes = d.ws_bytes ? d.ws_bytes : workspace_bytes(d.M, d.K);
+  int ks = 1;
+  while (d.ws && ks < 8 && tiles * ks * 2 <= 2048 && d.K % (ks * 2 * 32) == 0 && d.K / (ks * 2) >= 512 &&
+         half_bytes(d.M, d.K) + static_cast<size_t>(ks) * 2 * d.M * d.N * 4 <= ws_bytes)
+    ks *= 2;
+  p.ksplit = ks, p.kchunk = d.K / ks;
+  p.part = ks > 1 ? reinterpret_cast<float*>(static_cast<char*>(d.ws) + half_bytes(d.M, d.K)) : nullptr;
   // 16 x 32 tiles at 128 registers, 4 threads per group: best of the 8..32 x 32..64 tiles measured on
   // every projection shape at M 2048 (~64 TFLOPS on the wide FP8 ones, pre-pass included)
-  return fp8 ? launch<16, 32, true>(q, p, 4) : launch<16, 32, false>(q, p, 4);
+  sycl::event ev = fp8 ? launch<16, 32, true>(q, p, 4) : launch<16, 32, false>(q, p, 4);
+  return ks > 1 ? reduce_split(q, p) : ev;
 }
 
 }  // namespace b70::gemm

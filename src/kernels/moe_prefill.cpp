@@ -246,7 +246,12 @@ std::string moe_prefill_check(const MoeDecodeShape& s) {
 
 size_t moe_prefill_workspace_bytes(const MoeDecodeShape& s) { return layout(s, nullptr).bytes; }
 
-sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a, int ldx) {
+sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a, int ldx,
+                        std::vector<sycl::event>* ev) {
+  auto rec = [ev](sycl::event e) {
+    if (ev) ev->push_back(e);
+    return e;
+  };
   if (const std::string e = moe_prefill_check(s); !e.empty()) throw std::runtime_error("moe_prefill: " + e);
   if (a.x_scale) throw std::runtime_error("moe_prefill: bf16 x only");
   if (ldx % 8 || reinterpret_cast<uintptr_t>(a.x) % 16 || reinterpret_cast<uintptr_t>(a.workspace) % 64)
@@ -259,15 +264,15 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
 
   // 1. plan: per-expert counts, then each expert's rows in order and its tiles
   int32_t* counts = w.counts;
-  q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg), [=](sycl::nd_item<1> it) {
+  rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg), [=](sycl::nd_item<1> it) {
     const int e = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
     int c = 0;
     for (int i = l; i < R; i += kPlanWg) c += clamp_e(tid[i], E) == e;
     c = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int>());
     if (l == 0) counts[e] = c;
-  });
+  }));
   int32_t *meta = w.meta, *list = w.list, *tile_e = w.tile_e, *tile_r0 = w.tile_r0, *tile_n = w.tile_n;
-  q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg), [=](sycl::nd_item<1> it) {
+  rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg), [=](sycl::nd_item<1> it) {
     auto grp = it.get_group();
     const int e = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
     int off = 0, toff = 0, tall = 0;
@@ -294,13 +299,13 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
       tile_r0[toff + t] = off + t * kTM;
       tile_n[toff + t] = sycl::min(kTM, c - t * kTM);
     }
-  });
+  }));
 
   // 2. gather x rows in grouped order -> fp16, decode K order
   {
     const uint16_t* x = static_cast<const uint16_t*>(a.x);
     uint16_t* xg = w.xg;
-    q.parallel_for(sycl::range<2>(R, K / 16), [=](sycl::id<2> i) {
+    rec(q.parallel_for(sycl::range<2>(R, K / 16), [=](sycl::id<2> i) {
       const int pidx = static_cast<int>(i[0]), k0 = static_cast<int>(i[1]) * 16;
       const int tok = list[pidx] / topk;
       const uint16_t* src = x + static_cast<size_t>(tok) * ldx + k0;
@@ -316,7 +321,7 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
       uint16_t* dst = xg + static_cast<size_t>(pidx) * K + k0;
       *reinterpret_cast<sycl::vec<uint16_t, 8>*>(dst) = ev;
       *reinterpret_cast<sycl::vec<uint16_t, 8>*>(dst + 8) = od;
-    });
+    }));
   }
 
   // 3. gate_up and 4. down (tile widths: gate_up 16 + 16 columns at 256 registers, down 32 columns at
@@ -325,17 +330,17 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
   gp.a = w.xg, gp.w = a.w13, gp.s = a.s13, gp.tile_e = tile_e, gp.tile_r0 = tile_r0, gp.tile_n = tile_n;
   gp.meta = meta, gp.list = list, gp.topk_w = a.topk_w, gp.act = w.act, gp.y = w.y;
   gp.R = R, gp.K = K, gp.N = N2, gp.nbc = I / 16;
-  launch<GateUpKernel<16, 256>>(q, gp, T);
+  rec(launch<GateUpKernel<16, 256>>(q, gp, T));
   GemmParams dp = gp;
   dp.a = w.act, dp.w = a.w2, dp.s = a.s2, dp.K = I, dp.N = H, dp.nbc = H / 32;
-  launch<DownKernel<32, 128>>(q, dp, T);
+  rec(launch<DownKernel<32, 128>>(q, dp, T));
 
   // 5. sum over the slots (fixed order) + the gated shared expert
   const float* y = w.y;
   const float* add = a.add;
   const float* adds = a.add_scale;
   uint16_t* out = a.out;
-  return q.parallel_for(sycl::range<2>(M, H / 4), [=](sycl::id<2> i) {
+  return rec(q.parallel_for(sycl::range<2>(M, H / 4), [=](sycl::id<2> i) {
     const int t = static_cast<int>(i[0]), n = static_cast<int>(i[1]) * 4;
     sycl::float4 acc(0.f);
     for (int j = 0; j < topk; ++j)
@@ -351,7 +356,7 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
       o[c] = static_cast<uint16_t>(u >> 16);
     }
     *reinterpret_cast<sycl::vec<uint16_t, 4>*>(out + static_cast<size_t>(t) * H + n) = o;
-  });
+  }));
 }
 
 }  // namespace b70

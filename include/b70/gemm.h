@@ -6,7 +6,8 @@
 //     by a pre-pass into the workspace, in the K order the weight decode produces (per 16: the 8 even
 //     then the 8 odd);
 //   - BF16: bf16 x bf16 DPAS, fp32 accumulate.
-// Every thread computes an RM x NC tile over the whole K (no split-K, deterministic); the threads of a
+// Every thread computes an RM x NC tile over the whole K, or with few tiles (small M x N, large K) over
+// a K slice whose partial sums a second kernel adds in slice order (deterministic); the threads of a
 // work-group take consecutive row tiles of one column tile, so its weight tile is shared through L1.
 // Weights and x are read with 2D block loads (rows past M and columns past N read as zero and are not
 // stored).
@@ -36,9 +37,12 @@ struct Desc {
   void* out = nullptr;          // [M][ldo] bf16 or fp32
   int ldo = 0;
   int out_mode = kBf16;
-  void* ws = nullptr;           // FP8: workspace_bytes(M, K) bytes, 64-byte aligned
+  void* ws = nullptr;           // FP8: workspace_bytes(M, K) bytes, 64-byte aligned (optional for BF16)
+  size_t ws_bytes = 0;          // ws size; 0: workspace_bytes(M, K)
 };
 
+// The FP8 pre-pass copy of x plus room for split-K partial sums (used when the output tiles alone would
+// leave threads idle and the partials fit).
 size_t workspace_bytes(int M, int K);
 
 // "" when the shape is supported, else the reason.

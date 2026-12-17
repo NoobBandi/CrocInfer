@@ -56,6 +56,35 @@ sycl::event skinny(sycl::queue& q, const Linear& l, int M, const uint16_t* x, in
   const bool fp8 = l.fp8();
   const void* w = l.w;
   const float* scale = l.scale;
+  const auto al16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  if (!fp8 && N == 4 && K % 8 == 0 && ldx % 8 == 0 && al16(x) && al16(w)) {
+    // BF16 x 4 columns (the HC inject): 8 K per lane and step, 16-byte loads of x and of the 8 x 4 weights
+    const uint16_t* wb = static_cast<const uint16_t*>(w);
+    return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+      const int m = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+      const uint16_t* xr = x + static_cast<size_t>(m) * ldx;
+      float acc[4] = {0.f, 0.f, 0.f, 0.f};
+      for (int k = lid * 8; k < K; k += WG * 8) {
+        const sycl::vec<uint16_t, 8> xv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(xr + k);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {  // rows k + 2h, k + 2h + 1
+          const sycl::vec<uint16_t, 8> wv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(wb + static_cast<size_t>(k + 2 * h) * 4);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[j % 4] += bf2f(xv[2 * h + j / 4]) * bf2f(wv[j]);
+        }
+      }
+      for (int n = 0; n < 4; ++n) {
+        float v = sycl::reduce_over_group(it.get_group(), acc[n], sycl::plus<float>());
+        if (lid != 0) continue;
+        if (mode == LinOut::Bf16) {
+          static_cast<uint16_t*>(out)[static_cast<size_t>(m) * ldo + n] = f2bf(v);
+        } else {
+          if (mode == LinOut::F32Round) v = bf2f(f2bf(v));
+          static_cast<float*>(out)[static_cast<size_t>(m) * ldo + n] = v;
+        }
+      }
+    });
+  }
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
     const int m = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
     float acc[kSkinnyMaxN];
@@ -131,7 +160,7 @@ sycl::event linear(sycl::queue& q, const Linear& l, int M, const uint16_t* x, in
   if (M > 8) {
     gemm::Desc d;
     d.M = M, d.K = l.K, d.N = l.N, d.x = x, d.ldx = ldx, d.w = l.w, d.scale = l.scale, d.out = out, d.ldo = ldo;
-    d.out_mode = static_cast<int>(mode), d.ws = s.gemm_ws;
+    d.out_mode = static_cast<int>(mode), d.ws = s.gemm_ws, d.ws_bytes = s.gemm_ws_bytes;
     const bool ws_ok = !l.fp8() || (s.gemm_ws && s.gemm_ws_bytes >= gemm::workspace_bytes(M, l.K));
     if (ws_ok && gemm::check(d).empty()) return gemm::run(q, d);
     if (l.N <= kSkinnyMaxN) return skinny(q, l, M, x, ldx, out, ldo, mode);

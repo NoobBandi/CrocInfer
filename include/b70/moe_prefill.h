@@ -16,6 +16,8 @@
 
 #include <sycl/sycl.hpp>
 
+#include <vector>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -29,6 +31,8 @@ std::string moe_prefill_check(const MoeDecodeShape& s);
 size_t moe_prefill_workspace_bytes(const MoeDecodeShape& s);
 // MoeDecodeArgs as for moe_decode except: x is bf16 [M][ldx] (no fp8 input), workspace holds
 // moe_prefill_workspace_bytes(s) bytes (64-byte aligned).
-sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a, int ldx);
+// ev (optional) receives the launches' events: count, plan, gather, gate_up, down, combine.
+sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a, int ldx,
+                        std::vector<sycl::event>* ev = nullptr);
 
 }  // namespace b70
