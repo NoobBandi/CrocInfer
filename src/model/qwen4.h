@@ -67,6 +67,16 @@ class Qwen4 {
   void reset();  // start a new sequence (clears every state and cache position)
   int position() const { return pos_; }
 
+  // Prefix snapshot: save_prefix() copies the sequence state at position() (GDN recurrent and conv
+  // states, the PLE conv window and token context; about 31 MB per card) to device memory, and
+  // restore_prefix() returns the sequence to it. The KV, indexer-key and pooled-block caches are
+  // positional: everything below the snapshot's position stays valid as long as later steps only
+  // write at or above it, which steps from a restored position do. One snapshot; returns false
+  // from restore_prefix() when there is none.
+  void save_prefix();
+  bool restore_prefix();
+  int prefix_position() const { return snap_pos_; }
+
   // Runs tokens[0..M) at positions position() .. position()+M-1, then advances position().
   // out_tokens[M]: the selected next token after each row. When out_top is non-null it receives
   // each row's merged greedy candidates (rank records), for checks.
@@ -171,6 +181,8 @@ class Qwen4 {
   uint32_t* rec_draft_[2] = {};  // host USM: MTP draft candidate records (with probabilities)
   int last_rows_ = 0;            // rows of the last step
   int verify_rows_ = 0;          // while recording a verify step's head: rows that carry a draft
+  int snap_pos_ = -1;
+  int32_t snap_ctx_[2] = {0, 0};
   SpecConfig spec_cfg_;
   LmSampleParams spec_sp_;
   SpecStats spec_st_;

@@ -14,7 +14,7 @@ The first model is **Qwen4-35B-A3B-FP8**, run with tensor parallelism across two
 | P2 parity | FP8 dense projections, one SYCL graph per step | done: 115.7 tok/s |
 | P3 decode | fused decode kernels (GDN, MoE glue, hyper-connections) | done: **130.2 tok/s** without speculation |
 | P4 speculation | MTP drafts, verify step with roll-back, adaptive draft count | done: **166 / 152 / 240 tok/s** (en / zh / code) |
-| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs (speculative sampling included); prefill and prefix reuse next |
+| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs (speculative sampling, prefix reuse); fast prefill and 256K context next |
 
 Decode speed, batch 1, greedy, 300 tokens on the three prompts of the reference benchmark:
 
@@ -134,6 +134,9 @@ docker run -d --network host --device /dev/dri --ulimit memlock=-1:-1 ... \
   sampling: a verify row keeps its draft with the probability the sampling distribution gives it,
   and otherwise samples that distribution without the draft. The output is distributed as plain
   sampling, though a given seed yields different tokens. `--spec 0` turns speculation off.
+- Prefix reuse: the server snapshots the recurrent state at the end of each prompt. A request whose
+  prompt extends the previous one, such as the next turn of a conversation, runs only the new tokens.
+  The KV caches hold one sequence, so any other prompt starts over. `--reuse 0` turns this off.
 - The chat rendering is checked token for token against the checkpoint's Python encoder
   (`tests/tokenizer_check.py`, tools included). The tool-call parser is checked against its
   `qwen4_detector.py` (`tests/tool_parser_check.py`).

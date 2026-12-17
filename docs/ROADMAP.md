@@ -140,8 +140,13 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   test_lm_sample checks the frequencies (draft kept at rate p(d), tokens distributed as p, flat and
   peaked rows). `b70-run --spec-bench 300 --spec-temp 1`: en/zh/code 157.9 / 145.4 / 239.6 tok/s
   (plain sampling 128); through the server with default sampling, 1000 tokens: 155.0 / 170.1 / 224.7.
-  Open before G4, in order: prefix reuse across turns (snapshot the GDN / conv / PLE states at the end of each prompt and continue
-  from it when the next prompt extends it); a prefill path for large M (DPAS GEMMs, chunked GDN,
+  Prefix reuse (same day): the server runs each prompt but its last token, snapshots the recurrent state
+  (save_prefix: GDN and conv states of the 30 GDN layers, the PLE window and context, ~31 MB per card),
+  then runs the last token. A prompt that starts with the snapshot's tokens restores it and runs only
+  the rest; KV, indexer keys and pooled blocks are positional, so nothing else moves. Second turn over a
+  2.9K-token system prompt: 0.98 s instead of 7.76 s, greedy reply byte-identical. One snapshot: any
+  other prompt in between starts over (several sequence slots would need KV regions of their own).
+  Open before G4, in order: a prefill path for large M (DPAS GEMMs, chunked GDN,
   attention over many rows); a 256K context (the llama-swap entry serves 262144).
 
 ## Oracle

@@ -3,7 +3,7 @@
 // requests queue for the engine).
 //
 //   b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
-//             [--served-model-name NAME] [--max-draft 7] [--spec 1]
+//             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1]
 //
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
 // Chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the reasoning
@@ -98,6 +98,12 @@ struct Server {
   model::Qwen4::SpecConfig spec_cfg;
   std::mutex mu;  // one sequence at a time
   std::atomic<long> served{0};
+  // Prefix reuse: the engine keeps a snapshot of the last prompt minus its last token. A prompt that
+  // starts with those tokens (the next turn of the same conversation) restores it and runs only the
+  // rest. The KV caches hold one sequence, so any other prompt starts over.
+  std::vector<int32_t> snap_tokens;
+  bool snap_ok = false;
+  bool reuse = true;
 
   // ---- one generation ------------------------------------------------------------------------
   struct Params {
@@ -146,12 +152,29 @@ struct Server {
     const int room = capacity - static_cast<int>(prompt.size());
     const int max_new = p.max_tokens > 0 ? std::min(p.max_tokens, room) : room;
     const bool use_spec = spec;
-    eng.reset();
     eng.set_mtp(use_spec);
+    // Run everything but the last prompt token, snapshot, then the last token (its step samples the
+    // first output). With a usable snapshot only the tokens after it run.
+    const size_t body = prompt.size() - 1;
+    size_t from = 0;
+    if (reuse && snap_ok && snap_tokens.size() <= body &&
+        std::equal(snap_tokens.begin(), snap_tokens.end(), prompt.begin()) && eng.restore_prefix()) {
+      from = snap_tokens.size();
+    } else {
+      eng.reset();
+    }
+    reused = static_cast<long>(from);
+    snap_ok = false;  // until the new snapshot is taken
     int32_t out[8];
-    for (size_t r0 = 0; r0 < prompt.size(); r0 += 8)
-      eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, prompt.size() - r0)), p.sp, out);
-    int32_t tok = out[(prompt.size() - 1) % 8];
+    for (size_t r0 = from; r0 < body; r0 += 8)
+      eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
+    if (reuse) {
+      eng.save_prefix();
+      snap_tokens.assign(prompt.begin(), prompt.begin() + static_cast<long>(body));
+      snap_ok = true;
+    }
+    eng.step(prompt.data() + body, 1, p.sp, out);
+    int32_t tok = out[0];
     int n = 0;
     auto is_end = [&](int32_t t) { return !p.ignore_eos && (t == tk.eos_id() || t == tk.pad_id()); };
     if (use_spec) {
@@ -227,6 +250,8 @@ struct Server {
     if (e == "xhigh" || e == "max" || e == "maximum") return "xhigh";
     throw BadRequest("unsupported reasoning_effort: " + e);
   }
+
+  long reused = 0;  // prompt tokens taken from the snapshot by the last generate()
 
   struct Usage {
     long prompt = 0, completion = 0;
@@ -470,8 +495,8 @@ struct Server {
 
   void log(const http::Request& rq, const Usage& u, double secs, const char* how) {
     ++served;
-    std::fprintf(stderr, "%s: prompt %ld, generated %ld in %.2f s (%.1f tok/s), %s\n", rq.path.c_str(), u.prompt,
-                 u.completion, secs, u.completion / std::max(secs, 1e-9), how);
+    std::fprintf(stderr, "%s: prompt %ld (%ld reused), generated %ld in %.2f s (%.1f tok/s), %s\n", rq.path.c_str(),
+                 u.prompt, reused, u.completion, secs, u.completion / std::max(secs, 1e-9), how);
   }
 };
 
@@ -487,7 +512,7 @@ int main(int argc, char** argv) {
   if (packs.empty() || model_dir.empty()) {
     std::fprintf(stderr,
                  "usage: b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
-                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1]\n");
+                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1]\n");
     return 2;
   }
   try {
@@ -501,6 +526,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "loaded in %.1f s\n", eng.load_seconds());
     Server s{eng, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity};
     s.spec = arg(argc, argv, "--spec", "1") != "0";
+    s.reuse = arg(argc, argv, "--reuse", "1") != "0";
     s.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(s.spec_cfg.max_draft)));
     http::Server http(host, port, [&](const http::Request& rq, http::Response& rs) { s.handle(rq, rs); });
     g_server = &http;

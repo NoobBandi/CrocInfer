@@ -215,6 +215,7 @@ struct Qwen4::Rank {
   PleHashParams hp;
   PleState ple_st;
   PleScratch ple_sc;
+  uint8_t* snap = nullptr;  // prefix snapshot (save_prefix), allocated on first use
   const uint16_t* embed = nullptr;
   Linear lm_head;
   uint16_t* rope = nullptr;
@@ -498,6 +499,51 @@ void Qwen4::reset() {
   ple_ctx_[0] = ple_ctx_[1] = D::kEos;
   pos_ = 0;
   step_no_ = 0;
+}
+
+// Snapshot layout per rank (R->snap): per GDN layer [state | conv_state], then the PLE window, then
+// the PLE device context.
+constexpr size_t kSnapState = 16 * 128 * 128 * sizeof(float), kSnapConv = 3 * 4096 * 2;
+
+void Qwen4::save_prefix() {
+  for (auto& R : ranks_) {
+    auto& q = *R->q;
+    if (!R->snap) R->snap = R->dev<uint8_t>(kGdnLayers * (kSnapState + kSnapConv) + 9 * D::kStream * 2 + 8);
+    uint8_t* p = R->snap;
+    for (int l = 0; l < D::kLayers; ++l) {
+      auto& Ly = R->layer[l];
+      if (!Ly.state) continue;
+      q.memcpy(p, Ly.state, kSnapState);
+      q.memcpy(p + kSnapState, Ly.conv_state, kSnapConv);
+      p += kSnapState + kSnapConv;
+    }
+    q.memcpy(p, R->ple_st.conv, 9 * D::kStream * 2);
+    q.memcpy(p + 9 * D::kStream * 2, R->ple_st.ctx, 8);
+  }
+  for (auto& R : ranks_) R->q->wait();
+  snap_pos_ = pos_;
+  snap_ctx_[0] = ple_ctx_[0], snap_ctx_[1] = ple_ctx_[1];
+}
+
+bool Qwen4::restore_prefix() {
+  if (snap_pos_ < 0) return false;
+  for (auto& R : ranks_) {
+    auto& q = *R->q;
+    const uint8_t* p = R->snap;
+    for (int l = 0; l < D::kLayers; ++l) {
+      auto& Ly = R->layer[l];
+      if (!Ly.state) continue;
+      q.memcpy(Ly.state, p, kSnapState);
+      q.memcpy(Ly.conv_state, p + kSnapState, kSnapConv);
+      p += kSnapState + kSnapConv;
+    }
+    q.memcpy(R->ple_st.conv, p, 9 * D::kStream * 2);
+    q.memcpy(R->ple_st.ctx, p + 9 * D::kStream * 2, 8);
+  }
+  for (auto& R : ranks_) R->q->wait();
+  pos_ = snap_pos_;
+  ple_ctx_[0] = snap_ctx_[0], ple_ctx_[1] = snap_ctx_[1];
+  return true;
 }
 
 constexpr int kMtpMain = 0, kMtpUploaded = 1, kMtpSelect = 2;
