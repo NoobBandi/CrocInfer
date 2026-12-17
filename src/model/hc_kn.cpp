@@ -15,25 +15,29 @@ constexpr int kDnLd = kRank + kHcCount;
 }  // namespace
 
 sycl::event hc_kn_mix(sycl::queue& q, int M, const HcKn& w, const HcKnScratch& s, const LinScratch& ls, uint16_t* mixed,
-                      float* inj) {
-  linear(q, w.down, M, s.normed, kW, s.dn, kDnLd, LinOut::F32, ls);
+                      float* inj, std::vector<sycl::event>* ev) {
+  auto rec = [ev](sycl::event e) {
+    if (ev) ev->push_back(e);
+    return e;
+  };
+  rec(linear(q, w.down, M, s.normed, kW, s.dn, kDnLd, LinOut::F32, ls));
   const bool has_inj = w.inject.w != nullptr;
-  if (has_inj) linear(q, w.inject, M, s.normed, kW, s.dn + kRank, kDnLd, LinOut::F32, ls);
+  if (has_inj) rec(linear(q, w.inject, M, s.normed, kW, s.dn + kRank, kDnLd, LinOut::F32, ls));
   {
     const float* dn = s.dn;
     uint16_t* act = s.act;
     const int n = has_inj ? kDnLd : kRank;
-    q.parallel_for(sycl::range<2>(M, n), [=](sycl::id<2> i) {
+    rec(q.parallel_for(sycl::range<2>(M, n), [=](sycl::id<2> i) {
       const int m = i[0], c = i[1];
       const float t = dev::rbf(dev::rbf(dn[m * kDnLd + c]) * 0.25f);
       if (c < kRank) act[m * kRank + c] = dev::float_to_bf16(dev::siluf(t));
       else inj[m * kHcCount + (c - kRank)] = dev::rbf(2.0f * dev::rbf(dev::sigmoidf(t)));
-    });
+    }));
   }
-  linear(q, w.up, M, s.act, kRank, s.u, kW, LinOut::Bf16, ls);
+  rec(linear(q, w.up, M, s.act, kRank, s.u, kW, LinOut::Bf16, ls));
   const uint16_t* u = s.u;
   const uint16_t* normed = s.normed;
-  return q.parallel_for(sycl::range<2>(M, kHid / 8), [=](sycl::id<2> i) {
+  return rec(q.parallel_for(sycl::range<2>(M, kHid / 8), [=](sycl::id<2> i) {
     const int m = i[0], j = i[1] * 8;
     float acc[8] = {};
 #pragma unroll
@@ -48,11 +52,11 @@ sycl::event hc_kn_mix(sycl::queue& q, int M, const HcKn& w, const HcKnScratch& s
 #pragma unroll
     for (int k = 0; k < 8; ++k) acc[k] *= 1.0f / kHcCount;
     dev::st16(mixed + static_cast<size_t>(m) * kHid + j, dev::pack8(acc));
-  });
+  }));
 }
 
 sycl::event hc_kn_forward(sycl::queue& q, int M, const HcKn& w, const uint16_t* h, const HcKnScratch& s,
-                          const LinScratch& ls, uint16_t* mixed, float* inj) {
+                          const LinScratch& ls, uint16_t* mixed, float* inj, std::vector<sycl::event>* ev) {
   RmsNormDesc nd;
   nd.rows = M;
   nd.n = kW;
@@ -63,8 +67,9 @@ sycl::event hc_kn_forward(sycl::queue& q, int M, const HcKn& w, const uint16_t* 
   nd.ldo = kW;
   nd.w = w.norm_w;
   nd.w_len = kW;
-  rmsnorm(q, nd);
-  return hc_kn_mix(q, M, w, s, ls, mixed, inj);
+  sycl::event e = rmsnorm(q, nd);
+  if (ev) ev->push_back(e);
+  return hc_kn_mix(q, M, w, s, ls, mixed, inj, ev);
 }
 
 }  // namespace b70::model

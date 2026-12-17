@@ -52,15 +52,18 @@ struct Qwen4Dims {
 
 struct Qwen4Options {
   int capacity = 8192;      // max sequence length (KV / indexer caches)
-  int prefill_chunk = 1024; // rows per prefill() pass (buffers scale with it: ~0.3 MB per row and card)
+  int prefill_chunk = 1024; // rows per prefill micro-batch, two in flight (buffers: ~0.3 MB per row and card)
   bool profile = false;
 };
 
-// Called after every layer with rank 0's stream h [M, 8192] bf16 (device pointer), for checks.
-using LayerHook = std::function<void(int layer, int M, const uint16_t* h_dev, sycl::queue& q)>;
+// Called after every layer with rank 0's stream h [M, 8192] bf16 (device pointer) of the M rows from
+// position pos0, for checks. Prefill may interleave the layers of two row ranges (each range's
+// layers come in order, and per layer the ranges in position order).
+using LayerHook = std::function<void(int layer, int pos0, int M, const uint16_t* h_dev, sycl::queue& q)>;
 // Called for intermediate bf16 tensors of rank 0 (name in {"attn_mixed", "mixer_out", "mlp_mixed", "moe_out",
-// "final_mixed"}), rows of `width` elements, for checks.
-using ProbeHook = std::function<void(int layer, const char* name, int M, int width, const uint16_t* dev, sycl::queue& q)>;
+// "final_mixed"}), M rows of `width` elements from position pos0, for checks.
+using ProbeHook =
+    std::function<void(int layer, const char* name, int pos0, int M, int width, const uint16_t* dev, sycl::queue& q)>;
 
 class Qwen4 {
  public:
@@ -147,6 +150,9 @@ class Qwen4 {
 
   void set_layer_hook(LayerHook h) { hook_ = std::move(h); }
   void set_probe_hook(ProbeHook h) { probe_ = std::move(h); }
+  // prefill micro-batches: paired (two in flight) and the rows per micro-batch below which a pass
+  // stays whole (also B70_PF_PAIR / B70_PF_MIN_SPLIT)
+  void set_prefill_pairing(bool pair, int min_split) { pf_pair_ = pair, pf_min_split_ = min_split < 1 ? 1 : min_split; }
   // Checks only: replaces the router's choice for a layer. `logits` [M][256] are this step's router
   // logits (bf16-rounded, as fp32). Fill ids/weights [M][8] and return true to use them.
   using RouteOverride = std::function<bool(int layer, int M, const float* logits, int32_t* ids, float* weights)>;
@@ -223,15 +229,23 @@ class Qwen4 {
   void sub_moe(Rank* R, int l, int M);
   void sub_head(int M, const LmSampleParams& sp, int site, bool score, bool draft);
   void submit_mtp(int M, int site, int src_kind);
-  // prefill: a chunk-sized all-reduce whose sites are used in a ring (end_step after every call)
+  // prefill: all-reduces on the copy engines (sites: micro-batch x {mixer, MoE}), or as chunk-sized
+  // kernels whose sites are used in a ring (end_step after every call)
+  std::unique_ptr<rt::CopyExchange> pcx_;
   std::unique_ptr<rt::AllReduce> par_;
   int par_calls_[2] = {0, 0};
-  int32_t* pf_in_host_ = nullptr;     // host USM [tokens C | positions C | next tokens C]
-  uint16_t* pf_emb_host_ = nullptr;   // host USM PLE emb [C][2048]
-  void prefill_chunk(const int32_t* tokens, int n, int32_t next);
+  bool pf_pair_ = true;
+  int pf_min_split_ = 384;
+  int32_t* pf_in_host_[2] = {};     // host USM per micro-batch [tokens C | positions C | next tokens C]
+  uint16_t* pf_emb_host_[2] = {};   // host USM per micro-batch PLE emb [C][2048]
+  void prefill_pass(const int32_t* tokens, int na, int nb, int32_t next);
   sycl::event pf_allreduce(Rank* R, const void* in, bool bf16_in, int n);
-  void pf_attention(Rank* R, int l, int n, bool core);
-  void pf_moe(Rank* R, int l, int n);
+  void pf_send(Rank* R, int b, bool moe);
+  void pf_post(Rank* R, int b, bool moe);
+  void pf_reduce(Rank* R, int l, int b, bool moe);
+  void pf_attention(Rank* R, int l, int b, bool core);
+  void pf_mixer(Rank* R, int l, int b);
+  void pf_moe(Rank* R, int l, int b);
 };
 
 }  // namespace b70::model

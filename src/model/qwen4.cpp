@@ -218,6 +218,7 @@ struct Qwen4::Rank {
   PleHashParams hp;
   PleState ple_st;
   PleScratch ple_sc;
+  uint16_t* ple_kv_kn = nullptr;  // [2048][8192 + 2048] KN copy of key_proj | value_proj (prefill GEMM)
   uint8_t* snap = nullptr;  // prefix snapshot (save_prefix), allocated on first use
   const uint16_t* embed = nullptr;
   Linear lm_head;
@@ -242,19 +243,24 @@ struct Qwen4::Rank {
   QsaScratch qs;
   void *gdn_ws = nullptr, *glue_ws = nullptr, *cand_ws = nullptr;
 
-  // prefill(): the step's activations at chunk size (C = Qwen4Options::prefill_chunk rows). The MTP
-  // pass reuses them: token embeddings in core / y, the normed input stream in hcs.u, fc_hidden's
-  // output and the joined stream in h.
+  // prefill(): activations at chunk size (C = Qwen4Options::prefill_chunk rows). What a micro-batch
+  // keeps between its turns (its stream, the HC injection, the partials on their way to the peer) is
+  // per micro-batch; the rest is scratch of one turn.
   struct Pf {
-    int32_t* in = nullptr;  // [tokens C | positions C | next tokens C]
-    int32_t *tok = nullptr, *pos = nullptr, *next = nullptr;
-    uint16_t *emb = nullptr, *h = nullptr, *mixed = nullptr, *proj = nullptr, *core = nullptr, *y = nullptr,
-             *glue_act = nullptr, *moe_out = nullptr;
-    float *inj = nullptr, *part = nullptr, *glue_y = nullptr, *sgate = nullptr, *topk_w = nullptr, *shared = nullptr;
+    struct Mb {
+      int n = 0, pos0 = 0;
+      int32_t* in = nullptr;  // [tokens C | positions C | next tokens C]
+      int32_t *tok = nullptr, *pos = nullptr, *next = nullptr;
+      uint16_t *emb = nullptr, *h = nullptr, *moe_out = nullptr;
+      float *inj = nullptr, *part = nullptr;
+    } mb[2];
+    uint16_t *mixed = nullptr, *proj = nullptr, *core = nullptr, *y = nullptr, *glue_act = nullptr;
+    float *glue_y = nullptr, *sgate = nullptr, *topk_w = nullptr, *shared = nullptr;
     int32_t* topk_ids = nullptr;
     uint16_t *qrope = nullptr, *qsa_q = nullptr;  // attention: normed + roped queries, QSA queries
     float* qsa_scores = nullptr;
     uint32_t* qsa_bitmap = nullptr;
+    uint16_t *ple_kv = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr;  // PLE over the whole chunk
     HcKnScratch hcs;
     LinScratch ls;  // the step's split-K scratch plus a GEMM workspace
     void *gdn_ws = nullptr, *moe_ws = nullptr;
@@ -275,8 +281,16 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
   // sites: 2 per layer, the sampling barrier, then the MTP layer's two all-reduces and barrier
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * D::kHidden, 2 * D::kLayers + 4);
   par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * D::kHidden, kPfSites);
-  pf_in_host_ = sycl::malloc_host<int32_t>(3 * opt_.prefill_chunk, cl_.ctx);
-  pf_emb_host_ = sycl::malloc_host<uint16_t>(static_cast<size_t>(opt_.prefill_chunk) * kPleDim, cl_.ctx);
+  for (int b = 0; b < 2; ++b) {
+    pf_in_host_[b] = sycl::malloc_host<int32_t>(3 * opt_.prefill_chunk, cl_.ctx);
+    pf_emb_host_[b] = sycl::malloc_host<uint16_t>(static_cast<size_t>(opt_.prefill_chunk) * kPleDim, cl_.ctx);
+  }
+  // B70_PF_COPY=0: prefill all-reduces as kernels on the compute queues (no overlap); B70_PF_PAIR=0:
+  // one micro-batch per pass; B70_PF_MIN_SPLIT: rows per micro-batch below which a pass stays whole.
+  if (const char* e = std::getenv("B70_PF_COPY"); !e || std::string(e) != "0")
+    pcx_ = std::make_unique<rt::CopyExchange>(cl_, static_cast<size_t>(opt_.prefill_chunk) * D::kHidden * 4, 4);
+  if (const char* e = std::getenv("B70_PF_PAIR")) pf_pair_ = std::string(e) != "0";
+  if (const char* e = std::getenv("B70_PF_MIN_SPLIT")) pf_min_split_ = std::max(1, std::atoi(e));
   for (int r = 0; r < 2; ++r) {
     rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
     rec_draft_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
@@ -402,6 +416,8 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       S.part = R->dev<float>(ple_part_floats());
       S.counters = R->dev<uint32_t>(ple_counter_words());
       q.memset(S.counters, 0, ple_counter_words() * 4);
+      R->ple_kv_kn = R->dev<uint16_t>(static_cast<size_t>(kPleDim) * (D::kStream + kPleDim));
+      ple_kv_kn(q, P, R->ple_kv_kn);
     }
 
     // activations and scratch
@@ -492,15 +508,18 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     {
       const size_t C = opt_.prefill_chunk;
       auto& P = R->pf;
-      P.in = R->dev<int32_t>(3 * C);
-      P.tok = P.in, P.pos = P.in + C, P.next = P.in + 2 * C;
-      P.emb = R->dev<uint16_t>(C * kPleDim);
-      P.h = R->dev<uint16_t>(C * D::kStream);
+      for (auto& B : P.mb) {
+        B.in = R->dev<int32_t>(3 * C);
+        B.tok = B.in, B.pos = B.in + C, B.next = B.in + 2 * C;
+        B.emb = R->dev<uint16_t>(C * kPleDim);
+        B.h = R->dev<uint16_t>(C * D::kStream);
+        B.inj = R->dev<float>(C * 4);
+        B.part = R->dev<float>(C * D::kHidden);
+        B.moe_out = R->dev<uint16_t>(C * D::kHidden);
+      }
       P.mixed = R->dev<uint16_t>(C * D::kHidden);
-      P.inj = R->dev<float>(C * 4);
       P.proj = R->dev<uint16_t>(C * std::max(kAttnProjN, kGdnProjN));
       P.core = R->dev<uint16_t>(C * D::kHidden);
-      P.part = R->dev<float>(C * D::kHidden);
       P.y = R->dev<uint16_t>(C * D::kHidden);
       P.hcs.normed = R->dev<uint16_t>(C * D::kStream);
       P.hcs.dn = R->dev<float>(C * (256 + 4));
@@ -519,7 +538,6 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       P.topk_w = R->dev<float>(C * 8);
       P.topk_ids = R->dev<int32_t>(C * 8);
       P.shared = R->dev<float>(C * D::kHidden);
-      P.moe_out = R->dev<uint16_t>(C * D::kHidden);
       const MoeDecodeShape ms{static_cast<int>(C), D::kHidden, 512, D::kHidden, 256, 8};
       if (const std::string e = moe_prefill_check(ms); !e.empty()) throw std::runtime_error("Qwen4: moe_prefill: " + e);
       P.moe_ws = R->dev<uint8_t>(moe_prefill_workspace_bytes(ms));
@@ -527,6 +545,15 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       P.qsa_q = R->dev<uint16_t>(C * kQsaHeads * kQsaDim);
       P.qsa_scores = R->dev<float>(qsa_prefill_score_floats(cap));
       P.qsa_bitmap = R->dev<uint32_t>(qsa_bitmap_words(static_cast<int>(C), cap));
+      P.ple_kv = R->dev<uint16_t>(C * (D::kStream + kPleDim));
+      P.ple_gv = R->dev<uint16_t>(C * D::kStream);
+      P.ple_gvn = R->dev<uint16_t>(C * D::kStream);
+      if (C > kPleConvState) {
+        PleScratch sc = R->ple_sc;
+        sc.emb = P.mb[0].emb, sc.kv = P.ple_kv, sc.gv = P.ple_gv, sc.gvn = P.ple_gvn;
+        if (const std::string e = ple_prefill_check(static_cast<int>(C), R->ple_kv_kn, sc); !e.empty())
+          throw std::runtime_error("Qwen4: PLE prefill: " + e);
+      }
     }
     q.wait();
     ranks_.push_back(std::move(R));
@@ -545,8 +572,11 @@ Qwen4::~Qwen4() {
   if (tok_host_) sycl::free(tok_host_, cl_.ctx);
   if (in_host_) sycl::free(in_host_, cl_.ctx);
   if (score_host_) sycl::free(score_host_, cl_.ctx);
-  if (pf_in_host_) sycl::free(pf_in_host_, cl_.ctx);
-  if (pf_emb_host_) sycl::free(pf_emb_host_, cl_.ctx);
+  pcx_.reset();
+  for (int b = 0; b < 2; ++b) {
+    if (pf_in_host_[b]) sycl::free(pf_in_host_[b], cl_.ctx);
+    if (pf_emb_host_[b]) sycl::free(pf_emb_host_[b], cl_.ctx);
+  }
 }
 
 void Qwen4::reset() {
@@ -713,6 +743,23 @@ bool skipped(const char* label) {
     if (profile_) prof_[R->r].push_back({label, mk_ev_, mk_ev_}); \
   } while (0)
 
+// MK for an HC mix with one mark per launch (prefix.norm, .down, .inject, .act, .up, .mix): the call
+// sees `hc_ev`, the event list to fill (null when not profiling).
+#define MK_HC(prefix, with_norm, ...)                                                                      \
+  do {                                                                                                     \
+    if (skipped(prefix)) break;                                                                            \
+    std::vector<sycl::event> hc_evs_;                                                                      \
+    std::vector<sycl::event>* hc_ev = profile_ ? &hc_evs_ : nullptr;                                       \
+    (void)(__VA_ARGS__);                                                                                   \
+    static const char* const hc_n_[] = {prefix ".norm", prefix ".down", prefix ".inject",                  \
+                                        prefix ".act",  prefix ".up",   prefix ".mix"};                    \
+    const size_t first_ = (with_norm) ? 0 : 1;                                                             \
+    if (hc_evs_.size() + first_ == 6)                                                                      \
+      for (size_t i_ = 0; i_ < hc_evs_.size(); ++i_) prof_[R->r].push_back({hc_n_[i_ + first_], hc_evs_[i_], hc_evs_[i_]}); \
+    else if (!hc_evs_.empty())                                                                             \
+      prof_[R->r].push_back({prefix, hc_evs_.back(), hc_evs_.back()});                                     \
+  } while (0)
+
 // Attention core of layer l (D::kLayers: the MTP layer) on R->mixed rows at positions pos: projections,
 // QSA selection, attention -> R->core.
 void Qwen4::sub_attention(Rank* R, int l, int M, const int32_t* pos) {
@@ -784,7 +831,7 @@ void Qwen4::sub_moe(Rank* R, int l, int M) {
   auto& q = *R->q;
   auto& Ly = R->layer_at(l);
   MK("hc.mlp", hc_kn_mix(q, M, Ly.mlp_hc, R->hcs, R->ls, R->mixed, R->inj));
-  if (probe_ && R->r == 0 && l < D::kLayers) probe_(l, "mlp_mixed", M, D::kHidden, R->mixed, q);
+  if (probe_ && R->r == 0 && l < D::kLayers) probe_(l, "mlp_mixed", pos_, M, D::kHidden, R->mixed, q);
   MoeGlueShape gls;
   gls.M = M;
   MK("moe_router", linear(q, Ly.router, M, R->mixed, D::kHidden, R->glue_y, kGlueLd, LinOut::F32Round, R->ls));
@@ -1125,7 +1172,7 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
       // hc_norm of this HC was fused into the previous combine, except after the embedding and PLE
       if (l == 0 || l == D::kPleLayer) MK("hc.attn", hc_kn_forward(q, M, Ly.attn_hc, R->h, R->hcs, R->ls, R->mixed, R->inj));
       else MK("hc.attn", hc_kn_mix(q, M, Ly.attn_hc, R->hcs, R->ls, R->mixed, R->inj));
-      if (probe_ && r == 0) probe_(l, "attn_mixed", M, D::kHidden, R->mixed, q);
+      if (probe_ && r == 0) probe_(l, "attn_mixed", pos_, M, D::kHidden, R->mixed, q);
       if (D::is_attention(l)) {
         sub_attention(R.get(), l, M, R->pos);
       } else {
@@ -1161,7 +1208,7 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
 
     }
     // Both ranks' mixer work (and its all-reduce) is submitted: probes may now wait on rank 0.
-    if (probe_) probe_(l, "mixer_out", M, D::kHidden, ranks_[0]->y, *ranks_[0]->q);
+    if (probe_) probe_(l, "mixer_out", pos_, M, D::kHidden, ranks_[0]->y, *ranks_[0]->q);
     for (auto& R : ranks_) {
       auto& q = *R->q;
       const int r = R->r;
@@ -1175,8 +1222,8 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
         MK("hc_combine", hc_combine_norm(q, M, R->h, R->y, R->inj, R->h, nw, R->hcs.normed));
       }
     }
-    if (probe_) probe_(l, "moe_out", M, D::kHidden, ranks_[0]->y, *ranks_[0]->q);
-    if (hook_) hook_(l, M, ranks_[0]->h, *ranks_[0]->q);
+    if (probe_) probe_(l, "moe_out", pos_, M, D::kHidden, ranks_[0]->y, *ranks_[0]->q);
+    if (hook_) hook_(l, pos_, M, ranks_[0]->h, *ranks_[0]->q);
   }
 
   // ---- head ----
@@ -1249,16 +1296,22 @@ void Qwen4::prefill(const int32_t* tokens, int n, int32_t next) {
   if (pos_ + n > opt_.capacity) throw std::runtime_error("Qwen4::prefill: sequence exceeds capacity");
   if (route_) throw std::runtime_error("Qwen4::prefill: route overrides are for step() only");
   const int C = opt_.prefill_chunk;
-  for (int i = 0; i < n; i += C) {
-    const int c = std::min(C, n - i);
-    prefill_chunk(tokens + i, c, i + c < n ? tokens[i + c] : next);
+  // Paired: passes of up to 2C rows as two micro-batches, so that one computes while the other's
+  // all-reduce crosses the link. A pass splits once it has 2 * pf_min_split_ rows (each micro-batch
+  // reads every weight again, the MoE's above all) or more than C.
+  const bool pair = pf_pair_;
+  for (int i = 0; i < n;) {
+    const int r = std::min(pair ? 2 * C : C, n - i);
+    const int na = (pair && r >= 2 * pf_min_split_) || r > C ? (r + 1) / 2 : r;
+    prefill_pass(tokens + i, na, r - na, i + r < n ? tokens[i + r] : next);
+    i += r;
   }
 }
 
-// All-reduce of n elements of this rank's partial into pf.y (bf16). The sites are reused around a
-// ring with a new tag per call (end_step): a rank starts a site's next use only after the call before
-// it, which waited for the peer's flag of that call, so the peer had finished reading this site's
-// data (in-order queues).
+// Kernel all-reduce (B70_PF_COPY=0) of n elements of this rank's partial into pf.y (bf16). The sites
+// are reused around a ring with a new tag per call (end_step): a rank starts a site's next use only
+// after the call before it, which waited for the peer's flag of that call, so the peer had finished
+// reading this site's data (in-order queues).
 sycl::event Qwen4::pf_allreduce(Rank* R, const void* in, bool bf16_in, int n) {
   const int r = R->r;
   const int site = par_calls_[r]++ % kPfSites;
@@ -1268,20 +1321,61 @@ sycl::event Qwen4::pf_allreduce(Rank* R, const void* in, bool bf16_in, int n) {
   return e;
 }
 
-// Attention of layer l (D::kLayers: the MTP layer) for a chunk's n rows of pf.mixed: one GEMM for the
-// projections, then QSA, prep and (with core) attention on 8-row slices in position order, each slice
-// seeing the cache rows the slices before it wrote.
-void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
+// Micro-batch b's partial (mixer or MoE) leaves for the peer on the copy engine once the compute
+// queue has produced it (copy path only; the kernel path does everything in pf_reduce).
+void Qwen4::pf_send(Rank* R, int b, bool moe) {
+  if (!pcx_) return;
+  auto& B = R->pf.mb[b];
+  const size_t count = static_cast<size_t>(B.n) * D::kHidden;
+  pcx_->send(R->r, 2 * b + moe, moe ? static_cast<const void*>(B.moe_out) : B.part, count * (moe ? 2 : 4),
+             R->q->ext_oneapi_submit_barrier());
+}
+
+// The peer's partial of micro-batch b on its way into this card, queued right behind both sends.
+void Qwen4::pf_post(Rank* R, int b, bool moe) {
+  if (!pcx_) return;
+  const size_t count = static_cast<size_t>(R->pf.mb[b].n) * D::kHidden;
+  pcx_->post(R->r, 2 * b + moe, count * (moe ? 2 : 4));
+}
+
+// Micro-batch b's all-reduce (the mixer's or the MoE's of layer l) into pf.y, then the residual
+// combine: after the mixer with the MLP's input norm, after the MoE with the next layer's (or the
+// final) one; plain before the PLE layer, which norms after its own update.
+void Qwen4::pf_reduce(Rank* R, int l, int b, bool moe) {
   auto& q = *R->q;
   auto& P = R->pf;
+  auto& B = P.mb[b];
+  const int n = B.n, count = n * D::kHidden;
+  if (pcx_) {
+    MK("allreduce", moe ? pcx_->reduce_bf16in(R->r, 2 * b + 1, B.moe_out, P.y, count)
+                        : pcx_->reduce(R->r, 2 * b, B.part, P.y, count));
+  } else {
+    MK("allreduce", moe ? pf_allreduce(R, B.moe_out, true, count) : pf_allreduce(R, B.part, false, count));
+  }
+  if (!moe) {
+    MK("hc_combine", hc_combine_norm(q, n, B.h, P.y, B.inj, B.h, R->layer[l].mlp_hc.norm_w, P.hcs.normed));
+  } else if (l + 1 == D::kPleLayer) {
+    MK("hc_combine", hc_combine(q, n, B.h, P.y, B.inj, B.h));
+  } else {
+    const uint16_t* nw = l + 1 < D::kLayers ? R->layer[l + 1].attn_hc.norm_w : R->final_hc.norm_w;
+    MK("hc_combine", hc_combine_norm(q, n, B.h, P.y, B.inj, B.h, nw, P.hcs.normed));
+  }
+}
+
+// Attention of layer l (D::kLayers: the MTP layer) for micro-batch b's rows of pf.mixed: one GEMM for
+// the projections, then QSA (caches; for attention also the selections), the K / V cache rows and
+// normed queries, and (with core) attention over every row, each seeing the cache rows before it.
+void Qwen4::pf_attention(Rank* R, int l, int b, bool core) {
+  auto& q = *R->q;
+  auto& P = R->pf;
+  auto& B = P.mb[b];
+  const int n = B.n;
   auto& Ly = R->layer_at(l);
   MK("proj_in.attn", linear(q, Ly.in, n, P.mixed, D::kHidden, P.proj, kAttnProjN, LinOut::Bf16, P.ls));
-  // the whole chunk at once: QSA (caches; for attention also the selections), the K / V cache rows
-  // and normed queries, then attention over every row
   QsaPrefillDesc qd;
   qd.M = n;
-  qd.pos0 = pos_;
-  qd.pos = P.pos;
+  qd.pos0 = B.pos0;
+  qd.pos = B.pos;
   qd.qk = P.proj + 4608;
   qd.ldqk = kAttnProjN;
   qd.q_norm_w = Ly.iq_norm;
@@ -1298,7 +1392,7 @@ void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
   MK("qsa", qsa_prefill(q, qd));
   AttnPrepDesc pd;
   pd.M = n;
-  pd.pos = P.pos;
+  pd.pos = B.pos;
   pd.qg = P.proj;
   pd.ldqg = kAttnProjN;
   pd.k = P.proj + 4096;
@@ -1315,7 +1409,7 @@ void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
   if (!core) return;
   AttnPrefillDesc ad;
   ad.M = n;
-  ad.pos0 = pos_;
+  ad.pos0 = B.pos0;
   ad.q = P.qrope;
   ad.gate = P.proj + 256;
   ad.ldg = kAttnProjN;
@@ -1328,15 +1422,72 @@ void Qwen4::pf_attention(Rank* R, int l, int n, bool core) {
   MK("attention", attention_prefill(q, ad));
 }
 
-// MoE block of layer l for a chunk (as sub_moe): router, shared expert and routing over all rows, then
-// the routed experts grouped by expert (moe_prefill) -> pf.moe_out.
-void Qwen4::pf_moe(Rank* R, int l, int n) {
+// Mixer of layer l for micro-batch b (its stream already combined and normed): PLE on its layer, the
+// HC mix, attention or GDN, the output projection; the partial then leaves for the peer.
+void Qwen4::pf_mixer(Rank* R, int l, int b) {
+  constexpr int H = D::kHidden, S = D::kStream;
+  auto& q = *R->q;
+  auto& Ly = R->layer[l];
+  auto& P = R->pf;
+  auto& B = P.mb[b];
+  const int n = B.n;
+  if (l == D::kPleLayer && n > kPleConvState) {
+    PleScratch sc = R->ple_sc;
+    sc.emb = B.emb, sc.kv = P.ple_kv, sc.gv = P.ple_gv, sc.gvn = P.ple_gvn;
+    MK("ple", ple_apply_prefill(q, n, B.h, R->ple, R->ple_kv_kn, R->ple_st, sc));
+  } else if (l == D::kPleLayer) {
+    for (int m0 = 0; m0 < n; m0 += D::kMaxM) {
+      PleScratch sc = R->ple_sc;
+      sc.emb = B.emb + static_cast<size_t>(m0) * kPleDim;
+      MK("ple", ple_apply(q, std::min(D::kMaxM, n - m0), B.h + static_cast<size_t>(m0) * S, R->ple, R->ple_st, sc,
+                          false));
+    }
+  }
+  if (l == 0 || l == D::kPleLayer)
+    MK_HC("hc.attn", true, hc_kn_forward(q, n, Ly.attn_hc, B.h, P.hcs, P.ls, P.mixed, B.inj, hc_ev));
+  else
+    MK_HC("hc.attn", false, hc_kn_mix(q, n, Ly.attn_hc, P.hcs, P.ls, P.mixed, B.inj, hc_ev));
+  if (D::is_attention(l)) {
+    pf_attention(R, l, b, true);
+  } else {
+    MK("proj_in.gdn", linear(q, Ly.in, n, P.mixed, H, P.proj, kGdnProjN, LinOut::Bf16, P.ls));
+    MK("proj_in.ab", linear(q, Ly.in_ab, n, P.mixed, H, P.proj + Ly.in.N, kGdnProjN, LinOut::Bf16, P.ls));
+    GdnArgs ga{};
+    ga.qkv = P.proj;
+    ga.ld_qkv = kGdnProjN;
+    ga.z = P.proj + 4096;
+    ga.ld_z = kGdnProjN;
+    ga.a = P.proj + 6144;
+    ga.ld_a = kGdnProjN;
+    ga.b = P.proj + 6160;
+    ga.ld_b = kGdnProjN;
+    ga.conv_w = Ly.conv_w;
+    ga.A_log = Ly.A_log;
+    ga.dt_bias = Ly.dt_bias;
+    ga.norm_w = Ly.gnorm;
+    ga.conv_state = Ly.conv_state;
+    ga.state = Ly.state;
+    ga.out = P.core;
+    ga.ld_out = H;
+    ga.workspace = P.gdn_ws;
+    MK("gdn", gdn_forward(q, GdnShape{n}, ga));
+  }
+  MK("proj_out", linear(q, Ly.out, n, P.core, H, B.part, H, LinOut::F32, P.ls));
+  pf_send(R, b, false);
+}
+
+// MoE block of layer l for micro-batch b (as sub_moe): HC mix, router, shared expert and routing over
+// all rows, then the routed experts grouped by expert (moe_prefill) -> mb.moe_out, which then leaves
+// for the peer.
+void Qwen4::pf_moe(Rank* R, int l, int b) {
   constexpr int H = D::kHidden;
   auto& q = *R->q;
   auto& Ly = R->layer_at(l);
   auto& P = R->pf;
-  MK("hc.mlp", hc_kn_mix(q, n, Ly.mlp_hc, P.hcs, P.ls, P.mixed, P.inj));
-  if (probe_ && R->r == 0) probe_(l, "mlp_mixed", n, H, P.mixed, q);
+  auto& B = P.mb[b];
+  const int n = B.n;
+  MK_HC("hc.mlp", false, hc_kn_mix(q, n, Ly.mlp_hc, P.hcs, P.ls, P.mixed, B.inj, hc_ev));
+  if (probe_ && R->r == 0) probe_(l, "mlp_mixed", B.pos0, n, H, P.mixed, q);
   MoeGlueShape gls;
   gls.M = n;
   MK("moe_router", linear(q, Ly.router, n, P.mixed, H, P.glue_y, kGlueLd, LinOut::F32Round, P.ls));
@@ -1345,140 +1496,122 @@ void Qwen4::pf_moe(Rank* R, int l, int n) {
   MK("moe_route", moe_route(q, gls, ra));
   MK("moe_shared_down", linear(q, Ly.sdown, n, P.glue_act, 256, P.shared, H, LinOut::F32, P.ls));
   const MoeDecodeShape ms{n, H, 512, H, 256, 8};
-  MoeDecodeArgs ma{P.moe_out, P.mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w, P.topk_ids,
+  MoeDecodeArgs ma{B.moe_out, P.mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w, P.topk_ids,
                    static_cast<float*>(P.moe_ws), P.shared, P.sgate};
   MK("moe_prefill", moe_prefill(q, ms, ma, H));
+  pf_send(R, b, true);
 }
 
-void Qwen4::prefill_chunk(const int32_t* tokens, int n, int32_t next) {
+// One pass: na rows, then (paired) nb more. Per layer the micro-batches take turns: A's mixer, B's
+// mixer (while A's partial crosses), A's MoE (while B's crosses), B's MoE, ... Every cache and state
+// (GDN, conv, KV, QSA, PLE) is written by A before B reads it, in queue order.
+void Qwen4::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next) {
   constexpr int H = D::kHidden, S = D::kStream;
   const int C = opt_.prefill_chunk;
-  int32_t* in = pf_in_host_;
-  for (int m = 0; m < n; ++m) {
-    in[m] = tokens[m];
-    in[C + m] = pos_ + m;
-    in[2 * C + m] = m + 1 < n ? tokens[m + 1] : next;
-  }
-  ple_gather_host(ranks_[0]->hp, ple_table_, ranks_[0]->ple.scale, ple_ctx_, tokens, n, pf_emb_host_);
-  for (auto& Rp : ranks_) {
-    Rank* R = Rp.get();
-    auto& q = *R->q;
-    auto& P = R->pf;
-    q.memcpy(P.in, in, static_cast<size_t>(3 * C) * 4);
-    q.memcpy(P.emb, pf_emb_host_, static_cast<size_t>(n) * kPleDim * 2);
-    const uint16_t* emb = R->embed;
-    const int32_t* tok = P.tok;
-    uint16_t* h = P.h;
-    MK("embed", q.parallel_for(sycl::range<2>(n, S / 8), [=](sycl::id<2> i) {
-      const int m = i[0], c = i[1] * 8;
-      const size_t src = static_cast<size_t>(tok[m]) * H + (c % H);
-      *reinterpret_cast<sycl::vec<uint16_t, 8>*>(h + static_cast<size_t>(m) * S + c) =
-          *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + src);
-    }));
+  const int nmb = nb > 0 ? 2 : 1;
+  for (int b = 0; b < nmb; ++b) {
+    const int32_t* t = tokens + (b ? na : 0);
+    const int n = b ? nb : na, p0 = pos_ + (b ? na : 0);
+    const int32_t nx = b == 0 && nb > 0 ? tokens[na] : next;
+    int32_t* in = pf_in_host_[b];
+    for (int m = 0; m < n; ++m) {
+      in[m] = t[m];
+      in[C + m] = p0 + m;
+      in[2 * C + m] = m + 1 < n ? t[m + 1] : nx;
+    }
+    ple_gather_host(ranks_[0]->hp, ple_table_, ranks_[0]->ple.scale, ple_ctx_, t, n, pf_emb_host_[b]);
+    for (auto& Rp : ranks_) {
+      Rank* R = Rp.get();
+      auto& q = *R->q;
+      auto& B = R->pf.mb[b];
+      B.n = n, B.pos0 = p0;
+      q.memcpy(B.in, in, static_cast<size_t>(3 * C) * 4);
+      q.memcpy(B.emb, pf_emb_host_[b], static_cast<size_t>(n) * kPleDim * 2);
+      const uint16_t* emb = R->embed;
+      const int32_t* tok = B.tok;
+      uint16_t* h = B.h;
+      MK("embed", q.parallel_for(sycl::range<2>(n, S / 8), [=](sycl::id<2> i) {
+        const int m = i[0], c = i[1] * 8;
+        const size_t src = static_cast<size_t>(tok[m]) * H + (c % H);
+        *reinterpret_cast<sycl::vec<uint16_t, 8>*>(h + static_cast<size_t>(m) * S + c) =
+            *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + src);
+      }));
+    }
   }
 
+  auto each = [&](auto fn) {
+    for (auto& Rp : ranks_) fn(Rp.get());
+  };
+  auto after_moe = [&](int l, int b) {  // the MoE all-reduce and combine of layer l, then probes
+    each([&](Rank* R) { pf_reduce(R, l, b, true); });
+    const auto& B = ranks_[0]->pf.mb[b];
+    if (probe_) probe_(l, "moe_out", B.pos0, B.n, H, ranks_[0]->pf.y, *ranks_[0]->q);
+    if (hook_) hook_(l, B.pos0, B.n, B.h, *ranks_[0]->q);
+  };
   for (int l = 0; l < D::kLayers; ++l) {
-    for (auto& Rp : ranks_) {
-      Rank* R = Rp.get();
-      auto& q = *R->q;
-      auto& Ly = R->layer[l];
-      auto& P = R->pf;
-      if (l == D::kPleLayer)
-        for (int m0 = 0; m0 < n; m0 += D::kMaxM) {
-          PleScratch sc = R->ple_sc;
-          sc.emb = P.emb + static_cast<size_t>(m0) * kPleDim;
-          MK("ple", ple_apply(q, std::min(D::kMaxM, n - m0), P.h + static_cast<size_t>(m0) * S, R->ple, R->ple_st, sc,
-                              false));
-        }
-      if (l == 0 || l == D::kPleLayer) MK("hc.attn", hc_kn_forward(q, n, Ly.attn_hc, P.h, P.hcs, P.ls, P.mixed, P.inj));
-      else MK("hc.attn", hc_kn_mix(q, n, Ly.attn_hc, P.hcs, P.ls, P.mixed, P.inj));
-      if (probe_ && R->r == 0) probe_(l, "attn_mixed", n, H, P.mixed, q);
-      if (D::is_attention(l)) {
-        pf_attention(R, l, n, true);
-      } else {
-        MK("proj_in.gdn", linear(q, Ly.in, n, P.mixed, H, P.proj, kGdnProjN, LinOut::Bf16, P.ls));
-        MK("proj_in.ab", linear(q, Ly.in_ab, n, P.mixed, H, P.proj + Ly.in.N, kGdnProjN, LinOut::Bf16, P.ls));
-        GdnArgs ga{};
-        ga.qkv = P.proj;
-        ga.ld_qkv = kGdnProjN;
-        ga.z = P.proj + 4096;
-        ga.ld_z = kGdnProjN;
-        ga.a = P.proj + 6144;
-        ga.ld_a = kGdnProjN;
-        ga.b = P.proj + 6160;
-        ga.ld_b = kGdnProjN;
-        ga.conv_w = Ly.conv_w;
-        ga.A_log = Ly.A_log;
-        ga.dt_bias = Ly.dt_bias;
-        ga.norm_w = Ly.gnorm;
-        ga.conv_state = Ly.conv_state;
-        ga.state = Ly.state;
-        ga.out = P.core;
-        ga.ld_out = H;
-        ga.workspace = P.gdn_ws;
-        MK("gdn", gdn_forward(q, GdnShape{n}, ga));
-      }
-      MK("proj_out", linear(q, Ly.out, n, P.core, H, P.part, H, LinOut::F32, P.ls));
-      MK("allreduce", pf_allreduce(R, P.part, false, n * H));
-      MK("hc_combine", hc_combine_norm(q, n, P.h, P.y, P.inj, P.h, Ly.mlp_hc.norm_w, P.hcs.normed));
+    for (int b = 0; b < nmb; ++b) {
+      if (l > 0) after_moe(l - 1, b);
+      each([&](Rank* R) { pf_mixer(R, l, b); });
+      each([&](Rank* R) { pf_post(R, b, false); });
+      const auto& B = ranks_[0]->pf.mb[b];
+      if (probe_) probe_(l, "attn_mixed", B.pos0, B.n, H, ranks_[0]->pf.mixed, *ranks_[0]->q);
     }
-    if (probe_) probe_(l, "mixer_out", n, H, ranks_[0]->pf.y, *ranks_[0]->q);
-    for (auto& Rp : ranks_) {
-      Rank* R = Rp.get();
-      auto& q = *R->q;
-      auto& P = R->pf;
-      pf_moe(R, l, n);
-      MK("allreduce", pf_allreduce(R, P.moe_out, true, n * H));
-      if (l + 1 == D::kPleLayer) {
-        MK("hc_combine", hc_combine(q, n, P.h, P.y, P.inj, P.h));
-      } else {
-        const uint16_t* nw = l + 1 < D::kLayers ? R->layer[l + 1].attn_hc.norm_w : R->final_hc.norm_w;
-        MK("hc_combine", hc_combine_norm(q, n, P.h, P.y, P.inj, P.h, nw, P.hcs.normed));
-      }
+    for (int b = 0; b < nmb; ++b) {
+      each([&](Rank* R) { pf_reduce(R, l, b, false); });
+      const auto& B = ranks_[0]->pf.mb[b];
+      if (probe_) probe_(l, "mixer_out", B.pos0, B.n, H, ranks_[0]->pf.y, *ranks_[0]->q);
+      each([&](Rank* R) { pf_moe(R, l, b); });
+      each([&](Rank* R) { pf_post(R, b, true); });
     }
-    if (probe_) probe_(l, "moe_out", n, H, ranks_[0]->pf.y, *ranks_[0]->q);
-    if (hook_) hook_(l, n, ranks_[0]->pf.h, *ranks_[0]->q);
   }
+  for (int b = 0; b < nmb; ++b) after_moe(D::kLayers - 1, b);
 
   // MTP layer: only its cache writes matter for the prompt (indexer keys, pooled blocks, KV), so it
   // stops after attention prep. Row m joins the final stream at position p with the token at p + 1.
+  // Its scratch: token embeddings in core / y, the normed input stream in hcs.u, fc_hidden's output
+  // and the joined stream in the micro-batch's h.
   if (mtp_) {
-    for (auto& Rp : ranks_) {
-      Rank* R = Rp.get();
-      auto& q = *R->q;
-      auto& P = R->pf;
-      const uint16_t* emb = R->embed;
-      const int32_t* tok = P.next;
-      uint16_t *e = P.core, *e2 = P.y, *hn = P.hcs.u, *h = P.h;
-      MK("mtp.embed", q.parallel_for(sycl::range<2>(n, H / 8), [=](sycl::id<2> i) {
-        const int m = i[0], c = i[1] * 8;
-        *reinterpret_cast<sycl::vec<uint16_t, 8>*>(e + static_cast<size_t>(m) * H + c) =
-            *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + static_cast<size_t>(tok[m]) * H + c);
-      }));
-      RmsNormDesc ne;
-      ne.rows = n, ne.n = H, ne.group = H, ne.x = e, ne.ldx = H, ne.out = e, ne.ldo = H, ne.w = R->mtp_norm_emb,
-      ne.w_len = H, ne.eps = 1e-6f;
-      MK("mtp.norm", rmsnorm(q, ne));
-      RmsNormDesc nh;
-      nh.rows = n, nh.n = S, nh.group = S, nh.x = h, nh.ldx = S, nh.out = hn, nh.ldo = S, nh.w = R->mtp_norm_hid,
-      nh.w_len = S, nh.eps = 1e-6f;
-      MK("mtp.norm", rmsnorm(q, nh));
-      MK("mtp.fc", linear(q, R->fc_emb, n, e, H, e2, H, LinOut::Bf16, P.ls));
-      MK("mtp.fc", linear(q, R->fc_hid, 4 * n, hn, H, h, H, LinOut::Bf16, P.ls));  // [n][4][2048] rows
-      MK("mtp.join", q.parallel_for(sycl::range<2>(n, S), [=](sycl::id<2> i) {
-        const int m = i[0], c = i[1];
-        const size_t o = static_cast<size_t>(m) * S + c;
-        h[o] = dev::float_to_bf16(dev::bf16_to_float(e2[static_cast<size_t>(m) * H + c % H]) + dev::bf16_to_float(h[o]));
-      }));
-      MK("hc.attn", hc_kn_forward(q, n, R->mtp.attn_hc, P.h, P.hcs, P.ls, P.mixed, P.inj));
-      pf_attention(R, D::kLayers, n, false);
-    }
+    for (int b = 0; b < nmb; ++b)
+      for (auto& Rp : ranks_) {
+        Rank* R = Rp.get();
+        auto& q = *R->q;
+        auto& P = R->pf;
+        auto& B = P.mb[b];
+        const int n = B.n;
+        const uint16_t* emb = R->embed;
+        const int32_t* tok = B.next;
+        uint16_t *e = P.core, *e2 = P.y, *hn = P.hcs.u, *h = B.h;
+        MK("mtp.embed", q.parallel_for(sycl::range<2>(n, H / 8), [=](sycl::id<2> i) {
+          const int m = i[0], c = i[1] * 8;
+          *reinterpret_cast<sycl::vec<uint16_t, 8>*>(e + static_cast<size_t>(m) * H + c) =
+              *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + static_cast<size_t>(tok[m]) * H + c);
+        }));
+        RmsNormDesc ne;
+        ne.rows = n, ne.n = H, ne.group = H, ne.x = e, ne.ldx = H, ne.out = e, ne.ldo = H, ne.w = R->mtp_norm_emb,
+        ne.w_len = H, ne.eps = 1e-6f;
+        MK("mtp.norm", rmsnorm(q, ne));
+        RmsNormDesc nh;
+        nh.rows = n, nh.n = S, nh.group = S, nh.x = h, nh.ldx = S, nh.out = hn, nh.ldo = S, nh.w = R->mtp_norm_hid,
+        nh.w_len = S, nh.eps = 1e-6f;
+        MK("mtp.norm", rmsnorm(q, nh));
+        MK("mtp.fc", linear(q, R->fc_emb, n, e, H, e2, H, LinOut::Bf16, P.ls));
+        MK("mtp.fc", linear(q, R->fc_hid, 4 * n, hn, H, h, H, LinOut::Bf16, P.ls));  // [n][4][2048] rows
+        MK("mtp.join", q.parallel_for(sycl::range<2>(n, S), [=](sycl::id<2> i) {
+          const int m = i[0], c = i[1];
+          const size_t o = static_cast<size_t>(m) * S + c;
+          h[o] = dev::float_to_bf16(dev::bf16_to_float(e2[static_cast<size_t>(m) * H + c % H]) + dev::bf16_to_float(h[o]));
+        }));
+        MK_HC("hc.attn", true, hc_kn_forward(q, n, R->mtp.attn_hc, h, P.hcs, P.ls, P.mixed, B.inj, hc_ev));
+        pf_attention(R, D::kLayers, b, false);
+      }
   }
   for (auto& q : cl_.q) q.wait();
+  if (pcx_) pcx_->wait();
   par_->check();
-  pos_ += n;
+  pos_ += na + nb;
 }
 #undef MK
+#undef MK_HC
 
 std::vector<std::pair<std::string, double>> Qwen4::take_profile(int rank) {
   // In-order queue: each mark's time is the gap from the previous mark's end to its own end.

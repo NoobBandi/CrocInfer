@@ -134,12 +134,11 @@ int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
     want[l] = oracle::load_npy(dir + nm);
   }
   std::vector<Err> err(D::kLayers);
-  int row0 = 0;
-  eng.set_layer_hook([&](int l, int M, const uint16_t* h, sycl::queue& q) {
+  int row0 = 0;  // first row of a step (the router override)
+  eng.set_layer_hook([&](int l, int pos0, int M, const uint16_t* h, sycl::queue& q) {
     std::vector<uint16_t> got(static_cast<size_t>(M) * D::kStream);
     q.memcpy(got.data(), h, got.size() * 2).wait();
-    err[l].add(got.data(), want[l].as<uint16_t>() + static_cast<size_t>(row0) * D::kStream, got.size());
-    if (use_prefill && l == D::kLayers - 1) row0 += M;  // prefill: chunks of any size, then the last row
+    err[l].add(got.data(), want[l].as<uint16_t>() + static_cast<size_t>(pos0) * D::kStream, got.size());
   });
   const char* pnames[4] = {"attn_mixed", "mixer_out", "mlp_mixed", "moe_out"};
   const char* dnames[4] = {"attn_hc.mixed_input", "mixer_out", "mlp_hc.mixed_input", "moe.out"};
@@ -151,12 +150,12 @@ int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
       std::snprintf(nm, sizeof nm, "/prefill/L%02d.%s.npy", l, dnames[i]);
       if (oracle::exists(dir + nm)) pwant[std::to_string(l) + pnames[i]] = oracle::load_npy(dir + nm);
     }
-  eng.set_probe_hook([&](int l, const char* name, int M, int width, const uint16_t* d, sycl::queue& q) {
+  eng.set_probe_hook([&](int l, const char* name, int pos0, int M, int width, const uint16_t* d, sycl::queue& q) {
     auto it = pwant.find(std::to_string(l) + name);
     if (it == pwant.end()) return;
     std::vector<uint16_t> got(static_cast<size_t>(M) * width);
     q.memcpy(got.data(), d, got.size() * 2).wait();
-    perr[std::to_string(l) + name].add(got.data(), it->second.as<uint16_t>() + static_cast<size_t>(row0) * width,
+    perr[std::to_string(l) + name].add(got.data(), it->second.as<uint16_t>() + static_cast<size_t>(pos0) * width,
                                        got.size());
   });
   std::vector<oracle::Array> rid(D::kLayers), rw(D::kLayers);
@@ -321,11 +320,9 @@ int run_prefill_check(model::Qwen4& eng, const std::string& model_dir, int n, co
     auto& R = run[k];
     step_rows = k == 2 ? 4 : 8;
     R.fin.assign(static_cast<size_t>(P) * S, 0);
-    int row0 = 0;
-    eng.set_layer_hook([&](int l, int M, const uint16_t* h, sycl::queue& q) {
-      if (l != D::kLayers - 1 || row0 >= P) return;
-      q.memcpy(R.fin.data() + static_cast<size_t>(row0) * S, h, static_cast<size_t>(M) * S * 2).wait();
-      row0 += M;
+    eng.set_layer_hook([&](int l, int pos0, int M, const uint16_t* h, sycl::queue& q) {
+      if (l != D::kLayers - 1 || pos0 >= P) return;
+      q.memcpy(R.fin.data() + static_cast<size_t>(pos0) * S, h, static_cast<size_t>(std::min(M, P - pos0)) * S * 2).wait();
     });
     eng.reset();
     k == 1 ? pre() : steps();
@@ -470,6 +467,51 @@ int run_profile(model::Qwen4& eng, int n) {
 
 // Graph-mode decode timing without text: n greedy steps after an 8-token warm-up.
 // Steps of M tokens each (M > 1: the cost of a speculative verify step of M rows).
+// Prefill throughput over prompt sizes (plain text tokens), with micro-batch pairing off and at a few
+// split thresholds: best of 3 runs each.
+int run_prefill_bench(model::Qwen4& eng, const std::string& model_dir, const std::string& sizes, const std::string& file) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  const std::string text = oracle::slurp(file);
+  std::vector<int32_t> ids;
+  std::vector<int> ns;
+  for (size_t a = 0; a < sizes.size();) {
+    size_t b = sizes.find(',', a);
+    if (b == std::string::npos) b = sizes.size();
+    ns.push_back(std::stoi(sizes.substr(a, b - a)));
+    a = b + 1;
+  }
+  const int need = *std::max_element(ns.begin(), ns.end()) + 1;
+  while (static_cast<int>(ids.size()) < need) {
+    const auto t = tk.encode(text, false);
+    ids.insert(ids.end(), t.begin(), t.end());
+  }
+  struct Mode {
+    const char* name;
+    bool pair;
+    int split;
+  } modes[] = {{"one", false, 1}, {"split256", true, 256}, {"split384", true, 384}, {"split512", true, 512}};
+  std::printf("prefill tok/s  ");
+  for (auto& m : modes) std::printf(" %9s", m.name);
+  std::printf("\n");
+  for (int n : ns) {
+    std::printf("  n=%-6d     ", n);
+    for (auto& m : modes) {
+      eng.set_prefill_pairing(m.pair, m.split);
+      double best = 1e30;
+      for (int rep = 0; rep < 3; ++rep) {
+        eng.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        eng.prefill(ids.data(), n, ids[n]);
+        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      }
+      std::printf(" %9.0f", n / best);
+    }
+    std::printf("\n");
+  }
+  eng.set_prefill_pairing(true, 384);
+  return 0;
+}
+
 int run_decode_bench(model::Qwen4& eng, int n, int M) {
   LmSampleParams greedy;
   greedy.temperature = 0;
@@ -694,6 +736,9 @@ int main(int argc, char** argv) {
     if (pf_n > 0)
       return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "docs/ROADMAP.md"),
                                std::stoi(arg(argc, argv, "--gen", "64")), pf_prof);
+    const std::string pf_sizes = arg(argc, argv, "--prefill-bench", "");
+    if (!pf_sizes.empty())
+      return run_prefill_bench(eng, arg(argc, argv, "--model"), pf_sizes, arg(argc, argv, "--text-file", "docs/ROADMAP.md"));
     const int dec_n = std::stoi(arg(argc, argv, "--decode-bench", "0"));
     if (dec_n > 0) return run_decode_bench(eng, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));
     const int spec_n = std::stoi(arg(argc, argv, "--spec-bench", "0"));

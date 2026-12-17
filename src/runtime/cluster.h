@@ -11,6 +11,8 @@
 
 #include <sycl/sycl.hpp>
 
+#include <array>
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -127,6 +129,45 @@ class AllReduce {
   uint32_t* flags_ = nullptr;   // host USM [site][rank][groups][16]
   uint32_t* error_ = nullptr;   // host USM [rank][16]
   uint32_t* step_[kWorld] = {};  // device USM, one counter per rank
+};
+
+// All-reduce of large partials (prefill) on the copy engines, so that the transfer runs while the
+// compute queues keep working (on other rows): send() copies this rank's partial into its host slot
+// (D2H) once `dep` is done; post() copies the peer's slot into this rank's receive buffer (H2D) once
+// the peer's send is done (a cross-device event dependency: nothing spins); reduce() sums both
+// partials on the compute queue in a fixed order (rank 0's first, so both ranks get the same bits;
+// the same bits as AllReduce) into out (bf16), after the post (it posts itself if not yet done).
+// `mine` must stay unchanged until that sum ran. A site's host slot is reused only after the peer
+// has read it and its receive buffer only after the last sum, so any number of sites >= 1 works as a
+// ring. Per site, call send() for both ranks before post() or reduce() for either. One in-order
+// copy queue per card serves both directions in submission order: post each site right after its
+// sends, so that a later send waiting for its producer does not hold the receive back.
+class CopyExchange {
+ public:
+  CopyExchange(Cluster& cluster, size_t max_bytes, int sites);
+  ~CopyExchange();
+  CopyExchange(const CopyExchange&) = delete;
+  CopyExchange& operator=(const CopyExchange&) = delete;
+
+  void send(int rank, int site, const void* part, size_t bytes, const sycl::event& dep);
+  void post(int rank, int site, size_t bytes);
+  // n elements (n % 8 == 0) of fp32 partials
+  sycl::event reduce(int rank, int site, const float* mine, uint16_t* out, int n);
+  // n elements (n % 8 == 0) of bf16 partials, summed in fp32
+  sycl::event reduce_bf16in(int rank, int site, const uint16_t* mine, uint16_t* out, int n);
+  int sites() const { return sites_; }
+  void wait();  // both copy queues
+
+ private:
+  sycl::event recv(int rank, int site, size_t bytes);  // the post's event (posting it if needed)
+  Cluster& cl_;
+  size_t max_bytes_;
+  int sites_;
+  std::vector<sycl::queue> cq_;                          // copy queue per rank
+  std::vector<std::array<char*, kWorld>> host_;          // [site][rank] host USM slots
+  std::array<std::vector<char*>, kWorld> dev_;           // [rank][site] receive buffers
+  std::vector<std::array<sycl::event, kWorld>> sent_, got_, cons_;  // [site][rank]
+  std::vector<std::array<bool, kWorld>> posted_;                    // [site][rank] since the last send
 };
 
 }  // namespace b70::rt

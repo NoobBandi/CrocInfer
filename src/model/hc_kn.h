@@ -10,6 +10,7 @@
 #pragma once
 #include <sycl/sycl.hpp>
 #include <cstdint>
+#include <vector>
 
 #include "b70/linear.h"
 
@@ -28,9 +29,10 @@ struct HcKnScratch {
 };
 
 // `normed` already holds hc_norm(h) (from hc_kn_norm or a fused combine).
+// ev (optional) receives one event per launch, in order: [norm,] down, inject (if any), act, up, mix.
 sycl::event hc_kn_mix(sycl::queue& q, int M, const HcKn& w, const HcKnScratch& s, const LinScratch& ls, uint16_t* mixed,
-                      float* inj);
+                      float* inj, std::vector<sycl::event>* ev = nullptr);
 sycl::event hc_kn_forward(sycl::queue& q, int M, const HcKn& w, const uint16_t* h, const HcKnScratch& s,
-                          const LinScratch& ls, uint16_t* mixed, float* inj);
+                          const LinScratch& ls, uint16_t* mixed, float* inj, std::vector<sycl::event>* ev = nullptr);
 
 }  // namespace b70::model

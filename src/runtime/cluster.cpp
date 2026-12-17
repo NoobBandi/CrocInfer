@@ -308,6 +308,104 @@ event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uin
   });
 }
 
+CopyExchange::CopyExchange(Cluster& cluster, size_t max_bytes, int sites)
+    : cl_(cluster), max_bytes_(max_bytes), sites_(sites) {
+  if (cl_.world() != kWorld) throw std::runtime_error("CopyExchange: needs exactly 2 ranks");
+  if (sites < 1 || max_bytes == 0) throw std::runtime_error("CopyExchange: bad shape");
+  for (int r = 0; r < kWorld; ++r) cq_.emplace_back(cl_.ctx, cl_.dev[r], sycl::property::queue::in_order());
+  host_.resize(sites), sent_.resize(sites), got_.resize(sites), cons_.resize(sites);
+  posted_.assign(sites, {false, false});
+  for (int s = 0; s < sites; ++s)
+    for (int r = 0; r < kWorld; ++r) {
+      host_[s][r] = static_cast<char*>(sycl::malloc_host(max_bytes, cl_.ctx));
+      if (!host_[s][r]) throw std::runtime_error("CopyExchange: malloc_host failed");
+    }
+  for (int r = 0; r < kWorld; ++r)
+    for (int s = 0; s < sites; ++s) {
+      dev_[r].push_back(static_cast<char*>(sycl::malloc_device(max_bytes, cl_.dev[r], cl_.ctx)));
+      if (!dev_[r].back()) throw std::runtime_error("CopyExchange: malloc_device failed");
+    }
+}
+
+CopyExchange::~CopyExchange() {
+  for (auto& q : cq_) q.wait();
+  for (auto& s : host_)
+    for (char* p : s) sycl::free(p, cl_.ctx);
+  for (auto& v : dev_)
+    for (char* p : v) sycl::free(p, cl_.ctx);
+}
+
+void CopyExchange::send(int rank, int site, const void* part, size_t bytes, const event& dep) {
+  if (site < 0 || site >= sites_ || bytes > max_bytes_) throw std::runtime_error("CopyExchange: bad send");
+  char* dst = host_[site][rank];
+  const event peer_read = got_[site][1 - rank];  // the peer's last read of this slot
+  sent_[site][rank] = cq_[rank].submit([&](sycl::handler& h) {
+    h.depends_on({dep, peer_read});
+    h.memcpy(dst, part, bytes);
+  });
+}
+
+void CopyExchange::post(int rank, int site, size_t bytes) {
+  if (site < 0 || site >= sites_ || bytes > max_bytes_) throw std::runtime_error("CopyExchange: bad post");
+  if (posted_[site][rank]) throw std::runtime_error("CopyExchange: posted twice");
+  posted_[site][rank] = true;
+  char* dst = dev_[rank][site];
+  const char* src = host_[site][1 - rank];
+  const event peer_sent = sent_[site][1 - rank], last_use = cons_[site][rank];
+  got_[site][rank] = cq_[rank].submit([&](sycl::handler& h) {
+    h.depends_on({peer_sent, last_use});
+    h.memcpy(dst, src, bytes);
+  });
+}
+
+event CopyExchange::recv(int rank, int site, size_t bytes) {
+  if (!posted_[site][rank]) post(rank, site, bytes);
+  posted_[site][rank] = false;
+  return got_[site][rank];
+}
+
+event CopyExchange::reduce(int rank, int site, const float* mine, uint16_t* out, int n) {
+  if (n <= 0 || n % 8) throw std::runtime_error("CopyExchange: bad n");
+  const event got = recv(rank, site, static_cast<size_t>(n) * 4);
+  const float* peer = reinterpret_cast<const float*>(dev_[rank][site]);
+  using V = sycl::vec<float, 8>;
+  cons_[site][rank] = cl_.q[rank].submit([&](sycl::handler& h) {
+    h.depends_on(got);
+    h.parallel_for(sycl::range<1>(n / 8), [=](sycl::id<1> i) {
+      const V x = reinterpret_cast<const V*>(mine)[i], y = reinterpret_cast<const V*>(peer)[i];
+      sycl::vec<uint16_t, 8> b;
+      for (int j = 0; j < 8; ++j) b[j] = f2bf(rank == 0 ? x[j] + y[j] : y[j] + x[j]);
+      reinterpret_cast<sycl::vec<uint16_t, 8>*>(out)[i] = b;
+    });
+  });
+  return cons_[site][rank];
+}
+
+event CopyExchange::reduce_bf16in(int rank, int site, const uint16_t* mine, uint16_t* out, int n) {
+  if (n <= 0 || n % 8) throw std::runtime_error("CopyExchange: bad n");
+  const event got = recv(rank, site, static_cast<size_t>(n) * 2);
+  const uint16_t* peer = reinterpret_cast<const uint16_t*>(dev_[rank][site]);
+  using U = sycl::vec<uint16_t, 8>;
+  cons_[site][rank] = cl_.q[rank].submit([&](sycl::handler& h) {
+    h.depends_on(got);
+    h.parallel_for(sycl::range<1>(n / 8), [=](sycl::id<1> i) {
+      const U a = reinterpret_cast<const U*>(mine)[i], c = reinterpret_cast<const U*>(peer)[i];
+      U b;
+      for (int j = 0; j < 8; ++j) {
+        const float x = sycl::bit_cast<float>(static_cast<uint32_t>(a[j]) << 16);
+        const float y = sycl::bit_cast<float>(static_cast<uint32_t>(c[j]) << 16);
+        b[j] = f2bf(rank == 0 ? x + y : y + x);
+      }
+      reinterpret_cast<U*>(out)[i] = b;
+    });
+  });
+  return cons_[site][rank];
+}
+
+void CopyExchange::wait() {
+  for (auto& q : cq_) q.wait();
+}
+
 event AllReduce::end_step(int rank, const std::vector<event>& deps) {
   uint32_t* step = step_[rank];
   return cl_.q[rank].submit([&](sycl::handler& h) {
