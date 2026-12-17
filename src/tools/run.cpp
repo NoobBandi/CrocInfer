@@ -301,17 +301,22 @@ int run_profile(model::Qwen4& eng, int n) {
 }
 
 // Graph-mode decode timing without text: n greedy steps after an 8-token warm-up.
-int run_decode_bench(model::Qwen4& eng, int n) {
+// Steps of M tokens each (M > 1: the cost of a speculative verify step of M rows).
+int run_decode_bench(model::Qwen4& eng, int n, int M) {
   LmSampleParams greedy;
   greedy.temperature = 0;
   eng.reset();
-  int32_t tok = 9707, out[8];
-  for (int i = 0; i < 8; ++i) eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+  int32_t tok[8] = {9707, 11, 1879, 13, 576, 323, 264, 1352}, out[8];
+  auto next = [&] {
+    tok[0] = out[0] % 200000;
+    for (int m = 1; m < M; ++m) tok[m] = out[m - 1] % 200000;
+  };
+  for (int i = 0; i < 8; ++i) eng.step(tok, M, greedy, out), next();
   std::vector<double> ms(n);
   auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < n; ++i) {
     const auto ts = std::chrono::steady_clock::now();
-    eng.step(&tok, 1, greedy, out), tok = out[0] % 200000;
+    eng.step(tok, M, greedy, out), next();
     ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
     if (ms[i] > 50)
       std::fprintf(stderr, "slow decode step %d: %.1f ms (ended at unix %.3f)\n", i, ms[i],
@@ -320,8 +325,136 @@ int run_decode_bench(model::Qwen4& eng, int n) {
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::vector<double> sorted = ms;
   std::sort(sorted.begin(), sorted.end());
-  std::printf("decode %d steps: %.3f ms/token, %.1f tok/s (median step %.3f ms, max %.1f ms)\n", n, 1e3 * s / n, n / s,
-              sorted[n / 2], sorted[n - 1]);
+  if (M == 1)
+    std::printf("decode %d steps: %.3f ms/token, %.1f tok/s (median step %.3f ms, max %.1f ms)\n", n, 1e3 * s / n,
+                n / s, sorted[n / 2], sorted[n - 1]);
+  else
+    std::printf("decode %d steps of M=%d: %.3f ms/step (median %.3f ms, max %.1f ms)\n", n, M, 1e3 * s / n,
+                sorted[n / 2], sorted[n - 1]);
+  return 0;
+}
+
+// MTP check: greedy-generate n tokens for each of three prompts (en / zh / code, as the plugin's
+// lang_bench), keep the main model's final stream at every position, then run the MTP layer
+// teacher-forced over the whole sequence (rows of 8) and count how often its draft for position
+// i + 2 equals the main model's token there (first-draft acceptance, generated region only).
+int run_mtp_check(model::Qwen4& eng, const std::string& model_dir, int n_gen) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  const std::pair<const char*, const char*> prompts[] = {
+      {"en", "Write a long, detailed story about a lighthouse keeper who finds a message in a bottle."},
+      {"zh", "請用繁體中文寫一篇很長的故事，主角是一位在燈塔工作的守塔人，某天撿到一個漂流瓶。"},
+      {"code", "Write a complete Python implementation of a red-black tree with insert, delete and search, with comments."},
+  };
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  constexpr int S = 8192;
+  for (const auto& [name, text] : prompts) {
+    tok::ChatMessage msg;
+    msg.role = "user";
+    msg.content = {text};
+    tok::ChatOptions opt;
+    opt.reasoning_effort = "off";
+    std::vector<int32_t> seq = tok::render_chat_tokens(tk, {msg}, opt);
+    const int P = static_cast<int>(seq.size());
+    std::vector<uint16_t> hid(static_cast<size_t>(P + n_gen) * S);
+    eng.reset();
+    int32_t out[8], next = 0;
+    for (int r0 = 0; r0 < P; r0 += 8) {
+      const int M = std::min(8, P - r0);
+      eng.step(seq.data() + r0, M, greedy, out);
+      eng.last_hidden(hid.data() + static_cast<size_t>(r0) * S, M);
+      next = out[M - 1];
+    }
+    for (int g = 0; g < n_gen; ++g) {
+      seq.push_back(next);
+      eng.step(&next, 1, greedy, out);
+      eng.last_hidden(hid.data() + static_cast<size_t>(P + g) * S, 1);
+      next = out[0];
+    }
+    seq.push_back(next);  // the main model's token after the last position
+    const int T = P + n_gen;  // positions with a stream
+    int hit = 0, total = 0;
+    std::string shown;
+    for (int i0 = 0; i0 + 1 < T; i0 += 8) {
+      const int M = std::min(8, T - 1 - i0);
+      int32_t dr[8];
+      eng.mtp_step(hid.data() + static_cast<size_t>(i0) * S, seq.data() + i0 + 1, i0, M, dr);
+      for (int m = 0; m < M; ++m) {
+        const int i = i0 + m;
+        if (i + 2 < P) continue;
+        ++total;
+        hit += dr[m] == seq[i + 2];
+      }
+    }
+    std::printf("mtp check %-4s: prompt %d, generated %d, first-draft acceptance %.3f (%d / %d)\n", name, P, n_gen,
+                total ? double(hit) / total : 0.0, hit, total);
+    std::fflush(stdout);
+  }
+  return 0;
+}
+
+// Speculative decoding bench on the lang_bench prompts: n greedy tokens each (EOS ignored), two
+// rounds, the second timed. With compare, also decodes without drafts and reports the first token
+// where the two outputs part (verify steps run M > 1 kernels, so late divergence is expected).
+int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const model::Qwen4::SpecConfig& cfg,
+                   bool compare, bool text) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  const std::pair<const char*, const char*> prompts[] = {
+      {"en", "Write a long, detailed story about a lighthouse keeper who finds a message in a bottle."},
+      {"zh", "請用繁體中文寫一篇很長的故事，主角是一位在燈塔工作的守塔人，某天撿到一個漂流瓶。"},
+      {"code", "Write a complete Python implementation of a red-black tree with insert, delete and search, with comments."},
+  };
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  auto prefill = [&](const std::vector<int32_t>& ids) {
+    eng.reset();
+    int32_t out[8], last = 0;
+    for (size_t r0 = 0; r0 < ids.size(); r0 += 8) {
+      const int M = static_cast<int>(std::min<size_t>(8, ids.size() - r0));
+      eng.step(ids.data() + r0, M, greedy, out);
+      last = out[M - 1];
+    }
+    return last;
+  };
+  for (int round = 0; round < 2; ++round) {
+    for (const auto& [name, text] : prompts) {
+      tok::ChatMessage msg;
+      msg.role = "user";
+      msg.content = {text};
+      tok::ChatOptions opt;
+      opt.reasoning_effort = "off";
+      const auto ids = tok::render_chat_tokens(tk, {msg}, opt);
+      eng.set_mtp(true);
+      const int32_t first = prefill(ids);
+      std::vector<int32_t> gen{first};
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto st = eng.spec_generate(first, n - 1, cfg, gen);
+      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (round == 0) continue;
+      std::printf("spec %-4s: %d tokens %.1f tok/s | %d cycles, %.2f tokens/cycle, drafts %d accepted %d (%.3f), %d draft steps\n",
+                  name, n, (n - 1) / s, st.cycles, double(n - 1) / st.cycles, st.drafted, st.accepted,
+                  st.drafted ? double(st.accepted) / st.drafted : 0.0, st.draft_steps);
+      if (text) {
+        std::vector<int32_t> head(gen.begin(), gen.begin() + std::min<size_t>(gen.size(), 40));
+        std::printf("      text: %s\n", tk.decode(head).c_str());
+      }
+      if (compare) {
+        eng.set_mtp(false);
+        int32_t t = prefill(ids), o[8];
+        int diverge = -1;
+        for (int i = 0; i < n; ++i) {
+          if (t != gen[i]) {
+            diverge = i;
+            break;
+          }
+          eng.step(&t, 1, greedy, o);
+          t = o[0];
+        }
+        std::printf("      plain decode: %s\n", diverge < 0 ? "identical" : ("first difference at token " + std::to_string(diverge)).c_str());
+      }
+      std::fflush(stdout);
+    }
+  }
   return 0;
 }
 
@@ -385,7 +518,17 @@ int main(int argc, char** argv) {
     }
     if (prof_n > 0) return run_profile(eng, prof_n);
     const int dec_n = std::stoi(arg(argc, argv, "--decode-bench", "0"));
-    if (dec_n > 0) return run_decode_bench(eng, dec_n);
+    if (dec_n > 0) return run_decode_bench(eng, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));
+    const int spec_n = std::stoi(arg(argc, argv, "--spec-bench", "0"));
+    if (spec_n > 0) {
+      model::Qwen4::SpecConfig sc;
+      sc.max_draft = std::stoi(arg(argc, argv, "--max-draft", "3"));
+      sc.min_prob = std::stof(arg(argc, argv, "--min-prob", "0"));
+      return run_spec_bench(eng, arg(argc, argv, "--model"), spec_n, sc, arg(argc, argv, "--compare", "0") != "0",
+                            arg(argc, argv, "--text", "0") != "0");
+    }
+    const int mtp_n = std::stoi(arg(argc, argv, "--mtp-check", "0"));
+    if (mtp_n > 0) return run_mtp_check(eng, arg(argc, argv, "--model"), mtp_n);
     const int bench_m = std::stoi(arg(argc, argv, "--bench-sections", "0"));
     if (bench_m > 0) {
       for (auto& [k, v] : eng.bench_sections(bench_m)) std::printf("  %-14s %8.2f us\n", k.c_str(), v);

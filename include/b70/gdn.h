@@ -78,14 +78,18 @@ size_t gdn_counter_bytes(const GdnShape& s);  // leading part of the workspace t
 
 sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a);
 
-// Decode path for T = 1 (state_all / conv_state_all unsupported), same math as gdn_forward, in three
+// Decode path for T = 1..8 (decode and speculative verify), same math as gdn_forward with the
+// recurrence stepped token by token (at T = 1 the two differ only in rounding order), in three
 // kernels with far more parallelism for the state pass:
-//   prep  : one work-group per key head (512 lanes = its q | k | 2 x v channels): conv + silu,
-//           rolling conv state, l2 factors, k.q, g, beta -> workspace
+//   prep  : one work-group per key head (512 lanes = its q | k | 2 x v channels), tokens in order:
+//           conv + silu, rolling conv state, l2 factors, k.q, g, beta -> workspace
 //   state : LPC lanes per state column (Hv * 128 columns), each lane 128 / LPC k values in
-//           registers: S^T k, S^T q (sub-group sums), d, o, the update, one read + one write
-//   norm  : one work-group per value head: gated RMSNorm of o -> out
-// `workspace` must hold gdn_decode_workspace_bytes(s); s.NS is ignored, s.T must be 1.
+//           registers for all T tokens: S^T k, S^T q (sub-group sums), d, o, the update; the state
+//           is read once and written once
+//   norm  : one work-group per (token, value head): gated RMSNorm of o -> out
+// state_all / conv_state_all (optional) receive the states after tokens 0 .. T-2 only (after the
+// last token the live state is the snapshot). `workspace` must hold gdn_decode_workspace_bytes(s)
+// (grows with T); s.NS is ignored.
 size_t gdn_decode_workspace_bytes(const GdnShape& s);
 sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int lpc = 8);
 

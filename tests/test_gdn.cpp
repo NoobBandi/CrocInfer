@@ -184,6 +184,8 @@ struct Err {
 
 // Runs one gdn_forward call and the reference on the same inputs; compares out / state / conv state.
 extern int g_dec_lpc;
+int g_dec_lpc = 0;  // > 0: run_case uses gdn_decode with this LPC
+
 bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool per_token, std::mt19937& g,
               const char* name) {
   b70::GdnShape s = s0;
@@ -251,7 +253,8 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
     if (per_token) {
       auto sall = dev.down(d_sall, static_cast<size_t>(T) * st.S.size());
       auto call = dev.down(d_call, static_cast<size_t>(T) * st.conv.size());
-      for (int t = 0; t < T; ++t) {
+      // gdn_decode leaves the last token's snapshot out (the live state is it)
+      for (int t = 0; t < (g_dec_lpc > 0 ? T - 1 : T); ++t) {
         for (size_t i = 0; i < st.S.size(); ++i)
           es.add(sall[t * st.S.size() + i], pts[t].S[i], 1e-3 + 1e-3 * std::fabs(pts[t].S[i]));
         for (size_t i = 0; i < st.conv.size(); ++i) conv_mismatch += call[t * st.conv.size() + i] != pts[t].conv[i];
@@ -369,7 +372,6 @@ int oracle(sycl::queue& q, const std::string& dir) {
   return ok ? 0 : 1;
 }
 
-int g_dec_lpc = 0;  // > 0: run_case uses gdn_decode with this LPC (T = 1)
 
 int check(sycl::queue& q) {
   std::mt19937 g(42);
@@ -386,6 +388,9 @@ int check(sycl::queue& q) {
     char nm[64];
     std::snprintf(nm, sizeof nm, "gdn_decode LPC %d", lpc);
     ok &= run_case(q, s, 1, 6, false, g, nm);
+    ok &= run_case(q, s, 2, 3, true, g, (std::string(nm) + " verify").c_str());
+    ok &= run_case(q, s, 5, 2, true, g, (std::string(nm) + " verify").c_str());
+    ok &= run_case(q, s, 8, 2, false, g, nm);
   }
   g_dec_lpc = 0;
   for (int ns : {2, 16}) {
@@ -489,14 +494,16 @@ int timing(sycl::queue& q, int iters) {
 }
 
 // Per-phase clocks (median over work-groups of the ticks since the group's start), last layer of 30.
-// gdn_decode vs gdn_forward (NS = 8) at T = 1 over 30 layer-sized states (B70_FLUSH as above).
+// gdn_decode vs gdn_forward (NS = 8) at T tokens (B70_T, default 1; T > 1 with the per-token
+// snapshots of a verify step) over 30 layer-sized states (B70_FLUSH as above).
 int dtiming(sycl::queue& q, int iters) {
   const int L = 30;
-  b70::GdnShape s{1};
+  const int T = std::getenv("B70_T") ? std::atoi(std::getenv("B70_T")) : 1;
+  b70::GdnShape s{T};
   const int C = b70::gdn_channels(s), Hv = s.Hv;
   std::mt19937 g(7);
   Dev dev{q};
-  Inputs in = make_inputs(s, 1, g);
+  Inputs in = make_inputs(s, T, g);
   std::vector<uint16_t> cw(static_cast<size_t>(C) * 4, fbf16(0.1f)), al(Hv, fbf16(0.5f)), dt(Hv, fbf16(0.f)),
       nw(D, fbf16(1.f)), cs(static_cast<size_t>(3) * C, fbf16(0.1f));
   std::vector<float> S0(static_cast<size_t>(Hv) * D * D, 0.01f);
@@ -505,14 +512,17 @@ int dtiming(sycl::queue& q, int iters) {
   std::vector<float*> d_S(L);
   std::vector<uint16_t*> d_cs(L);
   for (int i = 0; i < L; ++i) d_S[i] = dev.up(S0), d_cs[i] = dev.up(cs);
-  auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(Hv) * D);
-  void* d_ws = dev.alloc<char>(std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)));
+  auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(T) * Hv * D);
+  void* d_ws = dev.alloc<char>(b70::gdn_counter_bytes(s) + std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)));
   q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  float* d_sall = T > 1 ? dev.alloc<float>(static_cast<size_t>(T) * Hv * D * D) : nullptr;
+  uint16_t* d_call = T > 1 ? dev.alloc<uint16_t>(static_cast<size_t>(T) * 3 * C) : nullptr;
   auto mk = [&](int layer) {
     b70::GdnArgs a{};
     a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
     a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
     a.conv_state = d_cs[layer], a.state = d_S[layer], a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
+    a.state_all = d_sall, a.conv_state_all = d_call;
     return a;
   };
   // wall time per call inside a graph: what the engine sees (several kernels per call)
@@ -523,8 +533,14 @@ int dtiming(sycl::queue& q, int iters) {
     for (int it = 0; it < iters; ++it)
       for (int i = 0; i < L; ++i) {
         if (kFlush) l2_flush(q);
-        if (variant == 0) s.NS = 8, b70::gdn_forward(q, s, mk(i));
-        else b70::gdn_decode(q, s, mk(i), variant);
+        if (variant == 0) {
+          s.NS = 8;
+          b70::gdn_forward(q, s, mk(i));
+        } else {
+          auto a = mk(i);
+          a.workspace = static_cast<char*>(d_ws) + b70::gdn_counter_bytes(s);
+          b70::gdn_decode(q, s, a, variant);
+        }
       }
     gr.end_recording(q);
     auto ex = gr.finalize();
@@ -544,7 +560,7 @@ int dtiming(sycl::queue& q, int iters) {
     auto t0 = std::chrono::steady_clock::now();
     q.ext_oneapi_graph(ex).wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("%-22s %7.2f us per layer (graph wall%s)\n", variant ? ("gdn_decode LPC " + std::to_string(variant)).c_str() : "gdn_forward NS 8",
+    std::printf("T=%d %-22s %7.2f us per layer (graph wall%s)\n", T, variant ? ("gdn_decode LPC " + std::to_string(variant)).c_str() : "gdn_forward NS 8",
                 (us - flush_us) / (iters * L), kFlush ? ", flush subtracted" : "");
   }
   return 0;

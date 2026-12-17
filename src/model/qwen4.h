@@ -70,6 +70,32 @@ class Qwen4 {
   // each row's merged greedy candidates (rank records), for checks.
   void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out_tokens);
 
+  // Run the MTP layer after every step() (teacher-forced on the step's rows), so its caches cover
+  // the prompt and spec_generate() can start drafting right after the prefill.
+  void set_mtp(bool on) { mtp_ = on; }
+  struct SpecConfig {
+    int max_draft = 3;      // drafts per cycle, 0..7
+    float min_prob = 0.0f;  // stop drafting at a draft whose MTP probability is below this
+  };
+  struct SpecStats {
+    int cycles = 0, drafted = 0, accepted = 0, draft_steps = 0;
+  };
+  // Greedy speculative decoding with the MTP layer: `first` is the token the last step() returned
+  // (the prompt must have gone through step() with set_mtp(true)). Appends n tokens to out: each
+  // cycle verifies [last token | drafts] in one step of 1 + k rows, keeps the longest prefix of
+  // drafts the main model agrees with plus its own next token, rolls the GDN and PLE states back to
+  // that row (snapshots taken during the verify step) and drafts again from the accepted row.
+  SpecStats spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out);
+
+  // MTP draft layer (mtp.layers.0, KV and indexer caches of its own). Rows [0, M) at positions
+  // pos0 .. pos0+M-1: row m reads the main model's final stream at that position (hid [M][8192] bf16,
+  // host) and the token that followed it (tokens[m]); out_tokens[m] = its greedy draft for position
+  // pos0+m+2. Eager, for checks; the speculative loop runs the same layer inside its graphs.
+  void mtp_step(const uint16_t* hid, const int32_t* tokens, int pos0, int M, int32_t* out_tokens);
+  // Rank 0's final stream of the last step's rows (after the last layer, before the final mixer:
+  // the MTP layer's input), [M][8192] bf16 to host.
+  void last_hidden(uint16_t* host, int M);
+
   // Last step's lm candidate records [rank][M][kLmRecordWords] (host USM, valid after step()).
   const uint32_t* records(int rank) const { return rec_[rank]; }
 
@@ -124,6 +150,9 @@ class Qwen4 {
   RouteOverride route_;
   double load_s_ = 0;
   bool use_graphs_ = true;
+  bool mtp_ = false;
+  uint32_t* rec_draft_[2] = {};  // host USM: MTP draft candidate records (with probabilities)
+  int last_rows_ = 0;            // rows of the last step
   bool profile_ = false;
   struct Mark {
     const char* name;
@@ -134,7 +163,17 @@ class Qwen4 {
   struct GraphKey;
   struct StepGraph;
   std::vector<std::unique_ptr<StepGraph>> graphs_;
-  void submit_step(int M, const LmSampleParams& sp);
+  // mode 0: plain; 1: + MTP layer teacher-forced on the rows; 2: speculative verify (rows 1.. are
+  // drafts: GDN / PLE snapshots, device-side accept and roll-back, then the MTP layer).
+  void run_step(const int32_t* tokens, int M, const LmSampleParams& sp, int mode, int32_t* out_tokens);
+  void submit_step(int M, const LmSampleParams& sp, int mode);
+  void draft_step(int32_t tok, int pos, int sel, int32_t* draft, float* prob);
+  void read_draft(int row, int32_t* draft, float* prob) const;
+  std::unique_ptr<StepGraph> draft_graph_;
+  void sub_attention(Rank* R, int l, int M, const int32_t* pos);
+  void sub_moe(Rank* R, int l, int M);
+  void sub_head(int M, const LmSampleParams& sp, int site, bool score, bool draft);
+  void submit_mtp(int M, int site, int src_kind);
 };
 
 }  // namespace b70::model
