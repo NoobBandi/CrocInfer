@@ -146,8 +146,24 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   the rest; KV, indexer keys and pooled blocks are positional, so nothing else moves. Second turn over a
   2.9K-token system prompt: 0.98 s instead of 7.76 s, greedy reply byte-identical. One snapshot: any
   other prompt in between starts over (several sequence slots would need KV regions of their own).
-  Open before G4, in order: a prefill path for large M (DPAS GEMMs, chunked GDN,
-  attention over many rows); a 256K context (the llama-swap entry serves 262144).
+  Prefill (same day): `prefill()` runs passes of up to 2 x 1024 rows as two micro-batches that take
+  turns per layer (mixer A, mixer B, MoE A, MoE B). Projections on the DPAS GEMM (split-K when the
+  output tiles alone leave threads idle), the routed experts grouped by expert (moe_prefill, block-FP8
+  gate_up / down on DPAS), GDN in 64-token chunks (WY form: an intra-chunk kernel, a state scan, the
+  gated norm), attention on DPAS over the whole micro-batch with the QSA selections batched (one score
+  and radix-select pass per 128 rows), the PLE batched (key | value as one GEMM). The all-reduces run
+  on the copy engines (D2H into host USM, H2D into the peer, ordered by cross-device events; MoE
+  partials as bf16) while the other micro-batch computes, and sum in a fixed order (the same bits as
+  the kernel all-reduce). 4033-token chat prompt: 6197 tok/s, 14.4x the 8-row steps; plain text of
+  600 / 1200 / 2048 / 4000 / 8000 tokens: ~5.1K / 6.0K / 6.7K / 6.3K / 5.9K tok/s. Final-layer stream
+  against the step path rel_rms 2.33e-1 (two step shapes differ by 2.14e-1 from each other), same
+  next token; oracle L39 0.141 / 0.136 / 0.153 (step path 0.157 / 0.152 / 0.169). Peer-to-peer
+  copies are no faster than host USM on these boards (9 GB/s per card both ways at once, against
+  11.4 D2H and 14.4 H2D). Left in prefill: the MoE at ~1.29 ms per 1024 rows against ~0.69 ms of
+  weight reads (its fp32 slot outputs cost a 64 MB round trip), the FP8 GEMMs' pre-pass of x, the
+  HC up projection and mix as two passes.
+  Open before G4, in order: image input (vision encoder); a 256K context (the llama-swap entry serves
+  262144).
 
 ## Oracle
 

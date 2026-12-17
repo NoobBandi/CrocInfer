@@ -14,7 +14,7 @@ The first model is **Qwen4-35B-A3B-FP8**, run with tensor parallelism across two
 | P2 parity | FP8 dense projections, one SYCL graph per step | done: 115.7 tok/s |
 | P3 decode | fused decode kernels (GDN, MoE glue, hyper-connections) | done: **130.2 tok/s** without speculation |
 | P4 speculation | MTP drafts, verify step with roll-back, adaptive draft count | done: **166 / 152 / 240 tok/s** (en / zh / code) |
-| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs (speculative sampling, prefix reuse); fast prefill and 256K context next |
+| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs (speculative sampling, prefix reuse); prefill **6.2K tok/s** on a 4K prompt; images and 256K context next |
 
 Decode speed, batch 1, greedy, 300 tokens on the three prompts of the reference benchmark:
 
@@ -49,6 +49,9 @@ and the measurements behind them.
   stays high enough (`Qwen4::SpecConfig`).
 - **PLE table on the host.** The n-gram embedding table is a read-only, mlocked file mapping. The
   host hashes each step's tokens, gathers 16 rows per token and uploads them with the tokens.
+- **Prefill.** Prompts run in micro-batches of up to 1024 rows on DPAS (GEMMs, grouped MoE, chunked
+  Gated DeltaNet, attention over the whole micro-batch). Two micro-batches take turns per layer, so
+  one computes while the other's all-reduce crosses PCIe on the copy engines.
 
 ## Requirements
 
