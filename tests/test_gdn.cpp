@@ -396,8 +396,12 @@ int check(sycl::queue& q) {
   for (int ns : {2, 16}) {
     s.NS = ns;
     ok &= run_case(q, s, 2, 1, true, g, "short (conv from old state)");
-    ok &= run_case(q, s, 203, 1, false, g, "prefill");
   }
+  // T > 8 takes the chunked path (64-token chunks); B70_GDN_CHUNKED=0 checks the recurrent kernel
+  s.NS = 8;
+  for (int T : {9, 63, 64, 65, 203})
+    ok &= run_case(q, s, T, 2, false, g, "prefill");
+  ok &= run_case(q, s, 1024, 1, false, g, "prefill");
   std::printf("%s\n", ok ? "ALL OK" : "SOME FAILED");
   return ok ? 0 : 2;
 }
@@ -634,6 +638,58 @@ int phases(sycl::queue& q, int T, int NS) {
 
 }  // namespace
 
+// Prefill timing: gdn_forward at T tokens, chunked vs recurrent (B70_GDN_CHUNKED=0), device time.
+int ptiming(sycl::queue& q) {
+  for (int T : {16, 64, 256, 1024, 4096}) {
+    b70::GdnShape s{T};
+    const int C = b70::gdn_channels(s), Hv = s.Hv;
+    std::vector<uint16_t> hq(static_cast<size_t>(T) * C), hz(static_cast<size_t>(T) * Hv * D), ha(static_cast<size_t>(T) * Hv),
+        hw(static_cast<size_t>(C) * 4), hv(Hv), hn(D), hcs(static_cast<size_t>(3) * C);
+    std::mt19937 g(7);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    for (auto* v : {&hq, &hz, &ha, &hcs}) for (auto& x : *v) x = fbf16(u(g));
+    for (auto& x : hw) x = fbf16(u(g) * 0.6f);
+    for (auto& x : hv) x = fbf16(u(g));
+    for (auto& x : hn) x = fbf16(1.f);
+    Dev dev{q};
+    auto* qkv = dev.up(hq);
+    auto* z = dev.up(hz);
+    auto* ab = dev.up(ha);
+    auto* cw = dev.up(hw);
+    auto* vv = dev.up(hv);
+    auto* nw = dev.up(hn);
+    auto* cs = dev.up(hcs);
+    float* S = sycl::malloc_device<float>(static_cast<size_t>(Hv) * D * D, q);
+    q.memset(S, 0, static_cast<size_t>(Hv) * D * D * 4);
+    auto* out = sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * Hv * D, q);
+    void* ws = sycl::malloc_device(b70::gdn_workspace_bytes(s), q);
+    q.memset(ws, 0, b70::gdn_counter_bytes(s)).wait();
+    b70::GdnArgs a{};
+    a.qkv = qkv, a.ld_qkv = C, a.z = z, a.ld_z = Hv * D, a.a = ab, a.ld_a = Hv, a.b = ab, a.ld_b = Hv;
+    a.conv_w = cw, a.A_log = vv, a.dt_bias = vv, a.norm_w = nw, a.conv_state = cs, a.state = S;
+    a.out = out, a.ld_out = Hv * D, a.workspace = ws;
+    std::printf("T=%-5d", T);
+    for (const char* mode : {"1", "0"}) {
+      setenv("B70_GDN_CHUNKED", mode, 1);
+      if (mode[0] == '0' && T > 1024) { std::printf("  recurrent  (skipped)"); continue; }
+      b70::gdn_forward(q, s, a).wait();
+      const int iters = 10;
+      auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; ++i) b70::gdn_forward(q, s, a);
+      q.wait();
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+      std::printf("  %s %8.1f us (%6.0f tok/s per layer)", mode[0] == '1' ? "chunked  " : "recurrent", us, T / us * 1e6);
+    }
+    std::printf("\n");
+    unsetenv("B70_GDN_CHUNKED");
+    for (void* p : {static_cast<void*>(qkv), static_cast<void*>(z), static_cast<void*>(ab), static_cast<void*>(cw),
+                    static_cast<void*>(vv), static_cast<void*>(nw), static_cast<void*>(cs), static_cast<void*>(S),
+                    static_cast<void*>(out), ws})
+      sycl::free(p, q);
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "check";
   sycl::queue q(sycl::gpu_selector_v, {sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});
@@ -685,6 +741,7 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (mode == "ptime") return ptiming(q);
   if (mode == "phases") return phases(q, argc > 2 ? std::atoi(argv[2]) : 1, argc > 3 ? std::atoi(argv[3]) : 8);
   return check(q);
 }

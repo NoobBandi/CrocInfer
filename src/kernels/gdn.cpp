@@ -23,9 +23,11 @@
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <type_traits>
 
+#include "gdn_chunk.h"
 #include "kcommon.h"
 
 namespace b70 {
@@ -494,12 +496,14 @@ bool gdn_supported(const GdnShape& s) {
 size_t gdn_counter_bytes(const GdnShape& s) { return counter_words(s) * sizeof(uint32_t); }
 
 size_t gdn_workspace_bytes(const GdnShape& s) {
-  size_t b = gdn_counter_bytes(s);
-  b += (static_cast<size_t>(s.T) * s.Hv * kD + static_cast<size_t>(s.T) * s.Hv * s.NS) * sizeof(float);
-  return b;
+  size_t b = (static_cast<size_t>(s.T) * s.Hv * kD + static_cast<size_t>(s.T) * s.Hv * s.NS) * sizeof(float);
+  if (s.T > 8) b = std::max(b, gdn_chunk::workspace_bytes(s));  // prefill takes the chunked path
+  return gdn_counter_bytes(s) + b;
 }
 
 sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a) {
+  if (gdn_chunk::usable(s, a))
+    return gdn_chunk::forward(q, s, a, static_cast<char*>(a.workspace) + gdn_counter_bytes(s));
   GdnParams gp{};
   gp.qkv = G(a.qkv), gp.z = G(a.z), gp.a = G(a.a), gp.b = G(a.b);
   gp.conv_w = G(a.conv_w), gp.A_log = G(a.A_log), gp.dt_bias = G(a.dt_bias), gp.norm_w = G(a.norm_w);
