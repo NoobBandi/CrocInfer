@@ -250,11 +250,13 @@ event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uin
       if (active) {
         if constexpr (std::is_same_v<TIn, float>) {
           x = *reinterpret_cast<const V*>(in + base);
+          *reinterpret_cast<V*>(mine + base) = x;
         } else {
+          // bf16 partials cross the link as they are: half the bytes, the same fp32 sum
           const sycl::vec<uint16_t, kPerLane> b = *reinterpret_cast<const sycl::vec<uint16_t, kPerLane>*>(in + base);
           for (int i = 0; i < kPerLane; ++i) x[i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
+          *reinterpret_cast<sycl::vec<uint16_t, kPerLane>*>(reinterpret_cast<uint16_t*>(mine) + base) = b;
         }
-        *reinterpret_cast<V*>(mine + base) = x;
       }
       fence_rel();
       sycl::group_barrier(g, sycl::memory_scope::system);
@@ -284,7 +286,14 @@ event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uin
       ok = sycl::group_broadcast(g, ok, 0);
       if (ok && active) {
         fence_acq();
-        const V y = *reinterpret_cast<const V*>(peer + base);
+        V y;
+        if constexpr (std::is_same_v<TIn, float>) {
+          y = *reinterpret_cast<const V*>(peer + base);
+        } else {
+          const sycl::vec<uint16_t, kPerLane> b =
+              *reinterpret_cast<const sycl::vec<uint16_t, kPerLane>*>(reinterpret_cast<const uint16_t*>(peer) + base);
+          for (int i = 0; i < kPerLane; ++i) y[i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
+        }
         // Fixed summation order (rank 0's value first) so both ranks produce identical bits.
         V s;
         for (int i = 0; i < kPerLane; ++i) s[i] = rank == 0 ? x[i] + y[i] : y[i] + x[i];

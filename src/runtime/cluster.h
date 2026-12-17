@@ -101,7 +101,7 @@ class AllReduce {
   // out_f32. Must be called for both ranks with the same site.
   sycl::event run(int rank, int site, const float* in, float* out_f32, uint16_t* out_bf16, int n,
                   const std::vector<sycl::event>& deps = {});
-  // Same with bf16 partials as input (summed in fp32).
+  // Same with bf16 partials as input (summed in fp32); they cross the link as bf16 (half the bytes).
   sycl::event run_bf16in(int rank, int site, const uint16_t* in, float* out_f32, uint16_t* out_bf16, int n,
                          const std::vector<sycl::event>& deps = {});
   // Increments the rank's device step counter; call once per decode step after the last run().

@@ -72,6 +72,43 @@ static int test_allreduce(rt::Cluster& cl) {
     }
     std::printf("allreduce step %d: n=%d x %d sites, %s\n", step, n, sites, fails ? "FAIL" : "bit-exact");
   }
+  // bf16 partials (run_bf16in: bf16 on the link, fp32 sum)
+  {
+    const int n = 8 * 2048;
+    std::vector<uint16_t> hb[2];
+    uint16_t* inb[2];
+    for (int r = 0; r < 2; ++r) {
+      hb[r].resize(static_cast<size_t>(sites) * n);
+      for (auto& v : hb[r]) v = f2bf(nd(rng));
+      inb[r] = sycl::malloc_device<uint16_t>(hb[r].size(), cl.dev[r], cl.ctx);
+      cl.q[r].memcpy(inb[r], hb[r].data(), hb[r].size() * 2).wait();
+    }
+    for (int s = 0; s < sites; ++s)
+      for (int r = 0; r < 2; ++r)
+        ar.run_bf16in(r, s, inb[r] + static_cast<size_t>(s) * n, outf[r] + static_cast<size_t>(s) * n,
+                      outb[r] + static_cast<size_t>(s) * n, n);
+    for (int r = 0; r < 2; ++r) ar.end_step(r);
+    for (int r = 0; r < 2; ++r) cl.q[r].wait();
+    ar.check();
+    int bad = 0;
+    for (int r = 0; r < 2; ++r) {
+      std::vector<float> of(hb[r].size());
+      std::vector<uint16_t> ob(hb[r].size());
+      cl.q[r].memcpy(of.data(), outf[r], of.size() * 4).wait();
+      cl.q[r].memcpy(ob.data(), outb[r], ob.size() * 2).wait();
+      for (size_t i = 0; i < of.size(); ++i) {
+        uint32_t a = static_cast<uint32_t>(hb[0][i]) << 16, b = static_cast<uint32_t>(hb[1][i]) << 16;
+        float fa, fb;
+        std::memcpy(&fa, &a, 4);
+        std::memcpy(&fb, &b, 4);
+        const float want = fa + fb;
+        bad += of[i] != want || ob[i] != f2bf(want);
+      }
+      sycl::free(inb[r], cl.ctx);
+    }
+    fails += bad;
+    std::printf("allreduce bf16 partials: n=%d x %d sites, %s\n", n, sites, bad ? "FAIL" : "bit-exact");
+  }
   // Timing: one decode step = 80 sites, both ranks submitted from two threads.
   for (int n : {2048, 8 * 2048}) {
     const int iters = 20;

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "b70/gemm.h"
+#include "b70/linear.h"
 #include "test_util.h"
 
 using namespace tu;
@@ -115,6 +116,37 @@ int check(sycl::queue& q) {
       sycl::free(x, q), sycl::free(w, q), sycl::free(outf, q), sycl::free(outb, q), sycl::free(de.ws, q);
       if (sc) sycl::free(sc, q);
     }
+  }
+  // linear() at M > 8 with N < 16: the per-row reduction (HC inject, 8192 -> 4)
+  for (const bool fp8 : {false, true}) {
+    const Shape s{"skinny", 8192, 4, fp8};
+    const int M = 300;
+    Data d = make(s, M, g);
+    uint16_t* x = upload(q, d.x);
+    void* w = fp8 ? static_cast<void*>(upload(q, d.w8)) : static_cast<void*>(upload(q, d.w16));
+    float* sc = fp8 ? upload(q, d.sc) : nullptr;
+    float* out = sycl::malloc_device<float>(static_cast<size_t>(M) * 260, q);
+    b70::Linear l;
+    l.K = s.K, l.N = s.N, l.w = w, l.scale = sc;
+    b70::linear(q, l, M, x, s.K, out + 256, 260, b70::LinOut::F32, b70::LinScratch{}).wait();
+    const auto got = download(q, out, static_cast<size_t>(M) * 260);
+    Cmp c;
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < s.N; ++n) {
+        double ref = 0, mag = 0;
+        for (int k = 0; k < s.K; ++k) {
+          const double wv = fp8 ? static_cast<double>(e4m3(d.w8[static_cast<size_t>(k) * s.N + n])) * d.sc[n]
+                                : bf(d.w16[static_cast<size_t>(k) * s.N + n]);
+          const double t = bf(d.x[static_cast<size_t>(m) * s.K + k]) * wv;
+          ref += t, mag += std::abs(t);
+        }
+        c.add(got[static_cast<size_t>(m) * 260 + 256 + n], ref, 1e-5 * mag + 1e-6, 1e-5);
+      }
+    ok &= c.ok();
+    std::printf("linear M %d K 8192 N 4 %s (row reduction): max rel %.2g bad %zu  %s\n", M, fp8 ? "fp8 " : "bf16",
+                c.max_rel, c.bad, c.ok() ? "OK" : "FAIL");
+    sycl::free(x, q), sycl::free(w, q), sycl::free(out, q);
+    if (sc) sycl::free(sc, q);
   }
   std::printf(ok ? "ALL OK\n" : "FAILED\n");
   return ok ? 0 : 1;

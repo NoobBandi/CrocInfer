@@ -41,6 +41,54 @@ gemv_kn::Desc kn_desc(const Linear& l, int M, const uint16_t* x, int ldx, void* 
   return d;
 }
 
+inline float bf2f(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
+inline uint16_t f2bf(float f) {
+  uint32_t u = sycl::bit_cast<uint32_t>(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+// M > 8 rows with N < 16 columns (HC inject, N = 4): one work-group per row reduces over K.
+constexpr int kSkinnyMaxN = 15;
+sycl::event skinny(sycl::queue& q, const Linear& l, int M, const uint16_t* x, int ldx, void* out, int ldo, LinOut mode) {
+  constexpr int WG = 256;
+  const int K = l.K, N = l.N;
+  const bool fp8 = l.fp8();
+  const void* w = l.w;
+  const float* scale = l.scale;
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * WG, WG), [=](sycl::nd_item<1> it) {
+    const int m = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+    float acc[kSkinnyMaxN];
+    for (int n = 0; n < kSkinnyMaxN; ++n) acc[n] = 0.f;
+    const uint16_t* xr = x + static_cast<size_t>(m) * ldx;
+    for (int k = lid; k < K; k += WG) {
+      const float xv = bf2f(xr[k]);
+      for (int n = 0; n < N; ++n) {
+        float wv;
+        if (fp8) {
+          const uint8_t b = static_cast<const uint8_t*>(w)[static_cast<size_t>(k) * N + n];
+          const uint16_t h = static_cast<uint16_t>(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7));
+          wv = static_cast<float>(sycl::bit_cast<sycl::half>(h)) * 256.0f;
+        } else {
+          wv = bf2f(static_cast<const uint16_t*>(w)[static_cast<size_t>(k) * N + n]);
+        }
+        acc[n] += xv * wv;
+      }
+    }
+    for (int n = 0; n < N; ++n) {
+      float v = sycl::reduce_over_group(it.get_group(), acc[n], sycl::plus<float>());
+      if (lid != 0) continue;
+      if (fp8) v *= scale[n];
+      if (mode == LinOut::Bf16) {
+        static_cast<uint16_t*>(out)[static_cast<size_t>(m) * ldo + n] = f2bf(v);
+      } else {
+        if (mode == LinOut::F32Round) v = bf2f(f2bf(v));
+        static_cast<float*>(out)[static_cast<size_t>(m) * ldo + n] = v;
+      }
+    }
+  });
+}
+
 // Placeholder pointers for check(): aligned, never dereferenced.
 const uint16_t* kX = reinterpret_cast<const uint16_t*>(uintptr_t(1) << 20);
 void* kOut = reinterpret_cast<void*>(uintptr_t(2) << 20);
@@ -86,6 +134,7 @@ sycl::event linear(sycl::queue& q, const Linear& l, int M, const uint16_t* x, in
     d.out_mode = static_cast<int>(mode), d.ws = s.gemm_ws;
     const bool ws_ok = !l.fp8() || (s.gemm_ws && s.gemm_ws_bytes >= gemm::workspace_bytes(M, l.K));
     if (ws_ok && gemm::check(d).empty()) return gemm::run(q, d);
+    if (l.N <= kSkinnyMaxN) return skinny(q, l, M, x, ldx, out, ldo, mode);
     const size_t es = mode == LinOut::Bf16 ? 2 : 4;
     sycl::event e;
     for (int m0 = 0; m0 < M; m0 += 8)

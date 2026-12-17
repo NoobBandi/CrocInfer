@@ -4,7 +4,8 @@
 //   M = 1..8 (decode): gemv_small (FP8) or gemv_kn (BF16), tile configuration from each kernel's
 //     tuned choose(), resolved once per M when the Linear is described;
 //   M > 8 (prefill): the DPAS GEMM (gemm.h) when the shape and pointers allow it and the scratch
-//     has a GEMM workspace, else the decode kernels on 8-row slices (e.g. N = 4).
+//     has a GEMM workspace; N < 16 (HC inject, N = 4) a per-row reduction; else the decode kernels
+//     on 8-row slices.
 // All paths are deterministic and graph-safe.
 //
 // Core-layer contract: raw device pointers and a sycl::queue; no allocation inside.
