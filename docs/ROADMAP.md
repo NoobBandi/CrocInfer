@@ -134,8 +134,13 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   229.1 tok/s including prefill; sampled (temperature 1, top-k 20) 128 tok/s. Prefill of a 12.2K-token
   prompt took 29 s (~420 tok/s, chunks of 8 rows through the decode kernels). VRAM at 32K context: 19.8
   GB per card.
-  Open before G4, in order: speculative decoding with sampling (requests default to temperature 1);
-  prefix reuse across turns (snapshot the GDN / conv / PLE states at the end of each prompt and continue
+  Speculative sampling (same day): with a draft d the verify row keeps d with probability p(d) under
+  the request's temperature / top-k / top-p and otherwise draws p without d (exact for a point-mass
+  draft); the acceptance kernel is unchanged since a row equals its draft only on acceptance.
+  test_lm_sample checks the frequencies (draft kept at rate p(d), tokens distributed as p, flat and
+  peaked rows). `b70-run --spec-bench 300 --spec-temp 1`: en/zh/code 157.9 / 145.4 / 239.6 tok/s
+  (plain sampling 128); through the server with default sampling, 1000 tokens: 155.0 / 170.1 / 224.7.
+  Open before G4, in order: prefix reuse across turns (snapshot the GDN / conv / PLE states at the end of each prompt and continue
   from it when the next prompt extends it); a prefill path for large M (DPAS GEMMs, chunked GDN,
   attention over many rows); a 256K context (the llama-swap entry serves 262144).
 

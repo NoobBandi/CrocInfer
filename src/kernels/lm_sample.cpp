@@ -265,6 +265,8 @@ struct SampleParams {
   uint64_t seed, step;
   const B70_GLOBAL uint32_t* step_dev;
   const B70_GLOBAL uint32_t* seed_dev;
+  const B70_GLOBAL int32_t* draft;
+  int n_draft;
 };
 
 // One work-group of 2 * kLmCand lanes per token row: merge the two sorted candidate lists (rank of
@@ -357,18 +359,36 @@ struct SampleKernel {
         p.seed ^ (p.seed_dev ? (static_cast<uint64_t>(p.seed_dev[1]) << 32 | p.seed_dev[0]) : uint64_t{0});
     const uint64_t z = mix64(seed + 0x9E3779B97F4A7C15ull * (step * 64u + static_cast<uint64_t>(m) + 1u));
     const float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
-    const float target = u * kept;
-    float cum = 0.0f;
-    int pick = K2 - 1;
-    for (int i = 0; i < K2; ++i) {
-      cum += sycl::exp(sv[i] / T - s0) / denom;
-      if (cum > target) {
-        pick = i;
-        break;
-      }
-    }
-    p.token[m] = si[pick];
     p.flags[m] = fl;
+    // Speculative row: the draft d (a point mass) is accepted with probability p(d); otherwise the
+    // token is drawn from p without d. The row's token is then distributed exactly as p, and equals d
+    // only on acceptance.
+    int skip = -1;
+    float target = u * kept;
+    if (m < p.n_draft) {
+      const int32_t d = p.draft[m];
+      float pd = 0.0f;
+      for (int i = 0; i < K2; ++i)
+        if (si[i] == d) {
+          skip = i;
+          pd = sycl::exp(sv[i] / T - s0) / denom;
+        }
+      if (u * kept < pd) {
+        p.token[m] = d;
+        return;
+      }
+      const uint64_t z2 = mix64(z ^ 0xD1B54A32D192ED03ull);
+      target = static_cast<float>(z2 >> 40) * (1.0f / 16777216.0f) * (kept - pd);
+    }
+    float cum = 0.0f;
+    int pick = -1;
+    for (int i = 0; i < K2; ++i) {
+      if (i == skip) continue;
+      cum += sycl::exp(sv[i] / T - s0) / denom;
+      pick = i;
+      if (cum > target) break;
+    }
+    p.token[m] = si[pick < 0 ? 0 : pick];
   }
 };
 
@@ -418,6 +438,8 @@ sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32
   p.temp = sp.temperature, p.top_p = sp.top_p, p.top_k = sp.top_k, p.seed = sp.seed, p.step = sp.step;
   p.step_dev = G(sp.step_dev);
   p.seed_dev = G(sp.seed_dev);
+  p.draft = G(sp.draft);
+  p.n_draft = sp.draft ? sp.n_draft : 0;
   return q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<float, 1> sv(sycl::range<1>(2 * kLmCand), cg);
     sycl::local_accessor<int32_t, 1> si(sycl::range<1>(2 * kLmCand), cg);

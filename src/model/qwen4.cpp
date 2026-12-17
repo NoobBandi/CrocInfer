@@ -746,6 +746,7 @@ void Qwen4::sub_head(int M, const LmSampleParams& sp_in, int site, bool score, b
     Rank* R = Rp.get();
     sp.step_dev = R->seq_step;
     sp.seed_dev = R->seq_step + 1;
+    if (verify_rows_ > 0) sp.draft = R->tok + 1, sp.n_draft = verify_rows_;  // row m's draft is token m + 1
     MK("lm_sample", lm_sample(*R->q, M, rec_[0], rec_[1], sp, R->sampled, R->flags));
   }
 }
@@ -919,18 +920,19 @@ void Qwen4::make_drafts(int sel) {
   }
 }
 
-void Qwen4::spec_start(int32_t first, const SpecConfig& cfg) {
+void Qwen4::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {
   if (!mtp_ || last_rows_ < 1) throw std::runtime_error("Qwen4::spec_start: run the prompt with set_mtp(true) first");
   if (cfg.max_draft < 0 || cfg.max_draft > D::kMaxM - 1) throw std::runtime_error("Qwen4::spec_start: max_draft 0..7");
   spec_cfg_ = cfg;
+  spec_sp_ = LmSampleParams{};
+  spec_sp_.temperature = 0;
+  if (sp) spec_sp_ = *sp;
   spec_st_ = SpecStats{};
   spec_b_ = first;
   make_drafts(last_rows_ - 1);
 }
 
 void Qwen4::spec_cycle(std::vector<int32_t>& out) {
-  LmSampleParams greedy;
-  greedy.temperature = 0;
   int32_t rows[D::kMaxM], o[D::kMaxM];
   rows[0] = spec_b_;
   const int M = 1 + static_cast<int>(spec_d_.size());
@@ -938,7 +940,7 @@ void Qwen4::spec_cycle(std::vector<int32_t>& out) {
   if (pos_ + M > opt_.capacity) throw std::runtime_error("Qwen4::spec_cycle: capacity reached");
   const int32_t ctx0[2] = {ple_ctx_[0], ple_ctx_[1]};
   const int pos0 = pos_;
-  run_step(rows, M, greedy, 2, o);
+  run_step(rows, M, spec_sp_, 2, o);
   int j = 0;
   while (j + 1 < M && rows[j + 1] == o[j]) ++j;
   // the step advanced position and PLE context over all M rows; keep rows 0..j
@@ -955,8 +957,9 @@ void Qwen4::spec_cycle(std::vector<int32_t>& out) {
   make_drafts(j);
 }
 
-Qwen4::SpecStats Qwen4::spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out) {
-  spec_start(first, cfg);
+Qwen4::SpecStats Qwen4::spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out,
+                                      const LmSampleParams* sp) {
+  spec_start(first, cfg, sp);
   const size_t goal = out.size() + n;
   std::vector<int32_t> got;
   while (out.size() < goal) {
@@ -1057,7 +1060,9 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
 
   // ---- head ----
   for (auto& R : ranks_) MK("hc.final", hc_kn_mix(*R->q, M, R->final_hc, R->hcs, R->ls, R->mixed, R->inj));
+  verify_rows_ = verify ? M - 1 : 0;
   sub_head(M, sp, 2 * D::kLayers, score_tgt_ != nullptr, false);
+  verify_rows_ = 0;
   if (mode >= 1) {
     for (auto& R : ranks_) {
       auto& q = *R->q;

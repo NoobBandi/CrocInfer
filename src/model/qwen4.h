@@ -88,15 +88,19 @@ class Qwen4 {
   struct SpecStats {
     int cycles = 0, drafted = 0, accepted = 0, draft_steps = 0;
   };
-  // Greedy speculative decoding with the MTP layer: `first` is the token the last step() returned
-  // (the prompt must have gone through step() with set_mtp(true)). Appends n tokens to out: each
-  // cycle verifies [last token | drafts] in one step of 1 + k rows, keeps the longest prefix of
-  // drafts the main model agrees with plus its own next token, rolls the GDN and PLE states back to
-  // that row (snapshots taken during the verify step) and drafts again from the accepted row.
-  SpecStats spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out);
+  // Speculative decoding with the MTP layer: `first` is the token the last step() returned (the
+  // prompt must have gone through step() with set_mtp(true)). Appends n tokens to out: each cycle
+  // verifies [last token | drafts] in one step of 1 + k rows, keeps the longest prefix of drafts the
+  // main model agrees with plus its own next token, rolls the GDN and PLE states back to that row
+  // (snapshots taken during the verify step) and drafts again from the accepted row. Greedy by
+  // default; with sampling parameters each verify row keeps its draft with the probability the
+  // sampling distribution gives it and otherwise samples that distribution without the draft, so the
+  // output is distributed exactly as plain sampling (not the same tokens for a given seed).
+  SpecStats spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out,
+                          const LmSampleParams* sp = nullptr);
   // The same loop one cycle at a time (for streaming): spec_start() after the prompt, then each
   // spec_cycle() verifies the pending drafts and appends the 1 .. 1+k tokens it settles to out.
-  void spec_start(int32_t first, const SpecConfig& cfg);
+  void spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp = nullptr);
   void spec_cycle(std::vector<int32_t>& out);
   const SpecStats& spec_stats() const { return spec_st_; }
 
@@ -166,7 +170,9 @@ class Qwen4 {
   bool mtp_ = false;
   uint32_t* rec_draft_[2] = {};  // host USM: MTP draft candidate records (with probabilities)
   int last_rows_ = 0;            // rows of the last step
+  int verify_rows_ = 0;          // while recording a verify step's head: rows that carry a draft
   SpecConfig spec_cfg_;
+  LmSampleParams spec_sp_;
   SpecStats spec_st_;
   int32_t spec_b_ = 0;               // last settled token, not yet run through the model
   std::vector<int32_t> spec_d_;      // drafts after it

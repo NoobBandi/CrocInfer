@@ -235,6 +235,65 @@ int check(sycl::queue& q) {
                 worst, outside);
     ok &= worst < 4.5 && outside == 0;
   }
+
+  // 4. speculative rows: with a draft d the row keeps d with probability p(d) and otherwise draws p
+  //    without d, so the token frequencies must still follow p (drafts: the top token, the third one,
+  //    and a token outside the kept set), on the tie-heavy rows and on rows with a clear leader
+  for (const bool peaked : {false, true}) {
+    const float temp = peaked ? 1.0f : 3.0f;
+    std::vector<float> lgp = lg;
+    if (peaked) {
+      for (int m = 0; m < M; ++m) {
+        float* r = &lgp[static_cast<size_t>(m) * V];
+        const std::vector<int>& o = ords[m];
+        r[o[0]] = r[o[0]] + 2.5f, r[o[2]] = r[o[2]] + 1.0f;
+      }
+    }
+    upload_logits(d, lgp);
+    const float* row = &lgp[0];
+    const std::vector<int> ord = sorted_ids(row);
+    const float kth = row[ord[19]];
+    int K = 0;
+    while (row[ord[K]] >= kth) ++K;
+    std::vector<double> pr(K);
+    double den = 0;
+    for (int i = 0; i < K; ++i) den += pr[i] = std::exp((row[ord[i]] - row[ord[0]]) / static_cast<double>(temp));
+    double before = 0;
+    int K2 = 0;
+    while (K2 < K && (K2 == 0 || before < 0.95)) before += pr[K2] / den, ++K2;
+    int32_t* draft = sycl::malloc_device<int32_t>(M, q);
+    for (int which : {0, 2, -1}) {
+      const int32_t dtok = which >= 0 ? ord[which] : ord[K2 + 5];
+      std::vector<int32_t> dh(M, dtok);
+      q.memcpy(draft, dh.data(), M * 4).wait();
+      std::vector<int> cnt(V, 0);
+      const int n = 2000;
+      int acc = 0;
+      for (int s = 0; s < n; ++s) {
+        b70::LmSampleParams p{};
+        p.seed = 7, p.step = static_cast<uint64_t>(s), p.temperature = temp, p.top_k = 20, p.top_p = 0.95f;
+        p.draft = draft, p.n_draft = M - 1;
+        d.run(p);
+        const int t = tu::download(q, d.tok, M)[0];
+        ++cnt[t];
+        acc += t == dtok;
+      }
+      double worst = 0;
+      for (int i = 0; i < K2; ++i) {
+        const double e = n * (pr[i] / den) / before;
+        worst = std::max(worst, std::abs((cnt[ord[i]] - e) / std::sqrt(std::max(e, 1.0))));
+      }
+      int outside = 0;
+      for (int i = K2; i < V; ++i) outside += cnt[ord[i]];
+      const double pd = which >= 0 ? (pr[which] / den) / before : 0.0;
+      const double zacc = (acc - n * pd) / std::sqrt(std::max(n * pd * (1 - pd), 1.0));
+      std::printf("speculative row, T %.1f, draft = %s: kept %d / %d (p(d) %.3f, z %.2f), worst |z| %.2f, outside %d\n",
+                  temp, which == 0 ? "top token " : which == 2 ? "third token" : "outside   ", acc, n, pd, zacc, worst, outside);
+      ok &= worst < 4.5 && outside == 0 && std::abs(zacc) < 4.5;
+    }
+    sycl::free(draft, q);
+  }
+  upload_logits(d, lg);
   std::printf(ok ? "ALL OK\n" : "FAILED\n");
   return ok ? 0 : 1;
 }

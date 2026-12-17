@@ -46,6 +46,11 @@ struct LmSampleParams {
   const uint32_t* step_dev = nullptr;
   // Optional device words [2] (low, high) XORed into `seed` when the kernel runs, for the same reason.
   const uint32_t* seed_dev = nullptr;
+  // Speculative verify (sampling only): rows m < n_draft carry a draft token draft[m] (device). The
+  // row keeps it with probability p(draft) and otherwise samples p without it, so its token is still
+  // distributed as p and equals the draft exactly when the draft is accepted.
+  const int32_t* draft = nullptr;
+  int n_draft = 0;
   bool greedy() const { return temperature <= 0.0f; }
 };
 

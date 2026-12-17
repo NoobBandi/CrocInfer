@@ -8,8 +8,9 @@
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
 // Chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the reasoning
 // comes back as reasoning_content (and reasoning), tool calls as OpenAI tool_calls. Sampling defaults
-// are the checkpoint's generation_config.json (temperature 1, top_k 20, top_p 0.95). Greedy requests
-// (temperature 0) decode speculatively with the MTP layer; sampled ones one token per step.
+// are the checkpoint's generation_config.json (temperature 1, top_k 20, top_p 0.95). Every request
+// decodes speculatively with the MTP layer (sampled ones by exact speculative sampling: --spec 0 turns
+// speculation off).
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -144,8 +145,7 @@ struct Server {
                        std::to_string(capacity));
     const int room = capacity - static_cast<int>(prompt.size());
     const int max_new = p.max_tokens > 0 ? std::min(p.max_tokens, room) : room;
-    const bool greedy = p.sp.greedy();
-    const bool use_spec = greedy && spec;
+    const bool use_spec = spec;
     eng.reset();
     eng.set_mtp(use_spec);
     int32_t out[8];
@@ -155,7 +155,7 @@ struct Server {
     int n = 0;
     auto is_end = [&](int32_t t) { return !p.ignore_eos && (t == tk.eos_id() || t == tk.pad_id()); };
     if (use_spec) {
-      eng.spec_start(tok, spec_cfg);
+      eng.spec_start(tok, spec_cfg, &p.sp);
       std::vector<int32_t> got{tok};
       for (;;) {
         for (int32_t t : got) {

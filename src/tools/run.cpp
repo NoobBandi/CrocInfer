@@ -397,7 +397,7 @@ int run_mtp_check(model::Qwen4& eng, const std::string& model_dir, int n_gen) {
 // rounds, the second timed. With compare, also decodes without drafts and reports the first token
 // where the two outputs part (verify steps run M > 1 kernels, so late divergence is expected).
 int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const model::Qwen4::SpecConfig& cfg,
-                   bool compare, bool text) {
+                   bool compare, bool text, float temp) {
   auto tk = tok::Tokenizer::from_dir(model_dir);
   const std::pair<const char*, const char*> prompts[] = {
       {"en", "Write a long, detailed story about a lighthouse keeper who finds a message in a bottle."},
@@ -406,12 +406,15 @@ int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const
   };
   LmSampleParams greedy;
   greedy.temperature = 0;
+  // --spec-temp T > 0: sampled speculation (top-k 20, top-p 0.95, a fixed seed)
+  LmSampleParams sp = greedy;
+  if (temp > 0) sp = LmSampleParams{}, sp.temperature = temp, sp.seed = 1;
   auto prefill = [&](const std::vector<int32_t>& ids) {
     eng.reset();
     int32_t out[8], last = 0;
     for (size_t r0 = 0; r0 < ids.size(); r0 += 8) {
       const int M = static_cast<int>(std::min<size_t>(8, ids.size() - r0));
-      eng.step(ids.data() + r0, M, greedy, out);
+      eng.step(ids.data() + r0, M, sp, out);
       last = out[M - 1];
     }
     return last;
@@ -428,7 +431,7 @@ int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const
       const int32_t first = prefill(ids);
       std::vector<int32_t> gen{first};
       const auto t0 = std::chrono::steady_clock::now();
-      const auto st = eng.spec_generate(first, n - 1, cfg, gen);
+      const auto st = eng.spec_generate(first, n - 1, cfg, gen, &sp);
       const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (round == 0) continue;
       std::printf("spec %-4s: %d tokens %.1f tok/s | %d cycles, %.2f tokens/cycle, drafts %d accepted %d (%.3f), %d draft steps\n",
@@ -438,7 +441,7 @@ int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const
         std::vector<int32_t> head(gen.begin(), gen.begin() + std::min<size_t>(gen.size(), 40));
         std::printf("      text: %s\n", tk.decode(head).c_str());
       }
-      if (compare) {
+      if (compare && temp <= 0) {
         eng.set_mtp(false);
         int32_t t = prefill(ids), o[8];
         int diverge = -1;
@@ -527,7 +530,7 @@ int main(int argc, char** argv) {
       sc.min_cum = std::stof(arg(argc, argv, "--min-cum", std::to_string(sc.min_cum)));
       sc.run_cum = std::stof(arg(argc, argv, "--run-cum", std::to_string(sc.run_cum)));
       return run_spec_bench(eng, arg(argc, argv, "--model"), spec_n, sc, arg(argc, argv, "--compare", "0") != "0",
-                            arg(argc, argv, "--text", "0") != "0");
+                            arg(argc, argv, "--text", "0") != "0", std::stof(arg(argc, argv, "--spec-temp", "0")));
     }
     const int mtp_n = std::stoi(arg(argc, argv, "--mtp-check", "0"));
     if (mtp_n > 0) return run_mtp_check(eng, arg(argc, argv, "--model"), mtp_n);
