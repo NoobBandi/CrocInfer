@@ -16,9 +16,11 @@
 // final mixer -> lm_head (vocab half per rank) -> candidates -> exchange -> sample.
 //
 // Both queues are fed from one thread. Projections read the pack's KN weights (FP8 with per-column
-// scales on gemv_small, BF16 on gemv_kn); a step is recorded once per (M, sampling parameters) as one
-// SYCL graph per rank and replayed (the ranks rendezvous on the device: all-reduces and the sampling
-// barrier spin on host-USM flags, so neither graph waits on the other's events).
+// scales on gemv_small, BF16 on gemv_kn); a step is recorded once per (M, step mode, temperature,
+// top-k, top-p) as one SYCL graph per rank and replayed (the seed and the step number are device words
+// of the input block; the 64 most recently used graphs are kept). The ranks rendezvous on the device:
+// all-reduces and the sampling barrier spin on host-USM flags, so neither graph waits on the other's
+// events. One thread at a time may drive the engine.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -92,6 +94,11 @@ class Qwen4 {
   // drafts the main model agrees with plus its own next token, rolls the GDN and PLE states back to
   // that row (snapshots taken during the verify step) and drafts again from the accepted row.
   SpecStats spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out);
+  // The same loop one cycle at a time (for streaming): spec_start() after the prompt, then each
+  // spec_cycle() verifies the pending drafts and appends the 1 .. 1+k tokens it settles to out.
+  void spec_start(int32_t first, const SpecConfig& cfg);
+  void spec_cycle(std::vector<int32_t>& out);
+  const SpecStats& spec_stats() const { return spec_st_; }
 
   // MTP draft layer (mtp.layers.0, KV and indexer caches of its own). Rows [0, M) at positions
   // pos0 .. pos0+M-1: row m reads the main model's final stream at that position (hid [M][8192] bf16,
@@ -144,7 +151,7 @@ class Qwen4 {
   // and uploads the embedding with the tokens (no GPU access to the 20 GB table).
   const uint8_t* ple_table_ = nullptr;
   int32_t ple_ctx_[2] = {};
-  static constexpr int kInWords = 32;  // tokens [8] | positions [8] | step | pad
+  static constexpr int kInWords = 32;  // tokens [8] | positions [8] | step | seed [2] | pad
   int32_t* in_host_ = nullptr;         // host USM: kInWords words, then PLE emb [8][2048] bf16
   float* score_host_ = nullptr;  // host USM [2][8][3]: max, sumexp, target logit (or -inf)
   const int32_t* score_tgt_ = nullptr;
@@ -159,6 +166,11 @@ class Qwen4 {
   bool mtp_ = false;
   uint32_t* rec_draft_[2] = {};  // host USM: MTP draft candidate records (with probabilities)
   int last_rows_ = 0;            // rows of the last step
+  SpecConfig spec_cfg_;
+  SpecStats spec_st_;
+  int32_t spec_b_ = 0;               // last settled token, not yet run through the model
+  std::vector<int32_t> spec_d_;      // drafts after it
+  void make_drafts(int sel);
   bool profile_ = false;
   struct Mark {
     const char* name;

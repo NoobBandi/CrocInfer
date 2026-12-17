@@ -14,7 +14,7 @@ The first model is **Qwen4-35B-A3B-FP8**, run with tensor parallelism across two
 | P2 parity | FP8 dense projections, one SYCL graph per step | done: 115.7 tok/s |
 | P3 decode | fused decode kernels (GDN, MoE glue, hyper-connections) | done: **130.2 tok/s** without speculation |
 | P4 speculation | MTP drafts, verify step with roll-back, adaptive draft count | done: **166 / 152 / 240 tok/s** (en / zh / code) |
-| P5 serving | OpenAI-compatible server, fast prefill | next |
+| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs; prefill, prefix reuse and speculative sampling next |
 
 Decode speed, batch 1, greedy, 300 tokens on the three prompts of the reference benchmark:
 
@@ -108,7 +108,33 @@ scripts/run.sh "build/b70-run --packs /packs --model /model --mtp-check 300"
 scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"
 ```
 
-There is no server yet; that is P5.
+## Serve
+
+`b70-serve` is an OpenAI-compatible HTTP server for one sequence at a time (requests queue for the
+engine). It is meant to sit behind a local proxy such as llama-swap, not on a public port.
+
+```sh
+docker run -d --network host --device /dev/dri --ulimit memlock=-1:-1 ... \
+  build/b70-serve --packs /packs --model /model --port 8000 --capacity 32768 \
+    --served-model-name qwen4-35b-a3b
+```
+
+- `GET /health`, `GET /v1/models` (with `max_model_len`), `POST /v1/chat/completions`,
+  `POST /v1/completions`; streaming as server-sent events, `stream_options.include_usage` and
+  `continuous_usage_stats`.
+- Chat behaves like vLLM with `--reasoning-parser qwen4 --tool-call-parser qwen4`. Reasoning comes
+  back as `reasoning_content` (and `reasoning`), and tool calls as OpenAI `tool_calls`. The thinking
+  level comes from `reasoning_effort` or `chat_template_kwargs` (`enable_thinking`,
+  `reasoning_effort`, `preserve_thinking`); OpenAI spellings such as `none`, `minimal` and `medium`
+  map onto Qwen4's `off`, `low` and `high`.
+- The sampling defaults are the checkpoint's `generation_config.json`: temperature 1, top-k 20,
+  top-p 0.95. `seed`, `stop`, `max_tokens` / `max_completion_tokens` and `ignore_eos` are honoured.
+  Images, `logprobs`, `n > 1` and structured output are refused with a 400.
+- Greedy requests (temperature 0) decode speculatively with the MTP layer. Sampled requests decode
+  one token per step for now.
+- The chat rendering is checked token for token against the checkpoint's Python encoder
+  (`tests/tokenizer_check.py`, tools included). The tool-call parser is checked against its
+  `qwen4_detector.py` (`tests/tool_parser_check.py`).
 
 ## Tests and profiling
 
@@ -133,6 +159,7 @@ src/model/       Qwen4 forward on two cards, graphs, speculation
 src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce
 src/io/          safetensors and pack readers, pack format
 src/tokenizer/   tiktoken BPE, chat template
+src/server/      b70-serve: HTTP, streamed text, tool-call parser
 src/tools/       b70-pack, b70-run, b70-tokenize
 tests/           kernel and model tests, oracle exporter
 docker/          pinned build image

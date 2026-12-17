@@ -13,8 +13,8 @@ trust_remote_code, in the qwen4-vllm-xpu:dev image, as the calling uid with HOME
     random strings) plus a sweep over every assigned Unicode code point in several contexts;
   - decode: the oracle's ids of the corpus and random id sequences (partial UTF-8, special ids), both the
     one-shot decode and the streaming decoder against Python's decode (errors="replace");
-  - chat: Qwen4ChatEncoder via apply_chat_template (text and ids) for plain chat conversations under the
-    thinking options.
+  - chat: Qwen4ChatEncoder via apply_chat_template (text and ids) for conversations under the thinking
+    options, and for tool use (tools block, assistant tool calls, tool results reordered by call id).
 Build first: scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx && cmake --build build"
 """
 import argparse
@@ -252,6 +252,62 @@ CHATS = [
      {"role": "user", "content": "Thanks"},
      {"role": "assistant", "content": "You're welcome!", "reasoning_content": "polite reply"}],
 ]
+WEATHER = {"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city. 天氣查詢",
+    "parameters": {"type": "object", "properties": {
+        "city": {"type": "string", "description": "City name"},
+        "days": {"type": "integer", "minimum": 1, "maximum": 7, "default": 1},
+        "scale": {"type": "number", "default": 0.5, "multipleOf": 1e-05, "exclusiveMaximum": 1e+16},
+        "units": {"enum": ["c", "f"]}, "detail": {"type": ["boolean", "null"]}},
+        "required": ["city"]}}}
+BASH = {"name": "bash", "description": "Run a shell command",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}
+TOOL_CHATS = [
+    # tools without a system turn; a call with JSON-string arguments; results reordered by id
+    ([{"role": "user", "content": "Weather in Taipei and Tokyo?"},
+      {"role": "assistant", "content": None, "reasoning_content": "Call the tool twice.",
+       "tool_calls": [
+           {"id": "call_a", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\": \"Taipei\", \"days\": 2}"}},
+           {"id": "call_b", "type": "function",
+            "function": {"name": "get_weather",
+                         "arguments": "{\"city\": \"Tokyo\", \"scale\": 0.25, \"detail\": true, "
+                                      "\"tags\": [\"x\", 1.0, null, {\"k\": \"v\"}]}"}}]},
+      {"role": "tool", "tool_call_id": "call_b", "content": "Tokyo: 8°C"},
+      {"role": "tool", "tool_call_id": "call_a", "content": "台北：18°C 多雲"},
+      {"role": "user", "content": "Thanks."}],
+     [WEATHER]),
+    # a system turn of its own, bare and wrapped tool specs, dict arguments, a call after content
+    ([{"role": "system", "content": "You are a coding agent."},
+      {"role": "user", "content": "List files"},
+      {"role": "assistant", "content": "  Listing now.\n",
+       "tool_calls": [{"function": {"name": "bash", "arguments": {"cmd": "ls -la\n# done"}}}]},
+      {"role": "tool", "content": "a.txt\nb.txt"},
+      {"role": "assistant", "content": "", "tool_calls": [{"name": "bash", "arguments": "  "}]},
+      {"role": "tool", "content": ""}],
+     [BASH, {"function": WEATHER["function"]}]),
+    # unresolved ids keep their order; list-of-dict arguments; an empty tool list
+    ([{"role": "user", "content": "x"},
+      {"role": "assistant", "content": "ok", "tool_calls": [
+          {"id": 7, "function": {"name": "bash", "arguments": [{"cmd": "pwd"}, {"cmd": "id"}]}},
+          {"id": "call_z", "function": {"name": "bash", "arguments": "{}"}}]},
+      {"role": "tool", "tool_call_id": "call_z", "content": "z"},
+      {"role": "tool", "tool_call_id": "unknown", "content": "u"},
+      {"role": "tool", "tool_call_id": 7, "content": "seven"}],
+     []),
+    # a run that resolves completely with a numeric id; arguments that are not JSON
+    ([{"role": "user", "content": "y"},
+      {"role": "assistant", "content": "", "tool_calls": [
+          {"id": 7, "function": {"name": "bash", "arguments": "{\"cmd\": \"a\"}"}},
+          {"id": "8", "function": {"name": "bash", "arguments": "{\"cmd\": \"b\"}"}}]},
+      {"role": "tool", "tool_call_id": "8", "content": "B"},
+      {"role": "tool", "tool_call_id": 7, "content": "A"}],
+     [BASH]),
+    ([{"role": "user", "content": "z"},
+      {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "bash", "arguments": "not json"}}]}],
+     [BASH]),
+]
+TOOL_OPTIONS = [{}, {"enable_thinking": False}, {"preserve_thinking": False}, {"add_generation_prompt": False}]
 OPTIONS = [
     {}, {"enable_thinking": False}, {"enable_thinking": True}, {"enable_thinking": True, "reasoning_effort": "low"},
     {"reasoning_effort": "xhigh"}, {"reasoning_effort": "off"}, {"preserve_thinking": False},
@@ -261,7 +317,8 @@ OPTIONS = [
 
 
 def chat_cases():
-    return [{"messages": m, "options": o} for m in CHATS for o in OPTIONS]
+    return ([{"messages": m, "options": o} for m in CHATS for o in OPTIONS] +
+            [{"messages": m, "options": dict(o, tools=t)} for m, t in TOOL_CHATS for o in TOOL_OPTIONS])
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -306,7 +363,7 @@ def oracle(model: str, work: Path):
         for line in f:
             d = json.loads(line)
             opts = dict(d["options"])
-            kw = {k: opts[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking") if k in opts}
+            kw = {k: opts[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking", "tools") if k in opts}
             agp = opts.get("add_generation_prompt", True)
             try:
                 text = tok.apply_chat_template(d["messages"], tokenize=False, add_generation_prompt=agp, **kw)

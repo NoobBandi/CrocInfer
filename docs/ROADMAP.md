@@ -122,6 +122,22 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
     ~20 runs (rank 1 waiting at site 2 on its peer, not reproduced).
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with
   int8/int4 DPAS. Gate G4: replaces the qwen4-35b-a3b-fp8 llama-swap entry.
+  2026-12-17 server (`b70-serve`, src/server): HTTP/1.1 on POSIX sockets, one sequence at a time; chat
+  and text completions, SSE streaming, reasoning split at </think>, Qwen4 XML tool calls (port of the
+  checkpoint's qwen4_detector.py, 60/60 cases identical whole and streamed), stop strings, client
+  disconnects end the generation. The chat template gained tools, assistant tool calls and tool results
+  reordered by call id (86/86 conversations identical to the Python encoder). The sampling seed moved
+  into the per-step input block, so the graphs are keyed by (M, mode, temperature, top-k, top-p) only
+  (64 kept, least recently used dropped). Speculation runs one cycle at a time (spec_start /
+  spec_cycle) so tokens stream as each cycle settles.
+  Measured through the server (1000 tokens, 32K context): greedy with MTP en/zh/code 156.9 / 167.0 /
+  229.1 tok/s including prefill; sampled (temperature 1, top-k 20) 128 tok/s. Prefill of a 12.2K-token
+  prompt took 29 s (~420 tok/s, chunks of 8 rows through the decode kernels). VRAM at 32K context: 19.8
+  GB per card.
+  Open before G4, in order: speculative decoding with sampling (requests default to temperature 1);
+  prefix reuse across turns (snapshot the GDN / conv / PLE states at the end of each prompt and continue
+  from it when the next prompt extends it); a prefill path for large M (DPAS GEMMs, chunked GDN,
+  attention over many rows); a 256K context (the llama-swap entry serves 262144).
 
 ## Oracle
 

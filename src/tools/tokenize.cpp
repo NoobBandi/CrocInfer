@@ -38,6 +38,7 @@ tok::ChatOptions options_from_json(const json::Value* o) {
   if (const json::Value* v = o->find("enable_thinking"); v && !v->is_null()) opt.enable_thinking = v->as_bool();
   if (const json::Value* v = o->find("reasoning_effort"); v && !v->is_null()) opt.reasoning_effort = v->as_string();
   if (const json::Value* v = o->find("preserve_thinking"); v && !v->is_null()) opt.preserve_thinking = v->as_bool();
+  if (const json::Value* v = o->find("tools")) opt.tools = *v;
   return opt;
 }
 

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tokenizer/chat_template.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <stdexcept>
 
 #include "tokenizer/pretokenize.h"
@@ -39,7 +44,220 @@ struct Builder {
 
 std::string strip(const std::string& s) { return py_rstrip(py_lstrip(s)); }
 
+// Python repr(float): the shortest digits that read back to the same double, in fixed notation for
+// exponents -4 .. 15 and scientific otherwise ("1e-05", "1e+16", "1.5", "100.0").
+std::string py_float_repr(double d) {
+  if (std::isnan(d)) return "NaN";
+  if (std::isinf(d)) return d > 0 ? "Infinity" : "-Infinity";
+  char buf[48];
+  for (int prec = 0; prec <= 16; ++prec) {
+    std::snprintf(buf, sizeof buf, "%.*e", prec, d);
+    if (std::strtod(buf, nullptr) == d) break;
+  }
+  // buf: [-]D[.DDD]e[+-]XX
+  std::string t(buf);
+  bool neg = false;
+  if (t[0] == '-') neg = true, t.erase(0, 1);
+  const size_t e = t.find('e');
+  std::string digits = t.substr(0, e);
+  digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+  const int exp = std::atoi(t.c_str() + e + 1);
+  while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+  std::string out = neg ? "-" : "";
+  const int n = static_cast<int>(digits.size());
+  if (exp >= -4 && exp < 16) {
+    if (exp < 0) {
+      out += "0." + std::string(-exp - 1, '0') + digits;
+    } else if (exp + 1 >= n) {
+      out += digits + std::string(exp + 1 - n, '0') + ".0";
+    } else {
+      out += digits.substr(0, exp + 1) + "." + digits.substr(exp + 1);
+    }
+  } else {
+    out += digits.substr(0, 1);
+    if (n > 1) out += "." + digits.substr(1);
+    char eb[16];
+    std::snprintf(eb, sizeof eb, "e%c%02d", exp < 0 ? '-' : '+', std::abs(exp));
+    out += eb;
+  }
+  return out;
+}
+
+void py_dump_to(std::string& o, const json::Value& v) {
+  switch (v.type()) {
+    case json::Value::Type::Null: o += "null"; break;
+    case json::Value::Type::Bool: o += v.as_bool() ? "true" : "false"; break;
+    case json::Value::Type::Int: o += std::to_string(v.as_int()); break;
+    case json::Value::Type::Double: o += py_float_repr(v.as_double()); break;
+    case json::Value::Type::String: o += json::quote(v.as_string()); break;
+    case json::Value::Type::Array: {
+      o += '[';
+      bool first = true;
+      for (const auto& e : v.as_array()) {
+        if (!first) o += ", ";
+        first = false;
+        py_dump_to(o, e);
+      }
+      o += ']';
+      break;
+    }
+    case json::Value::Type::Object: {
+      o += '{';
+      bool first = true;
+      for (const auto& kv : v.as_object()) {
+        if (!first) o += ", ";
+        first = false;
+        o += json::quote(kv.first);
+        o += ": ";
+        py_dump_to(o, kv.second);
+      }
+      o += '}';
+      break;
+    }
+  }
+}
+
+// str() of a call id as Python would key it (strings as they are, numbers and the rest as JSON).
+std::string id_key(const json::Value& v) { return v.is_string() ? v.as_string() : json::dump(v); }
+
+const json::Value* get(const json::Value& obj, const char* key) {
+  return obj.is_object() ? obj.find(key) : nullptr;
+}
+
+// _tc_fields: (name, arguments) of a tool_calls entry, from "function" when it is an object.
+std::pair<std::string, json::Value> tc_fields(const json::Value& tc) {
+  const json::Value* fn = get(tc, "function");
+  const json::Value& src = (fn && fn->is_object()) ? *fn : tc;
+  const json::Value* name = get(src, "name");
+  const json::Value* args = get(src, "arguments");
+  std::string n;
+  if (name && name->is_string()) n = name->as_string();
+  else if (name && !name->is_null()) n = py_json_dumps(*name);
+  return {n, args ? *args : json::Value()};
+}
+
+// _normalize_arguments (strict): ordered (key, value) pairs.
+std::vector<std::pair<std::string, json::Value>> normalize_arguments(const json::Value& a) {
+  std::vector<std::pair<std::string, json::Value>> out;
+  json::Value v = a;
+  if (v.is_null()) return out;
+  if (v.is_string()) {
+    const std::string s = strip(v.as_string());
+    if (s.empty()) return out;
+    try {
+      v = json::parse(s);
+    } catch (const std::exception&) {
+      throw std::invalid_argument("tool arguments not valid JSON: " + v.as_string());
+    }
+  }
+  if (v.is_object()) {
+    for (const auto& kv : v.as_object()) out.push_back(kv);
+  } else if (v.is_array()) {
+    for (const auto& item : v.as_array()) {
+      if (!item.is_object()) throw std::invalid_argument("list argument element must be an object");
+      for (const auto& kv : item.as_object()) out.push_back(kv);
+    }
+  } else {
+    throw std::invalid_argument("unsupported tool arguments type");
+  }
+  return out;
+}
+
+std::string as_text(const json::Value& v) { return v.is_string() ? v.as_string() : py_json_dumps(v); }
+
+// _normalize_tools
+std::vector<json::Value> normalize_tools(const json::Value& tools) {
+  std::vector<json::Value> out;
+  if (tools.is_null()) return out;
+  if (!tools.is_array()) throw std::invalid_argument("tools must be an array");
+  for (const auto& t : tools.as_array()) {
+    if (!t.is_object()) throw std::invalid_argument("unsupported tool spec");
+    const json::Value* type = t.find("type");
+    const json::Value* fn = t.find("function");
+    if (type && type->is_string() && type->as_string() == "function" && fn) {
+      out.push_back(t);
+    } else {
+      json::Value w = json::Value::make_object();
+      w.set("type", json::Value::make_string("function"));
+      w.set("function", fn ? *fn : t);
+      out.push_back(std::move(w));
+    }
+  }
+  return out;
+}
+
+// _reorder_tool_results: each run of tool messages follows the order of the preceding assistant's
+// tool_calls (by id) when every message of the run matches a call; otherwise the run stays as is.
+void reorder_tool_results(std::vector<ChatMessage>& msgs) {
+  std::map<std::string, int> index;  // id -> 1-based position in tool_calls
+  std::vector<ChatMessage> out;
+  size_t i = 0;
+  while (i < msgs.size()) {
+    if (msgs[i].role == "assistant") {
+      index.clear();
+      int pos = 0;
+      for (const auto& tc : msgs[i].tool_calls) {
+        ++pos;
+        if (!tc.is_object()) continue;
+        const json::Value* id = tc.find("id");
+        if (!id || id->is_null()) continue;
+        index.emplace(id_key(*id), pos);  // duplicates keep the first
+      }
+      out.push_back(std::move(msgs[i++]));
+      continue;
+    }
+    if (msgs[i].role != "tool") {
+      out.push_back(std::move(msgs[i++]));
+      continue;
+    }
+    std::vector<std::pair<int, ChatMessage>> run;
+    bool unresolved = false;
+    while (i < msgs.size() && msgs[i].role == "tool") {
+      int pos = 0;
+      if (!msgs[i].tool_call_id.is_null()) {
+        auto it = index.find(id_key(msgs[i].tool_call_id));
+        if (it != index.end()) pos = it->second;
+      }
+      if (pos == 0) unresolved = true;
+      run.emplace_back(pos, std::move(msgs[i++]));
+    }
+    if (!unresolved)
+      std::stable_sort(run.begin(), run.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& r : run) out.push_back(std::move(r.second));
+  }
+  msgs = std::move(out);
+}
+
+void render_tools_block(Builder& b, const std::vector<json::Value>& tools) {
+  b.sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+       "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+  for (const auto& t : tools) {
+    b.dt(py_json_dumps(t));
+    b.sp("\n");
+  }
+  b.sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+  b.sp("<tool_call>\n");
+  b.dt("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+  b.sp("</tool_call>");
+}
+
+void render_tool_call(Builder& b, const json::Value& tc) {
+  const auto [name, args] = tc_fields(tc);
+  std::string body = "<function=" + name + ">\n";
+  for (const auto& [k, v] : normalize_arguments(args)) body += "<parameter=" + k + ">\n" + as_text(v) + "\n</parameter>\n";
+  body += "</function>\n";
+  b.sp("<tool_call>\n");
+  b.dt(body);
+  b.sp("</tool_call>");
+}
+
 }  // namespace
+
+std::string py_json_dumps(const json::Value& v) {
+  std::string o;
+  py_dump_to(o, v);
+  return o;
+}
 
 bool py_isspace(uint32_t cp) {
   return (cp >= 0x09 && cp <= 0x0D) || (cp >= 0x1C && cp <= 0x20) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
@@ -87,13 +305,26 @@ std::vector<ChatSegment> render_chat(const std::vector<ChatMessage>& messages, c
     for (long i = 0; i < last_user; ++i)
       if (msgs[i].role == "assistant") msgs[i].reasoning = std::string();
   }
-  msgs.insert(msgs.begin(), ChatMessage{"system", {"Reasoning effort is set to " + effort + "."}, std::nullopt});
+  reorder_tool_results(msgs);
+  ChatMessage eff;
+  eff.role = "system";
+  eff.content = {"Reasoning effort is set to " + effort + "."};
+  msgs.insert(msgs.begin(), std::move(eff));
+  // The tools go into the first turn, which is always the effort instruction (a system turn with
+  // text, so the "\n\n" separator is always there).
+  const std::vector<json::Value> tools = normalize_tools(opt.tools);
 
   Builder b;
-  for (const auto& m : msgs) {
+  for (size_t mi = 0; mi < msgs.size(); ++mi) {
+    const ChatMessage& m = msgs[mi];
     if (m.role == "system" || m.role == "user") {
       b.sp(std::string(kImStart) + m.role + "\n");
-      for (const auto& part : m.content) b.dt(part);
+      bool any = false;
+      for (const auto& part : m.content) b.dt(part), any = any || !part.empty();
+      if (mi == 0 && !tools.empty()) {
+        if (any) b.sp("\n\n");
+        render_tools_block(b, tools);
+      }
       b.sp(std::string(kImEnd) + "\n");
     } else if (m.role == "tool") {
       b.sp(std::string(kImStart) + "tool\n");
@@ -119,6 +350,7 @@ std::vector<ChatSegment> render_chat(const std::vector<ChatMessage>& messages, c
       b.dt(strip(m.reasoning.value_or("")));
       b.sp(kThinkC);
       for (const auto& p : parts) b.dt(p);
+      for (const auto& tc : m.tool_calls) render_tool_call(b, tc);
       b.sp(kImEnd);
       b.sp("\n");
     }
@@ -171,8 +403,16 @@ std::vector<ChatMessage> messages_from_json(const json::Value& v) {
     if (!r) r = m.find("reasoning");
     if (r && r->is_string()) cm.reasoning = r->as_string();
     else if (r && !r->is_null()) throw std::invalid_argument("reasoning_content must be a string");
-    if (m.find("tool_calls") && !m.at("tool_calls").is_null() && m.at("tool_calls").size() > 0)
-      throw std::invalid_argument("tool_calls are not supported by the plain chat renderer yet");
+    if (const json::Value* tc = m.find("tool_calls"); tc && !tc->is_null()) {
+      if (!tc->is_array()) throw std::invalid_argument("tool_calls must be an array");
+      for (const auto& c : tc->as_array()) {
+        if (!c.is_object()) throw std::invalid_argument("tool_calls entries must be objects");
+        cm.tool_calls.push_back(c);
+      }
+    }
+    const json::Value* cid = m.find("tool_call_id");
+    if (!cid) cid = m.find("id");
+    if (cid) cm.tool_call_id = *cid;
     out.push_back(std::move(cm));
   }
   return out;

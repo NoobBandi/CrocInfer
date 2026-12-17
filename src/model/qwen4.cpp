@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "model/qwen4.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -379,7 +380,8 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
 
     // activations and scratch
     const int M8 = D::kMaxM;
-    // per-step input block, one upload: tokens [8] | positions [8] | step | pad to 32 words | PLE emb [8][2048]
+    // per-step input block, one upload: tokens [8] | positions [8] | step | seed [2] | pad to 32 words |
+    // PLE emb [8][2048]
     R->in = R->dev<int32_t>(kInWords + M8 * 2048 / 2);
     R->ple_sc.emb = reinterpret_cast<uint16_t*>(R->in + kInWords);
     R->tok = R->in;
@@ -504,7 +506,6 @@ struct Qwen4::StepGraph {
   int M, mode;
   float temperature, top_p;
   int top_k;
-  uint64_t seed;
   std::vector<sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>>
       exec;
 };
@@ -522,24 +523,34 @@ void Qwen4::run_step(const int32_t* tokens, int M, const LmSampleParams& sp_in, 
   std::memset(in_host, 0, kInWords * 4);
   for (int m = 0; m < M; ++m) in_host[m] = tokens[m], in_host[D::kMaxM + m] = pos_ + m;
   in_host[2 * D::kMaxM] = static_cast<int32_t>(step_no_);
+  // the seed is a device word too, so one recorded graph serves every seed
+  in_host[2 * D::kMaxM + 1] = static_cast<int32_t>(static_cast<uint32_t>(sp_in.seed));
+  in_host[2 * D::kMaxM + 2] = static_cast<int32_t>(static_cast<uint32_t>(sp_in.seed >> 32));
   ple_gather_host(ranks_[0]->hp, ple_table_, ranks_[0]->ple.scale, ple_ctx_, tokens, M,
                   reinterpret_cast<uint16_t*>(in_host + kInWords));
   for (auto& R : ranks_) R->q->memcpy(R->in, in_host, kInWords * 4 + static_cast<size_t>(M) * 2048 * 2);
   LmSampleParams sp = sp_in;
   sp.step = 0;  // the step number comes from R->seq_step
+  sp.seed = 0;  // and the seed from the input block
 
   const bool eager = !use_graphs_ || profile_ || score_tgt_ || probe_ || hook_ || route_;
   if (eager) {
     submit_step(M, sp, mode);
   } else {
     StepGraph* g = nullptr;
-    for (auto& c : graphs_)
-      if (c->M == M && c->mode == mode && c->temperature == sp.temperature && c->top_p == sp.top_p && c->top_k == sp.top_k &&
-          c->seed == sp.seed)
+    for (size_t i = 0; i < graphs_.size(); ++i) {
+      auto& c = graphs_[i];
+      if (c->M == M && c->mode == mode && c->temperature == sp.temperature && c->top_p == sp.top_p && c->top_k == sp.top_k) {
         g = c.get();
+        std::rotate(graphs_.begin() + i, graphs_.begin() + i + 1, graphs_.end());  // most recent last
+        break;
+      }
+    }
     if (!g) {
       auto ng = std::make_unique<StepGraph>();
-      ng->M = M, ng->mode = mode, ng->temperature = sp.temperature, ng->top_p = sp.top_p, ng->top_k = sp.top_k, ng->seed = sp.seed;
+      ng->M = M, ng->mode = mode, ng->temperature = sp.temperature, ng->top_p = sp.top_p, ng->top_k = sp.top_k;
+      // bounded cache: every distinct sampling setting records its own graphs
+      if (graphs_.size() >= 64) graphs_.erase(graphs_.begin());  // least recently used
       for (auto& q : cl_.q) q.wait();
       std::vector<syclex::command_graph<syclex::graph_state::modifiable>> mg;
       for (auto& R : ranks_) mg.emplace_back(R->q->get_context(), R->q->get_device());
@@ -734,6 +745,7 @@ void Qwen4::sub_head(int M, const LmSampleParams& sp_in, int site, bool score, b
   for (auto& Rp : ranks_) {
     Rank* R = Rp.get();
     sp.step_dev = R->seq_step;
+    sp.seed_dev = R->seq_step + 1;
     MK("lm_sample", lm_sample(*R->q, M, rec_[0], rec_[1], sp, R->sampled, R->flags));
   }
 }
@@ -881,64 +893,79 @@ void Qwen4::draft_step(int32_t tok, int pos, int sel, int32_t* draft, float* pro
   read_draft(0, draft, prob);
 }
 
-Qwen4::SpecStats Qwen4::spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out) {
-  if (!mtp_ || last_rows_ < 1) throw std::runtime_error("Qwen4::spec_generate: run the prompt with set_mtp(true) first");
-  if (cfg.max_draft < 0 || cfg.max_draft > D::kMaxM - 1) throw std::runtime_error("Qwen4::spec_generate: max_draft 0..7");
+// Drafts after spec_b_ (at position pos_): the first comes from row `sel` of the MTP call that
+// just ran inside the last step, the others from single-row MTP steps.
+void Qwen4::make_drafts(int sel) {
+  auto& d = spec_d_;
+  const SpecConfig& cfg = spec_cfg_;
+  d.clear();
+  if (cfg.max_draft == 0) return;
+  int32_t t;
+  float p;
+  read_draft(sel, &t, &p);
+  if (p < cfg.first_prob) return;
+  d.push_back(t);
+  // A further draft costs a draft step and a verify row; it pays when the chance that every draft
+  // up to it is accepted (product of the MTP probabilities, roughly calibrated) is high enough.
+  double cum = p;
+  while (static_cast<int>(d.size()) < cfg.max_draft && cum >= cfg.run_cum && cum >= cfg.min_cum &&
+         pos_ + static_cast<int>(d.size()) + 1 < opt_.capacity) {
+    draft_step(d.back(), pos_ + static_cast<int>(d.size()) - 1, sel, &t, &p);
+    ++spec_st_.draft_steps;
+    sel = 0;
+    cum *= p;
+    if (cum < cfg.min_cum) break;
+    d.push_back(t);
+  }
+}
+
+void Qwen4::spec_start(int32_t first, const SpecConfig& cfg) {
+  if (!mtp_ || last_rows_ < 1) throw std::runtime_error("Qwen4::spec_start: run the prompt with set_mtp(true) first");
+  if (cfg.max_draft < 0 || cfg.max_draft > D::kMaxM - 1) throw std::runtime_error("Qwen4::spec_start: max_draft 0..7");
+  spec_cfg_ = cfg;
+  spec_st_ = SpecStats{};
+  spec_b_ = first;
+  make_drafts(last_rows_ - 1);
+}
+
+void Qwen4::spec_cycle(std::vector<int32_t>& out) {
   LmSampleParams greedy;
   greedy.temperature = 0;
-  SpecStats st;
-  // Drafts after `b` (at position pos_): the first comes from row `sel` of the MTP call that just
-  // ran inside the last step, the others from single-row MTP steps.
-  auto make_drafts = [&](int sel, std::vector<int32_t>& d) {
-    d.clear();
-    if (cfg.max_draft == 0) return;
-    int32_t t;
-    float p;
-    read_draft(sel, &t, &p);
-    if (p < cfg.first_prob) return;
-    d.push_back(t);
-    // A further draft costs a draft step and a verify row; it pays when the chance that every draft
-    // up to it is accepted (product of the MTP probabilities, roughly calibrated) is high enough.
-    double cum = p;
-    while (static_cast<int>(d.size()) < cfg.max_draft && cum >= cfg.run_cum && cum >= cfg.min_cum &&
-           pos_ + static_cast<int>(d.size()) + 1 < opt_.capacity) {
-      draft_step(d.back(), pos_ + static_cast<int>(d.size()) - 1, sel, &t, &p);
-      ++st.draft_steps;
-      sel = 0;
-      cum *= p;
-      if (cum < cfg.min_cum) break;
-      d.push_back(t);
-    }
-  };
-  int32_t b = first;
-  std::vector<int32_t> d, rows;
-  make_drafts(last_rows_ - 1, d);
-  int32_t o[D::kMaxM];
+  int32_t rows[D::kMaxM], o[D::kMaxM];
+  rows[0] = spec_b_;
+  const int M = 1 + static_cast<int>(spec_d_.size());
+  for (int m = 1; m < M; ++m) rows[m] = spec_d_[m - 1];
+  if (pos_ + M > opt_.capacity) throw std::runtime_error("Qwen4::spec_cycle: capacity reached");
+  const int32_t ctx0[2] = {ple_ctx_[0], ple_ctx_[1]};
+  const int pos0 = pos_;
+  run_step(rows, M, greedy, 2, o);
+  int j = 0;
+  while (j + 1 < M && rows[j + 1] == o[j]) ++j;
+  // the step advanced position and PLE context over all M rows; keep rows 0..j
+  pos_ = pos0 + j + 1;
+  int32_t c[2 + D::kMaxM] = {ctx0[0], ctx0[1]};
+  for (int m = 0; m <= j; ++m) c[2 + m] = rows[m];
+  ple_ctx_[0] = c[j + 1], ple_ctx_[1] = c[j + 2];
+  for (int m = 1; m <= j; ++m) out.push_back(rows[m]);
+  out.push_back(o[j]);
+  ++spec_st_.cycles;
+  spec_st_.drafted += M - 1;
+  spec_st_.accepted += j;
+  spec_b_ = o[j];
+  make_drafts(j);
+}
+
+Qwen4::SpecStats Qwen4::spec_generate(int32_t first, int n, const SpecConfig& cfg, std::vector<int32_t>& out) {
+  spec_start(first, cfg);
   const size_t goal = out.size() + n;
+  std::vector<int32_t> got;
   while (out.size() < goal) {
-    rows.assign(1, b);
-    rows.insert(rows.end(), d.begin(), d.end());
-    const int M = static_cast<int>(rows.size());
-    if (pos_ + M > opt_.capacity) throw std::runtime_error("Qwen4::spec_generate: capacity reached");
-    const int32_t ctx0[2] = {ple_ctx_[0], ple_ctx_[1]};
-    const int pos0 = pos_;
-    run_step(rows.data(), M, greedy, 2, o);
-    int j = 0;
-    while (j + 1 < M && rows[j + 1] == o[j]) ++j;
-    // the step advanced position and PLE context over all M rows; keep rows 0..j
-    pos_ = pos0 + j + 1;
-    int32_t c[2 + D::kMaxM] = {ctx0[0], ctx0[1]};
-    for (int m = 0; m <= j; ++m) c[2 + m] = rows[m];
-    ple_ctx_[0] = c[j + 1], ple_ctx_[1] = c[j + 2];
-    for (int m = 1; m <= j && out.size() < goal; ++m) out.push_back(rows[m]);
-    if (out.size() < goal) out.push_back(o[j]);
-    ++st.cycles;
-    st.drafted += M - 1;
-    st.accepted += j;
-    b = o[j];
-    if (out.size() < goal) make_drafts(j, d);
+    got.clear();
+    spec_cycle(got);
+    for (int32_t t : got)
+      if (out.size() < goal) out.push_back(t);
   }
-  return st;
+  return spec_st_;
 }
 
 // Everything of one step after the input upload, on both queues; no host synchronisation unless a

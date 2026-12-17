@@ -44,6 +44,8 @@ struct LmSampleParams {
   // Optional device word added to `step` when the kernel runs (a captured SYCL graph keeps the
   // scalars it was recorded with, so the per-step value has to come from memory).
   const uint32_t* step_dev = nullptr;
+  // Optional device words [2] (low, high) XORed into `seed` when the kernel runs, for the same reason.
+  const uint32_t* seed_dev = nullptr;
   bool greedy() const { return temperature <= 0.0f; }
 };
 

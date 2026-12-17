@@ -264,6 +264,7 @@ struct SampleParams {
   int top_k;
   uint64_t seed, step;
   const B70_GLOBAL uint32_t* step_dev;
+  const B70_GLOBAL uint32_t* seed_dev;
 };
 
 // One work-group of 2 * kLmCand lanes per token row: merge the two sorted candidate lists (rank of
@@ -352,7 +353,9 @@ struct SampleKernel {
       if (p.top_k <= 0) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
     }
     const uint64_t step = p.step + (p.step_dev ? static_cast<uint64_t>(*p.step_dev) : 0u);
-    const uint64_t z = mix64(p.seed + 0x9E3779B97F4A7C15ull * (step * 64u + static_cast<uint64_t>(m) + 1u));
+    const uint64_t seed =
+        p.seed ^ (p.seed_dev ? (static_cast<uint64_t>(p.seed_dev[1]) << 32 | p.seed_dev[0]) : uint64_t{0});
+    const uint64_t z = mix64(seed + 0x9E3779B97F4A7C15ull * (step * 64u + static_cast<uint64_t>(m) + 1u));
     const float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
     const float target = u * kept;
     float cum = 0.0f;
@@ -414,6 +417,7 @@ sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32
   p.ra = G(rec_a), p.rb = G(rec_b), p.token = G(token), p.flags = G(flags);
   p.temp = sp.temperature, p.top_p = sp.top_p, p.top_k = sp.top_k, p.seed = sp.seed, p.step = sp.step;
   p.step_dev = G(sp.step_dev);
+  p.seed_dev = G(sp.seed_dev);
   return q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<float, 1> sv(sycl::range<1>(2 * kLmCand), cg);
     sycl::local_accessor<int32_t, 1> si(sycl::range<1>(2 * kLmCand), cg);
