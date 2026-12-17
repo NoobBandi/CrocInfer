@@ -28,7 +28,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 | 3 | MoE grouped GEMM 82 us/layer (ideal ~20); verify batches gather the same experts repeatedly | moe_decode (done: 33.8 us) + expert-deduplicated verify kernel |
 | 4 | XPU flash attention ignores block stride / skips non-contiguous out; SDPA NaN at <=32 keys | own paged decode attention + QSA sparse attention |
 | 5 | QSA indexer 1.2-1.4 ms/token in Triton | fused indexer: pooled-key cache updated incrementally, top-k on device |
-| 6 | 62 unexplained M2D copies/token (1.56 ms); profiler hangs under graphs | static memory plan, no hidden copies; built-in per-kernel timing |
+| 6 | 62 unexplained M2D copies/token (1.56 ms); profiler hangs under graphs | static memory plan, no hidden copies; unitrace timeline of graph replays (scripts/profile.sh) |
 | 7 | vLLM speculative budget uses stale confidences; adaptive verify blocked for Qwen4 | device-side adaptive draft count with MTP (sim: +15-22%) |
 | 8 | Nobody uses int4 DPAS (734 TOPS) or s8xs4 (361); prefill is bf16 at 183 TFLOPS | prefill GEMM path on ESIMD xmx::dpas int8/int4 |
 | 9 | Prefill all-reduce 0.6 s of 1.7 s per 4K chunk at TP=2 | compressed (fp8) or overlapped prefill all-reduce |
@@ -77,8 +77,17 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   move (v1 130.0, b 129.9, c 128.1 tok/s). Measured on the way: an extra dependent kernel costs only
   ~0.4 us in the real step (5 empty kernels per layer: +0.08 ms/token), so the MoE block's ~60 us
   per layer against a 26 us read floor is not kernel count; experts spread over 16 GB change
-  nothing (no TLB effect); both cards hold 2800 MHz at ~140 W during decode. Next for MoE needs a
-  real per-kernel timeline of a graph replay (unitrace hangs during the model load).
+  nothing (no TLB effect); both cards hold 2800 MHz at ~140 W during decode.
+  2026-12-17 real per-kernel timeline: `scripts/profile.sh` (unitrace on the legacy L0 adapter; on
+  the v2 adapter its timestamp query of a graph's counter-based events blocks ~10 s per step, which
+  looked like a load hang). Device time per step on card 1 (us): MoE experts 1634 (gate_up 19,
+  down 18.5 at 227 GB/s against 7.2 floor, sum 3.4), HC 1429 (17.6 per call, read floor ~7.7: the
+  2 MB down / up GEMVs reach 55-65 % of bandwidth), all-reduce 940, proj_in.gdn 812 (near floor),
+  lm_head 442 (at floor), proj_out 409, MoE shared 291, GDN 275, attention 273, proj_in.attn 257,
+  router 202, combine 146, route 138, PLE 115 (99 of it the BF16 key|value projection), in_ab 79.
+  Kernel time 7471 us against a 7660 us step: the gaps between ~1170 kernels cost ~190 us in
+  total, which is why removing kernels never paid. What is left is inside the kernels: MoE down,
+  the small HC GEMVs, the BF16 PLE projection.
   2026-12-17 PLE stalls fixed: decode steps still froze for 10-14 s now and then (about once per
   5-8 k steps, more often after large memory releases; vmstat showed compaction and swap-out just
   before). The 20 GB table no longer lives in host USM (bound into both GPU VMs): the host pack
