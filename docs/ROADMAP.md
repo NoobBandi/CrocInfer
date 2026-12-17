@@ -98,6 +98,28 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   needs `--ulimit memlock=-1:-1` (scripts/run.sh passes it; the engine warns otherwise).
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
   (en/zh/code) by >= 15%.
+  2026-12-17 gate passed: 166.0 / 151.5 / 237.9 tok/s (+35 / +33 / +38 %; plain decode 130.2) on the
+  lang_bench prompts, 300 greedy tokens, `b70-run --spec-bench 300`.
+  - MTP layer: fc_embedding(norm(embed(t))) + fc_hidden(norm(stream)) per branch, one attention
+    decoder layer with its own caches, its final mixer, the shared lm_head. First-draft acceptance
+    teacher-forced (`--mtp-check`): en 0.52, zh 0.43, code 0.93 (the plugin logged 0.51-0.63 mixed).
+  - Verify step = one graph: rows [last token | drafts]; GDN writes per-row snapshots, the PLE conv
+    state is kept; a device kernel finds the accepted prefix and rolls GDN / PLE back (KV, indexer
+    keys and pooled blocks are positional); then the MTP layer on every row (the main model's own
+    token per row) and the first draft of the accepted row. Further drafts: one-row MTP graphs.
+    Checked: no drafts = bit-identical to plain decode; every draft forced wrong = coherent text
+    (spec output parts from plain decode after a few tokens because M > 1 kernels round
+    differently; the chunked GDN kernel at M = 1 makes the same choice).
+  - gdn_decode now takes T <= 8 with snapshots: 14.1 vs 37.7 us per layer at T = 2 (verify step
+    M = 2: 9.12 -> 8.39 ms). MoE verify cost is linear in distinct experts (~30 us per extra row per
+    layer at 410-430 GB/s); tile sizes for M > 1 are already the best of five tried.
+  - Draft count: the first draft always; a further draft step runs while the product of the MTP
+    probabilities is >= 0.95 and keeps its draft while >= 0.4 (a draft step costs ~0.86 ms with
+    the host round trip, 442 us of it the full-vocab lm_head). Fixed 1 draft: 168.0 / 151.5 / 199.2.
+  - Open: a cheaper draft head (vocabulary subset; token ids do not order by frequency across
+    languages: zh tokens sit at 64K-151K), the draft loop on the device (no host round trip per
+    draft), sampling (temperature > 0) with speculation, one unexplained all-reduce timeout in
+    ~20 runs (rank 1 waiting at site 2 on its peer, not reproduced).
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with
   int8/int4 DPAS. Gate G4: replaces the qwen4-35b-a3b-fp8 llama-swap entry.
 

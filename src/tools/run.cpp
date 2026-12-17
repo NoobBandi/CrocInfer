@@ -522,8 +522,10 @@ int main(int argc, char** argv) {
     const int spec_n = std::stoi(arg(argc, argv, "--spec-bench", "0"));
     if (spec_n > 0) {
       model::Qwen4::SpecConfig sc;
-      sc.max_draft = std::stoi(arg(argc, argv, "--max-draft", "3"));
-      sc.min_prob = std::stof(arg(argc, argv, "--min-prob", "0"));
+      sc.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(sc.max_draft)));
+      sc.first_prob = std::stof(arg(argc, argv, "--first-prob", std::to_string(sc.first_prob)));
+      sc.min_cum = std::stof(arg(argc, argv, "--min-cum", std::to_string(sc.min_cum)));
+      sc.run_cum = std::stof(arg(argc, argv, "--run-cum", std::to_string(sc.run_cum)));
       return run_spec_bench(eng, arg(argc, argv, "--model"), spec_n, sc, arg(argc, argv, "--compare", "0") != "0",
                             arg(argc, argv, "--text", "0") != "0");
     }

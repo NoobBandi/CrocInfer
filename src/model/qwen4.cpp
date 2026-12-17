@@ -895,13 +895,18 @@ Qwen4::SpecStats Qwen4::spec_generate(int32_t first, int n, const SpecConfig& cf
     int32_t t;
     float p;
     read_draft(sel, &t, &p);
-    if (p < cfg.min_prob) return;
+    if (p < cfg.first_prob) return;
     d.push_back(t);
-    while (static_cast<int>(d.size()) < cfg.max_draft && pos_ + static_cast<int>(d.size()) + 1 < opt_.capacity) {
+    // A further draft costs a draft step and a verify row; it pays when the chance that every draft
+    // up to it is accepted (product of the MTP probabilities, roughly calibrated) is high enough.
+    double cum = p;
+    while (static_cast<int>(d.size()) < cfg.max_draft && cum >= cfg.run_cum && cum >= cfg.min_cum &&
+           pos_ + static_cast<int>(d.size()) + 1 < opt_.capacity) {
       draft_step(d.back(), pos_ + static_cast<int>(d.size()) - 1, sel, &t, &p);
       ++st.draft_steps;
       sel = 0;
-      if (p < cfg.min_prob) break;
+      cum *= p;
+      if (cum < cfg.min_cum) break;
       d.push_back(t);
     }
   };

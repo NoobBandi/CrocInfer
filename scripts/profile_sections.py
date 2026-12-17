@@ -18,9 +18,10 @@ KINDS = [
     ("EventReset", "v1"), ("AppendBarrier", "v1"),
     ("rmsnorm", "anchor"), ("hc_combine", "anchor"),
     ("hc_kn_mix", "hc_mix"), ("SkinnyKernel", "skinny"),
-    ("XmxKernel<1, 64, 32", "gemv_gdn_in"), ("XmxSumKernel", "gemv_gdn_in"),
-    ("XmxKernel<1, 32, 32", "gemv_ab"), ("XmxKernel<1, 16, 128", "gemv_router"),
-    ("XmxKernel<1, 32, 128", "gemv_a"), ("XmxKernel<1, 32, 64", "gemv_b"),
+    # gemv kernels by tile shape (the first template argument is the row count M)
+    (r"XmxKernel<\d+, 64, 32", "gemv_gdn_in"), ("XmxSumKernel", "gemv_gdn_in"),
+    (r"XmxKernel<\d+, 32, 32", "gemv_ab"), (r"XmxKernel<\d+, 16, 128", "gemv_router"),
+    (r"XmxKernel<\d+, 32, 128", "gemv_a"), (r"XmxKernel<\d+, 32, 64", "gemv_b"),
     ("gdn_decode", "gdn"), ("AllReduce::run_impl<unsigned short>", "ar_moe"), ("AllReduce::run_impl", "ar_mixer"),
     ("RouteKernel", "route"), ("moe_decode", "experts"), ("submit_sum", "experts"),
     ("RowGemvKernel", "ple"), ("ple_apply", "ple"),
@@ -33,7 +34,7 @@ KINDS = [
 
 def kind(name):
     for pat, k in KINDS:
-        if pat in name:
+        if re.search(pat, name):
             return k
     return "other"
 

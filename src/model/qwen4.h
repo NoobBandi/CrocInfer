@@ -74,8 +74,14 @@ class Qwen4 {
   // the prompt and spec_generate() can start drafting right after the prefill.
   void set_mtp(bool on) { mtp_ = on; }
   struct SpecConfig {
-    int max_draft = 3;      // drafts per cycle, 0..7
-    float min_prob = 0.0f;  // stop drafting at a draft whose MTP probability is below this
+    int max_draft = 7;         // drafts per cycle, 0..7
+    float first_prob = 0.0f;   // the first draft needs at least this MTP probability
+    // Later drafts: a draft step runs only while the product of the MTP probabilities so far is at
+    // least run_cum (a step costs about a tenth of a verify step), and its draft is kept when the
+    // product including it is at least min_cum (each kept draft adds a verify row).
+    // (lang-bench sweep 2026-12-17: 0.95 / 0.4 best; 0.9 / 0.6 costs en 3 %, code 3 %)
+    float run_cum = 0.95f;
+    float min_cum = 0.4f;
   };
   struct SpecStats {
     int cycles = 0, drafted = 0, accepted = 0, draft_steps = 0;
