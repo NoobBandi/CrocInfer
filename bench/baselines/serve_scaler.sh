@@ -6,7 +6,7 @@
 set -euo pipefail
 MODEL="$1"; NAME="$2"; shift 2
 IMAGE="${SCALER_IMAGE:-intel/llm-scaler-vllm:1.5}"
-CACHE="$HOME/dev/b70-engine/bench/baselines/cache-scaler"
+CACHE="${SCALER_CACHE:-$(cd "$(dirname "$0")" && pwd)/cache-scaler}"  # git-ignored
 mkdir -p "$CACHE"
 exec docker run --rm --init --name bench-scaler \
   --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro --shm-size 16g --network host --ipc host --cap-add SYS_PTRACE \
