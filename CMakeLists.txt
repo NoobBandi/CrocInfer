@@ -16,7 +16,7 @@ add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
             src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
             src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp src/kernels/nano_glue.cpp src/kernels/gdp.cpp
-            src/kernels/gdp_prefill.cpp)
+            src/kernels/gdp_prefill.cpp src/kernels/moe_mxfp4_prefill.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -30,6 +30,8 @@ add_executable(test_gemv_mx8 tests/test_gemv_mx8.cpp)
 target_link_libraries(test_gemv_mx8 b70_kernels)
 add_executable(test_moe_mxfp4 tests/test_moe_mxfp4.cpp)
 target_link_libraries(test_moe_mxfp4 b70_kernels)
+add_executable(test_moe_mxfp4_prefill tests/test_moe_mxfp4_prefill.cpp)
+target_link_libraries(test_moe_mxfp4_prefill b70_kernels)
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
 

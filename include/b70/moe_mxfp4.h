@@ -17,6 +17,7 @@
 #include <sycl/sycl.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace b70 {
 
@@ -46,5 +47,26 @@ bool moe_mxfp4_supported(const MoeMxfp4Shape& s);
 
 // Three kernels on q (in-order queue): up + act, down, sum over the experts. Returns the last event.
 sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a);
+
+// ---- prefill: any M >= 1 ---------------------------------------------------------------------------
+// Same weights, inputs, output and rounding points as moe_mxfp4_decode (the activation is a table built
+// with decode's expression, so it is bit identical), but the (token, slot) rows are grouped by expert
+// and both projections run on DPAS (bf16 x bf16 -> fp32: E2M1 times its E8M0 scale is decoded exactly
+// into bf16, x and h are bf16 already), so every expert's weights are read once per pass instead of
+// once per token. Only the fp32 summation order inside the two dot products differs from decode; the
+// per-token sum over the experts runs in slot order exactly as decode's. Deterministic, and a row's
+// result does not depend on the other rows (M, chunking and routing of other tokens do not change it).
+//
+// Tokens are processed in passes of at most `chunk` tokens (0: kMoeMxfp4PrefillChunk); every pass
+// reads the touched experts' weights once. The workspace scales with min(M, chunk) (about 7 KB per
+// (token, slot) row: grouped x, h and the per-slot outputs). Pass the same chunk to both calls.
+// Shape: K % 64 == 0, I % 64 == 0, topk >= 1. Pointers: weights, x, out and workspace 64-byte aligned.
+constexpr int kMoeMxfp4PrefillChunk = 2048;
+bool moe_mxfp4_prefill_supported(const MoeMxfp4Shape& s);
+size_t moe_mxfp4_prefill_workspace_bytes(const MoeMxfp4Shape& s, int chunk = 0);
+// Kernels on q (in-order queue): activation table, then per pass count, plan, gather, up, down, sum.
+// Returns the last event; ev (optional) receives every launch's event.
+sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a, int chunk = 0,
+                              std::vector<sycl::event>* ev = nullptr);
 
 }  // namespace b70
