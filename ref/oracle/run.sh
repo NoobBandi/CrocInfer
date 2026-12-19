@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Runs ref/oracle/run_oracle.py on the CPU inside the qwen4-vllm-xpu:dev image
+# Runs ref/oracle/run_oracle.py on the CPU inside the qwen4-vllm-xpu:dflash2-20261204 image
 # (torch 2.15, transformers 5.23 with qwen4_exp). Extra arguments go to the script.
 #
 #   MODEL=/path/to/Qwen4-35B-A3B-FP8 ref/oracle/run.sh                 # full run
@@ -10,7 +10,7 @@
 set -euo pipefail
 
 MODEL=${MODEL:?set MODEL to the Qwen4-35B-A3B-FP8 checkpoint directory}
-IMAGE=${IMAGE:-qwen4-vllm-xpu:dev}
+IMAGE=${IMAGE:-qwen4-vllm-xpu:dflash2-20261204}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [[ -z ${DUMPS:-} ]]; then
   common=$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)
