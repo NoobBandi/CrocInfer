@@ -52,7 +52,10 @@ struct NanoDims {
 
 struct NanoOptions {
   int capacity = 8192;       // a multiple of 64, at most 262144 + 1024
-  int prefill_chunk = 1024;  // rows per prefill pass (activation buffers scale with it)
+  int prefill_chunk = 1024;
+  // Quantise the GDP in_proj (bf16 in the checkpoint, 57 MB per block and rank, a third of a decode
+  // step's bytes) to MXFP8 at load time, all but its decay / beta columns.
+  bool fp8_in_proj = true;  // rows per prefill pass (activation buffers scale with it)
 };
 
 // Probe: rank 0's tensor `name` (the reference dump names: mixer_in, shortcut_in, mixer_out,
@@ -104,12 +107,16 @@ class Nano {
   // longest agreeing prefix plus the target's own next token. Sampling (sp non-null, temperature > 0)
   // is exact speculative sampling (lm_sample's draft rows); greedy otherwise.
   void set_mtp(bool on) { mtp_ = on; }
+  // SYCL graphs for decode steps and MTP drafts (default on; probes, core hooks and host logits run
+  // eagerly).
+  void set_graphs(bool on) { use_graphs_ = on; }
   struct SpecConfig {
     int drafts = 2;  // 0..3 (2 is the fastest eager setting)
   };
   struct SpecStats {
     int cycles = 0, drafted = 0, accepted = 0;
     int depth_tried[3] = {}, depth_ok[3] = {};  // per draft depth: cycles that reached it, accepted
+    double t_draft = 0, t_verify = 0, t_refill = 0;  // host seconds: MTP drafts, verify steps, MTP refill
   };
   void spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp = nullptr);
   void spec_cycle(std::vector<int32_t>& out);
@@ -140,7 +147,19 @@ class Nano {
   void run_block(int b, int M);
   void allreduce(int r, int site, int M, const float* in, float* out, int n);
   void upload_positions(int pos0, int M, bool mtp);
+  // decode-sized calls: tokens, positions, the sampler's step and seed, embeddings, in one upload
+  void upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp);
   void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
+  void submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp);
+  void finish(int M, int32_t* out_tokens);  // waits; the sampled tokens of the last head
+  void submit_trunk(int M, const LmSampleParams& sp);
+  void submit_mtp(int M, MtpIn in, int src_row, int pos0, bool head_on);
+  // Records body() into one graph per rank under key (once) and replays it, or runs it eagerly.
+  struct Graph;
+  void run_graph(bool eager, const std::vector<float>& key, const std::function<void()>& body);
+  std::vector<std::unique_ptr<Graph>> graphs_;
+  bool use_graphs_ = true;
+  int32_t* in_host_ = nullptr;       // host USM [32] words + [8][3072] bf16 embedding rows
   rt::Cluster& cl_;
   NanoOptions opt_;
   std::vector<Block> blocks_;

@@ -104,7 +104,9 @@ int main(int argc, char** argv) {
     };
 
     rt::Cluster cl(2);
-    model::Nano nano(cl, packs);
+    model::NanoOptions nopt;
+    nopt.fp8_in_proj = !std::getenv("NANO_BF16_IN_PROJ");  // env: keep the checkpoint's bf16 in_proj
+    model::Nano nano(cl, packs, nopt);
     std::printf("loaded in %.1f s\n", nano.load_seconds());
 
     // core outputs per (block, rank) in bf16
@@ -178,6 +180,9 @@ int main(int argc, char** argv) {
 
     if (bench > 0) {
       probing = false;
+      nano.set_probe({});  // hooks force eager calls; the bench runs the graphs
+      nano.set_core({});
+      if (std::getenv("NANO_EAGER")) nano.set_graphs(false);
       std::vector<int32_t> tok(seq.begin(), seq.begin() + prompt - 1);
       nano.set_mtp(spec >= 0);
       auto t0 = std::chrono::steady_clock::now();
@@ -204,6 +209,8 @@ int main(int argc, char** argv) {
         const auto& st = nano.spec_stats();
         std::printf("spec %d: %d cycles, %.2f tokens per cycle, draft acceptance %.1f%%\n", spec, st.cycles,
                     static_cast<double>(out.size() - 1) / std::max(1, st.cycles), 100.0 * st.accepted / std::max(1, st.drafted));
+        std::printf("  per cycle: drafts %.2f ms, verify %.2f ms, MTP refill %.2f ms\n", 1e3 * st.t_draft / st.cycles,
+                    1e3 * st.t_verify / st.cycles, 1e3 * st.t_refill / st.cycles);
         for (int i = 0; i < spec; ++i)
           std::printf("  depth %d: %d/%d accepted\n", i + 1, st.depth_ok[i], st.depth_tried[i]);
         bench = static_cast<int>(out.size());

@@ -231,6 +231,53 @@ sycl::event mx8_to_kn_bf16(sycl::queue& q, const uint8_t* w, const uint8_t* s, i
   });
 }
 
+namespace {
+struct KnToMx8Params {
+  const uint16_t* in;
+  uint8_t *w, *s;
+  int ldi, K, N;
+};
+struct KnToMx8Kernel {  // one work-item per (row n, block of 32 inputs); a one-off at load time
+  KnToMx8Params p;
+  void operator()(sycl::id<2> id) const {
+    const int kb = static_cast<int>(id[0]), n = static_cast<int>(id[1]);
+    float v[32], amax = 0.f;
+    for (int i = 0; i < 32; ++i) {
+      const uint32_t b = p.in[static_cast<size_t>(kb * 32 + i) * p.ldi + n];
+      v[i] = sycl::bit_cast<float>(b << 16);
+      amax = sycl::fmax(amax, sycl::fabs(v[i]));
+    }
+    int e = -127;  // E8M0 0: an all-zero block
+    if (amax > 0.f) {
+      int x;
+      const float m = sycl::frexp(amax / 448.0f, &x);  // amax / 448 = m 2^x, m in [0.5, 1)
+      e = m == 0.5f ? x - 1 : x;                      // ceil(log2(amax / 448))
+      e = sycl::clamp(e, -127, 127);
+    }
+    p.s[static_cast<size_t>(n) * (p.K / 32) + kb] = static_cast<uint8_t>(e + 127);
+    const float inv = sycl::ldexp(1.0f, -e);
+    uint8_t* o = p.w + static_cast<size_t>(n) * p.K + kb * 32;
+    for (int i = 0; i < 32; ++i) {
+      float y = sycl::fmin(sycl::fabs(v[i] * inv), 448.0f);
+      uint32_t u = sycl::bit_cast<uint32_t>(y), code;
+      if (u < 0x3C800000u) {  // below 2^-6: subnormal steps of 2^-9
+        code = static_cast<uint32_t>(sycl::rint(y * 512.0f));
+      } else {
+        u += 0x7FFFFu + ((u >> 20) & 1u);
+        code = (u >> 20) - (120u << 3);
+      }
+      o[i] = static_cast<uint8_t>((v[i] < 0.f && code ? 0x80u : 0u) | code);
+    }
+  }
+};
+}  // namespace
+
+sycl::event kn_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int ldi, int K, int N, uint8_t* w, uint8_t* s) {
+  if (K % 32 || N < 1 || ldi < N) throw std::invalid_argument("kn_bf16_to_mx8: bad shape");
+  KnToMx8Params kp{in, w, s, ldi, K, N};
+  return q.parallel_for(sycl::range<2>(K / 32, N), KnToMx8Kernel{kp});
+}
+
 GemvMx8Config gemv_mx8_choose(const GemvMx8& d) {
   if (d.K % 512 == 0 && static_cast<long>(d.N) * d.K < (8l << 20)) return {2, 2};
   return {2, 1};

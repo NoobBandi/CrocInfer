@@ -49,4 +49,9 @@ inline sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d) { return gemv_mx8(
 // bits; the exponent range is fp32's). N % 64 == 0, K % 64 == 0, ldo % 8 == 0, 16-byte aligned rows.
 sycl::event mx8_to_kn_bf16(sycl::queue& q, const uint8_t* w, const uint8_t* s, int N, int K, uint16_t* out, int ldo);
 
+// Load-time quantiser: columns [0, N) of a bf16 KN matrix in [K][ldi] -> W [N][K] e4m3 + S [N][K/32]
+// E8M0, per 32 inputs of a row the scale 2^ceil(log2(amax / 448)) (no value saturates), the values
+// rounded to nearest even. K % 32 == 0. `in` must not overlap w or s.
+sycl::event kn_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int ldi, int K, int N, uint8_t* w, uint8_t* s);
+
 }  // namespace b70
