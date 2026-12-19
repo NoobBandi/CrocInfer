@@ -1,189 +1,205 @@
-# b70-engine
+# CrocInfer
 
-A standalone LLM inference engine for Intel Arc Pro B70 GPUs (Xe2, Battlemage G31), written in
-C++20 and SYCL. It needs neither vLLM nor llama.cpp nor PyTorch when it runs: one process loads
-pre-split weight packs and drives both cards with its own kernels.
+CrocInfer is a standalone LLM inference engine for Intel Arc Pro B70 GPUs (Xe2, Battlemage G31),
+written in C++20 and SYCL. At run time it needs neither vLLM nor llama.cpp nor PyTorch. One process
+loads pre-split weight packs, drives two cards with its own kernels, and serves an OpenAI-compatible
+API.
 
-The first model is **Qwen4-35B-A3B-FP8**, run with tensor parallelism across two B70s (32 GB each).
+It runs two models. Each has its own forward pass and kernels, tuned for the B70:
 
-## Status
+| model | weights | cards | context | decode, batch 1 (en / zh / code) |
+|---|---|---|---|---|
+| **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano) | MXFP4 experts, MXFP8 / BF16 dense | 2 × B70 | 256K | **150 / 133 / 172 tok/s** with MTP speculation, 104 without |
+| **Qwen4-35B-A3B-FP8** | block FP8, dense projections FP8 | 2 × B70 | 256K | **166 / 152 / 240 tok/s** with MTP speculation, 130 without |
 
-| phase | what | result |
-|---|---|---|
-| P1 correctness | every op checked against a CPU reference; whole-model NLL compared with vLLM | done: NLL en/zh/code 1.929 / 1.267 / 0.873 (vLLM 1.926-1.934 / 1.261-1.266 / 0.877-0.881) |
-| P2 parity | FP8 dense projections, one SYCL graph per step | done: 115.7 tok/s |
-| P3 decode | fused decode kernels (GDN, MoE glue, hyper-connections) | done: **130.2 tok/s** without speculation |
-| P4 speculation | MTP drafts, verify step with roll-back, adaptive draft count | done: **166 / 152 / 240 tok/s** (en / zh / code) |
-| P5 serving | OpenAI-compatible server, fast prefill | in progress: the server runs (speculative sampling, prefix reuse); prefill **6.2K tok/s** on a 4K prompt; images and 256K context next |
+The numbers are greedy decoding on short chat prompts. For comparison, the vLLM XPU path runs
+Qwen4-35B-A3B at 123 / 114 / 172 tok/s with MTP 2 on the same machine. For NemoChonk Nano, vLLM on
+XPU would need four B70s (estimated, not measured here).
 
-Decode speed, batch 1, greedy, 300 tokens on the three prompts of the reference benchmark:
+> The code still uses its working name in places: the binaries are `b70-serve`, `b70-pack`, `b70-run`,
+> the C++ namespace is `b70::`, and the build image is `b70-engine-dev`.
 
-| | en | zh | code |
-|---|---:|---:|---:|
-| this engine, MTP speculation | 166.2 | 151.6 | 240.1 |
-| this engine, no speculation | 130.2 | 130.2 | 130.2 |
-| vLLM XPU plugin, MTP 2 | 123 | 114 | 172 |
+## What it does
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the problems found in existing stacks, the design choices
-and the measurements behind them.
-
-## How it works
-
-- **Weight packs.** `b70-pack` converts the official safetensors checkpoint once into three files:
-  one per card, holding that card's half of every split tensor, and one host file for the 20 GB
-  PLE n-gram table. Each tensor is stored in the layout its kernel reads, so loading needs no
-  conversion. See [docs/PACK.md](docs/PACK.md).
-- **Two cards, one process.** Attention heads, GDN heads, experts and the lm_head vocabulary are
-  split between the cards. The two all-reduces per layer go through host USM flags, not a
-  collective library.
-- **One graph per step.** Each step is recorded once as a SYCL graph per card and replayed. The
-  cards meet on the device (all-reduces and the sampling barrier spin on host-USM flags), so the
-  host only uploads tokens and reads results.
-- **Own kernels.** Small-M FP8 GEMV (`gemv_small`), BF16 GEMV (`gemv_kn`), block-FP8 MoE
-  (`moe_decode`), Gated DeltaNet decode and verify (`gdn_decode`), QSA indexer with on-device
-  top-k, sparse attention, hyper-connection mix and combine, PLE, sampling. Each has a CPU-reference
-  test under `tests/`.
-- **Speculation.** The MTP layer drafts tokens. A verify step runs [last token | drafts] as one
-  batch. GDN states are snapshotted per row, and a device kernel finds the accepted prefix and rolls
-  the recurrent states back. A draft is added only while the product of the MTP probabilities
-  stays high enough (`Qwen4::SpecConfig`).
-- **PLE table on the host.** The n-gram embedding table is a read-only, mlocked file mapping. The
-  host hashes each step's tokens, gathers 16 rows per token and uploads them with the tokens.
-- **Prefill.** Prompts run in micro-batches of up to 1024 rows on DPAS (GEMMs, grouped MoE, chunked
-  Gated DeltaNet, attention over the whole micro-batch). Two micro-batches take turns per layer, so
-  one computes while the other's all-reduce crosses PCIe on the copy engines.
+- **Two cards, one process.** Tensor parallelism across both B70s: attention and recurrent heads,
+  expert hidden dimensions and the vocabulary are split between the cards. The all-reduces between
+  them go through host-USM flags, not a collective library. Both models fit at 256K context.
+- **Own kernels for every hot op.** Small-M GEMVs for FP8, MXFP8 (DPAS), BF16 and MXFP4 experts;
+  grouped MoE for prefill; Gated DeltaNet / GDP recurrences; sparse attention with on-device top-k
+  indexers; MTP heads; sampling. Each kernel has a test against a CPU reference.
+- **One SYCL graph per step.** Each decode or verify step is recorded once per card and replayed.
+  The host only uploads tokens and reads results.
+- **Speculative decoding with the models' own MTP layers.** A verify step runs the last token and its
+  drafts as one batch. Recurrent states are snapshotted per row and rolled back to the accepted
+  prefix. Sampled requests use exact speculative sampling, so the output follows the same
+  distribution as plain sampling. Under greedy decoding, speculation does not change the output: for
+  Nano it is checked to be bit-identical to plain decoding.
+- **Fast prefill.** Prompts run in chunks on DPAS: GEMMs, expert-grouped MoE, chunked recurrences,
+  sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano about 2.8K tok/s on a 36K prompt.
+- **An OpenAI-compatible server** (`b70-serve`). It has reasoning and tool-call parsing that matches
+  vLLM's parsers, prefix reuse across conversation turns, streaming, and image input for Qwen4.
 
 ## Requirements
 
-- Two Intel Arc Pro B70 cards (other Xe2 parts are untested; kernels are compiled ahead of time
-  for `bmg-g31` only).
-- Linux with the Intel GPU kernel driver (`xe`) and Docker. The host must have enough RAM to keep the
-  20 GB host pack locked in memory (tested with 128 GB). The container therefore needs
-  `--ulimit memlock=-1:-1`, which `scripts/run.sh` passes.
-- The Qwen4-35B-A3B-FP8 checkpoint (safetensors, `config.json` and the tokenizer files).
+- Two Intel Arc Pro B70 cards (32 GB each). Kernels are compiled ahead of time for `bmg-g31` only;
+  other Xe2 parts are untested.
+- Linux with the Intel `xe` kernel driver, and Docker.
+- Host RAM to keep the host pack locked in memory: 20 GB for Qwen4 (its n-gram embedding table),
+  1.6 GB for Nano. The tested machine has 128 GB.
+- The model checkpoint, as published:
+  - `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`consolidated-*.safetensors`, `params.json`, `tekken.json`)
+  - `Qwen/Qwen4-35B-A3B-FP8` (safetensors, `config.json`, tokenizer files)
 
 ## Build
 
-Everything builds and runs inside a pinned image: Intel oneAPI DPC++ 2026.1 plus compute-runtime
-26.35, which is needed for AOT compilation on Battlemage.
+Everything builds and runs inside one pinned image: Intel oneAPI DPC++ 2026.1 with compute-runtime
+26.35 and IGC 2.41.5. Battlemage AOT needs that runtime and compiler; the oneAPI base image ships
+older ones.
 
 ```sh
-docker/build-image.sh                      # -> b70-engine-dev:2026.1-26.35-<date>
-B70_IMAGE=b70-engine-dev:<tag> scripts/run.sh \
-  "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j"
+docker/build-image.sh                     # -> b70-engine-dev:2026.1-26.35-<date>
+export B70_IMAGE=b70-engine-dev:<tag>     # the tag the script printed
+scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j"
 ```
 
 `scripts/run.sh "<command>"` runs a command in the image with the repository mounted at `/src`.
-`CARDS` selects the cards (Level Zero indices; default `1`, use `0,1` for the model).
-`B70_DOCKER_ARGS` adds docker options, for example read-only mounts of the checkpoint and packs.
+- `CARDS` selects the cards as Level Zero indices: default `1`, use `0,1` for the models.
+- `B70_DOCKER_ARGS` adds docker options, such as read-only mounts of the checkpoint and the packs.
 
-## Make the packs
+## Convert a checkpoint into packs
+
+`b70-pack` converts a checkpoint once into three files: one per card, holding that card's half of
+every split tensor in the layout its kernel reads, and one host file. Loading then needs no
+conversion. It finds the model type from the directory.
 
 ```sh
 B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs" scripts/run.sh \
-  "build/b70-pack --model /model --out /packs --dense-fp8"
+  "build/b70-pack --model /model --out /packs"              # Qwen4: add --dense-fp8
 ```
 
-This writes `qwen4-35b-a3b.rank0.b70pack`, `qwen4-35b-a3b.rank1.b70pack` and
-`qwen4-35b-a3b.host.b70pack` (about 19 + 19 + 20.5 GB). `--dense-fp8` stores the BF16 dense
-projections as FP8 with per-column scales; without it they stay BF16 and decode runs slower.
-`b70-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
+| model | files | size (rank 0 / rank 1 / host) |
+|---|---|---|
+| Nano | `nano-95b-a7b.{rank0,rank1,host}.b70pack` | 28.6 / 28.6 / 1.6 GB |
+| Qwen4 | `qwen4-35b-a3b.{rank0,rank1,host}.b70pack` | 19 / 19 / 20.5 GB |
 
-## Run
-
-```sh
-export B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs:ro"
-export CARDS=0,1
-
-# chat prompt, greedy
-scripts/run.sh "build/b70-run --packs /packs --model /model --prompt 'Hello' --max-new 128"
-
-# decode speed (steps of M tokens: M > 1 is the cost of a verify step)
-scripts/run.sh "build/b70-run --packs /packs --decode-bench 200 [--decode-m 2]"
-
-# speculative decoding on the benchmark prompts (--max-draft, --run-cum, --min-cum, --compare 1, --text 1)
-scripts/run.sh "build/b70-run --packs /packs --model /model --spec-bench 300"
-
-# MTP first-draft acceptance, teacher-forced
-scripts/run.sh "build/b70-run --packs /packs --model /model --mtp-check 300"
-
-# perplexity of text files
-scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"
-```
+- For Qwen4, `--dense-fp8` stores the BF16 dense projections as FP8 with per-column scales.
+  Without it they stay BF16 and decode is slower.
+- `b70-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
+- [docs/PACK.md](docs/PACK.md) describes the format and the split rules.
 
 ## Serve
 
-`b70-serve` is an OpenAI-compatible HTTP server for one sequence at a time (requests queue for the
-engine). It is meant to sit behind a local proxy such as llama-swap, not on a public port.
-
 ```sh
-docker run -d --network host --device /dev/dri --ulimit memlock=-1:-1 ... \
-  build/b70-serve --packs /packs --model /model --port 8000 --capacity 32768 \
-    --served-model-name qwen4-35b-a3b
+docker run -d --name crocinfer --network host --init --device /dev/dri \
+  -v /dev/dri/by-path:/dev/dri/by-path:ro -e ONEAPI_DEVICE_SELECTOR=level_zero:0,1 \
+  --ulimit memlock=-1:-1 --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  -v "$PWD/build:/src/build:ro" -v "$PACKS:/packs:ro" -v "$CKPT:/model:ro" \
+  --entrypoint bash "$B70_IMAGE" -c "source /opt/intel/oneapi/setvars.sh >/dev/null; \
+    exec /src/build/b70-serve --packs /packs --model /model --port 8000 --capacity 131072"
 ```
 
-- `GET /health`, `GET /v1/models` (with `max_model_len`), `POST /v1/chat/completions`,
-  `POST /v1/completions`; streaming as server-sent events, `stream_options.include_usage` and
-  `continuous_usage_stats`.
-- Chat behaves like vLLM with `--reasoning-parser qwen4 --tool-call-parser qwen4`. Reasoning comes
-  back as `reasoning_content` (and `reasoning`), and tool calls as OpenAI `tool_calls`. The thinking
-  level comes from `reasoning_effort` or `chat_template_kwargs` (`enable_thinking`,
-  `reasoning_effort`, `preserve_thinking`); OpenAI spellings such as `none`, `minimal` and `medium`
-  map onto Qwen4's `off`, `low` and `high`.
-- The sampling defaults are the checkpoint's `generation_config.json`: temperature 1, top-k 20,
-  top-p 0.95. `seed`, `stop`, `max_tokens` / `max_completion_tokens` and `ignore_eos` are honoured.
-  Images, `logprobs`, `n > 1` and structured output are refused with a 400.
-- Every request decodes speculatively with the MTP layer. Sampled requests use exact speculative
-  sampling: a verify row keeps its draft with the probability the sampling distribution gives it,
-  and otherwise samples that distribution without the draft. The output is distributed as plain
-  sampling, though a given seed yields different tokens. `--spec 0` turns speculation off.
-- Prefix reuse: the server snapshots the recurrent state at the end of each prompt. A request whose
-  prompt extends the previous one, such as the next turn of a conversation, runs only the new tokens.
-  The KV caches hold one sequence, so any other prompt starts over. `--reuse 0` turns this off.
-- The chat rendering is checked token for token against the checkpoint's Python encoder
-  (`tests/tokenizer_check.py`, tools included). The tool-call parser is checked against its
-  `qwen4_detector.py` (`tests/tool_parser_check.py`).
+The binary looks for its shared library in `/src/build`, which is why the build directory is
+mounted there.
+
+`b70-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
+authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
+
+- **Endpoints:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
+  Streaming uses server-sent events, with `stream_options.include_usage`.
+- **Model type and name:** detected from `--model`. The default served names are `nemochonk-nano`
+  and `qwen4-35b-a3b`; `--served-model-name` overrides them.
+- **Reasoning and tools:** reasoning comes back as `reasoning_content` (and `reasoning`), and tool
+  calls as OpenAI `tool_calls`. For Nano, the `[THINK]` / `[TOOL_CALLS]` parser was checked against
+  vLLM's Mistral parsers: 1048 of 1048 token sequences match in every streamed delta. For Qwen4, it
+  was checked against the checkpoint's `qwen4_detector.py`. `reasoning_effort` selects the thinking
+  level: low / high / max for Nano.
+- **Sampling defaults** come from the model card:
+  - Nano: temperature 1, top-p 1, min-p 0.005.
+  - Qwen4: temperature 1, top-k 20, top-p 0.95.
+  - `seed`, `stop`, `max_tokens`, `top_k`, `min_p` and `ignore_eos` are honoured.
+  - `logprobs`, `n > 1` and structured output are refused with a 400.
+- **Speculation:** every request decodes speculatively with the MTP layer.
+  - `--spec 0` turns it off.
+  - `--drafts N` sets the Nano drafts per cycle (0..3, default 2).
+  - `--max-draft` sets the Qwen4 limit.
+- **Prefix reuse:** the server snapshots the recurrent state at the end of each prompt. A prompt that
+  extends the previous one, such as the next turn of a conversation, runs only its new tokens. For
+  Nano the turns must keep the same `reasoning_effort`. `--reuse 0` turns this off.
+- **Images:** Qwen4 only. Images arrive as `data:` URLs and go through its vision tower on the GPU.
+
+## Run and check without the server
+
+```sh
+export CARDS=0,1 B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs:ro"
+
+# Qwen4: a prompt, decode speed, speculative decoding, perplexity
+scripts/run.sh "build/b70-run --packs /packs --model /model --prompt 'Hello' --max-new 128"
+scripts/run.sh "build/b70-run --packs /packs --decode-bench 200"
+scripts/run.sh "build/b70-run --packs /packs --model /model --spec-bench 300"
+scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"
+
+# Nano: checks against reference dumps (see ref/nano), decode and speculation benchmarks
+scripts/run.sh "build/b70-nano-check --packs /packs --dump /dumps/en --full --gen 64"
+scripts/run.sh "build/b70-nano-check --packs /packs --dump /dumps/code --bench 256 --spec 2"
+```
+
+## Accuracy
+
+Both forward passes are checked layer by layer against reference activations of the Hugging Face /
+mistral_common models: `ref/oracle`, `ref/nano`, `b70-run --oracle` and `b70-nano-check --full`.
+
+- **Qwen4:** the whole-model NLL on the three benchmark prompts is 1.929 / 1.267 / 0.873; vLLM gives
+  1.926-1.934 / 1.261-1.266 / 0.877-0.881.
+- **Nano:** teacher-forced greedy decoding agrees with the reference on 64-65 of 65 tokens per
+  prompt; every miss is at a near-tie in the reference. Two precision choices are the engine's own;
+  `NanoOptions` can turn both off:
+  - The GDP `in_proj` (BF16 in the checkpoint) is quantised to MXFP8 at load time. The logit error
+    stays within the reference's own FP8 mode.
+  - The MTP drafts read an MXFP8 copy of `lm_head`. Verify steps keep the BF16 head, so the output
+    is unchanged.
 
 ## Tests and profiling
 
-- `build/test_*`: kernel tests against CPU references, for example `test_gdn check`,
-  `test_moe_decode`, `test_attention`, `test_qsa`, `test_ple`. Several also time the kernel (for
-  example `test_gdn dtime`).
-- `ref/oracle`: a layer-streaming run of the Hugging Face modules that dumps per-layer activations
-  (local only, not in the repository), used by `b70-run --oracle` and `test_oracle_layers`.
-- `b70-run --bench-sections M` times each section alone inside a graph. With `B70_FLUSH=1`, L2 is
-  flushed before every call. `B70_SKIP=label,...` leaves sections out of a real decode (timing only).
-- `scripts/profile.sh [STEPS [M]]` records a per-kernel device timeline of a real two-card decode
-  with [unitrace](https://github.com/intel/pti-gpu) and summarises it per section
-  (`UNITRACE_DIR`, `B70_PACKS`). It runs on the legacy Level Zero adapter: on the default v2
-  adapter, unitrace blocks for about 10 s per step.
+- `build/test_*` test each kernel against a CPU reference. Examples: `test_gemv_mx8`,
+  `test_moe_mxfp4`, `test_moe_mxfp4_prefill`, `test_nano_mqa`, `test_gdp`, `test_gdn`,
+  `test_attention`, `test_lm_sample`. Most of them also time the kernel.
+- These tests need no GPU: `test_mistral_parser`, `test_tool_parser`, `test_io`,
+  `test_image_preprocess`.
+- `scripts/profile.sh` records a per-kernel device timeline of a real two-card decode with
+  [unitrace](https://github.com/intel/pti-gpu). It must run on the legacy Level Zero adapter
+  (`SYCL_UR_USE_LEVEL_ZERO_V2=0`).
+- `b70-run --bench-sections M` times each Qwen4 section alone inside a graph.
 
 ## Layout
 
 ```
 include/b70/     kernel interfaces (raw device pointers, shapes, a sycl::queue; no allocation inside)
-src/kernels/     SYCL kernels
-src/model/       Qwen4 forward on two cards, graphs, speculation
-src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce
+src/kernels/     SYCL / ESIMD kernels
+src/model/       qwen4.cpp, nano.cpp: forward passes on two cards, graphs, speculation
+src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce, copy-engine exchange
 src/io/          safetensors and pack readers, pack format
-src/tokenizer/   tiktoken BPE, chat template
-src/server/      b70-serve: HTTP, streamed text, tool-call parser
-src/vision/      image decode and preprocessing for the vision tower (CPU, matches the HF processor)
-src/tools/       b70-pack, b70-run, b70-tokenize
-tests/           kernel and model tests, oracle exporter
+src/tokenizer/   tiktoken BPE and tekken tokenizers, Qwen4 and Mistral chat rendering
+src/server/      b70-serve: HTTP, streamed text, reasoning and tool-call parsers
+src/vision/      image decode and preprocessing for the Qwen4 vision tower
+src/tools/       b70-pack, b70-run, b70-nano-check, b70-tokenize
+tests/           kernel and model tests, parser and tokenizer checkers
+ref/             reference exporters (Hugging Face / mistral_common, CPU)
 docker/          pinned build image
-docs/            ROADMAP.md (design, measurements), PACK.md (pack format, split rules)
+docs/            ROADMAP.md, PACK.md, NANO_ARCH.md, NANO_PLAN.md
 probes/, sim/, bench/   hardware probes, speculation simulator, baseline notes
-third_party/stb/ stb_image.h v2.30 (public domain / MIT, license text at its end)
+third_party/stb/ stb_image.h v2.30 (public domain / MIT)
 ```
 
 ## Development rules
 
-- Every GPU spin is bounded well below one second (the `xe` driver resets a queue after a 5 s job).
+- Every GPU spin is bounded well below one second: the `xe` driver resets a queue after a 5 s job.
+- SYCL kernel functors get file-unique names. Same-named functors in anonymous namespaces of two
+  files collide at launch.
 - Weights, activation dumps, local paths and keys are never committed.
 - Every source file carries an SPDX header.
 
 ## License
 
-Apache-2.0: every source file carries `SPDX-License-Identifier: Apache-2.0`. The vendored
-`third_party/stb/stb_image.h` keeps its own public domain / MIT license.
+Apache-2.0. Every source file carries `SPDX-License-Identifier: Apache-2.0`. The vendored
+`third_party/stb/stb_image.h` keeps its own public domain / MIT license. Model weights are not part
+of this repository and keep their own licenses.
