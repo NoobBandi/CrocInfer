@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Arcaine single-stream decode benchmarks on one B70.
 # Usage: run-bench.sh agentworld|flint|flint-gen [GPU index, default 1]
 # The binaries carry RPATH /src/third_party/onnxruntime/lib:/opt/onednn/lib,

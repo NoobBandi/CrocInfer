@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Single-stream decode speed through an OpenAI-compatible server: en / zh / code, thinking off.
 #   python3 decode_bench.py <base url> <model> [max_tokens] [repeats]
 import json, sys, time, urllib.request

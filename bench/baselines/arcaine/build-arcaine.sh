@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Build Arcaine in the arcaine-dev image (AOT for B70 / bmg-g31). Runs no GPU work.
 set -euo pipefail
 SRC=${SRC:-$HOME/dev/arcaine}
