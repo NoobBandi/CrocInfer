@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Build the b70-engine development image.
 #
 #   docker/build-image.sh            -> b70-engine-dev:2026.1-26.35-<YYYYMMDD>

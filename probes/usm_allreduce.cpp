@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // probes/usm_allreduce.cpp: can ONE process drive both B70s and all-reduce through host USM?
 //
 // Hypothesis: with one sycl::context spanning both devices, a plain host USM allocation

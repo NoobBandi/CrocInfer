@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Runs ref/oracle/vision_oracle.py (HF Qwen4ExpVisionModel on the CPU, bf16) inside the
-# qwen4-vllm-xpu image. Extra arguments go to the script, e.g. --cases sq32,batch2.
+# Runs ref/oracle/vision_oracle.py (HF Qwen4ExpVisionModel on the CPU, bf16) inside the reference image
+# built from ref/Dockerfile (python:3.14-slim, torch 2.15 CPU, transformers 5.23 with qwen4_exp; see
+# ref/requirements.txt). The image is built on first use; IMAGE=... uses another image that has
+# the same packages under /opt/venv. Extra arguments go to the script, e.g. --cases sq32,batch2.
 #
 #   MODEL=/path/to/Qwen4-35B-A3B-FP8 DUMPS=/scratch/vision ref/oracle/run_vision.sh
 set -euo pipefail
 
 MODEL=${MODEL:?set MODEL to the Qwen4-35B-A3B-FP8 checkpoint directory}
 DUMPS=${DUMPS:?set DUMPS to a scratch directory (dumps are never committed)}
-IMAGE=${IMAGE:-qwen4-vllm-xpu:dflash2-20261204}
 HERE=$(cd "$(dirname "$0")" && pwd)
+IMAGE=${IMAGE:-crocinfer-ref:cpu}
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  [[ $IMAGE == crocinfer-ref:cpu ]] || { echo "image $IMAGE not found" >&2; exit 1; }
+  docker build -t "$IMAGE" "$HERE/.."
+fi
 mkdir -p "$DUMPS"
 
 exec docker run --rm --name "b70-vision-oracle-$$" \

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from vLLM's Python parser code (Apache-2.0, Copyright contributors to the vLLM project); see NOTICE.
 // Output parsing for Mistral tekken v15 chat models (NemoChonk Nano): what vLLM's OpenAI server does
 // with --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice
 // (vllm/parser/mistral.py on the declarative parser engine, vllm/parser/engine/*, the chat stream

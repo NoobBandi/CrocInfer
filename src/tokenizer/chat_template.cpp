@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from the Qwen4 checkpoint's encoding_qwen4.py, including its tool prompt text
+// (Apache-2.0, Copyright 2026 Alibaba Cloud); see NOTICE.
 #include "tokenizer/chat_template.h"
 
 #include <algorithm>

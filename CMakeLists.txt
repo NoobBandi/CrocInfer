@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.26)
 project(b70_engine LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)

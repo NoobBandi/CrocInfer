@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Re-implements Hugging Face Transformers' Qwen2-VL image preprocessing (Apache-2.0,
+// Copyright The HuggingFace Inc. team); see NOTICE.
 #include "vision/image_preprocess.h"
 
 #include <algorithm>

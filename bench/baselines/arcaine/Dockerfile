@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Throwaway build image for Arcaine (github.com/SearchSavior/Arcaine).
 # Base: our pinned B70 toolchain image; adds oneDNN built from source with
 # SYCL CPU+GPU runtimes (as Arcaine's .devops/Dockerfile does) under /opt/onednn.

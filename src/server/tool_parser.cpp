@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from the Qwen4 checkpoint's qwen4_detector.py (Apache-2.0, Copyright 2026 Alibaba Cloud);
+// see NOTICE.
 #include "server/tool_parser.h"
 
 #include <cmath>

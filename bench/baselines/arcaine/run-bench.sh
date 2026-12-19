@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Arcaine single-stream decode benchmarks on one B70.
 # Usage: run-bench.sh agentworld|flint|flint-gen [GPU index, default 1]
 # The binaries carry RPATH /src/third_party/onnxruntime/lib:/opt/onednn/lib,
-# so ~/dev/arcaine must be mounted at /src and the arcaine-dev image used.
+# so the Arcaine checkout (ARCAINE_SRC) is mounted at /src and the arcaine-dev image used.
+# ARCAINE_SRC: Arcaine source tree (required); MODELS: model directory mounted at /models (required).
 set -euo pipefail
 which=${1:?agentworld|flint|flint-gen}; gpu=${2:-1}
-D=(docker run --rm --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro --group-add 992
+D=(docker run --rm --device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro --group-add "$(stat -c %g /dev/dri/renderD128)"
    -u "$(id -u):$(id -g)" -e HOME=/tmp -e SYCL_CACHE_PERSISTENT=1 -e SYCL_CACHE_DIR=/tmp/sycl
    -e ONEAPI_DEVICE_SELECTOR=level_zero:$gpu
-   -v "$HOME/dev/arcaine":/src -v "$HOME/ai/models":/models:ro -w /src)
+   -v "${ARCAINE_SRC:?set ARCAINE_SRC to the Arcaine checkout}":/src -v "${MODELS:?set MODELS to the model directory}":/models:ro -w /src)
 # Flint flags = docs/flint-grouped-moe/decode.md "Reproduce" set (78 tok/s @ 512 published).
 FLINT=(-e ARCAINE_FLINT_GPU_PREFILL=1 -e ARCAINE_FLINT_GPU_DECODE=1
    -e ARCAINE_FLINT_DECODE_VEC=4 -e ARCAINE_FLINT_DECODE_AWQ_VEC=1

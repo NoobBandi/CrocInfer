@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+# FP8BlockExperts.forward and the indexer score loop are adapted from Hugging Face Transformers'
+# modeling_qwen4_exp.py (Apache-2.0, Copyright 2026 The Qwen Team and The HuggingFace Inc. team);
+# see NOTICE.
 """Numerical oracle for Qwen4-35B-A3B-FP8: runs the Hugging Face reference
 (transformers.models.qwen4_exp) on the CPU in bf16 and dumps activations.
 
 Format and tensor meanings: ref/oracle/README.md. Normally started through
-ref/oracle/run.sh, which runs this inside the qwen4-vllm-xpu:dev image.
+ref/oracle/run.sh, which runs this inside the CPU reference image (ref/Dockerfile).
 
 What is reference code and what is ours:
   * Every forward op is the unmodified HF module code, with two storage-only

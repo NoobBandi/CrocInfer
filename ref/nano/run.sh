@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Runs ref/nano/nano_ref.py on the CPU (no GPU device is passed in) inside the
-# qwen4-vllm-xpu:dflash2-20261204 image (torch 2.15, mistral_common 1.13). Extra arguments go
-# to the script.
+# Runs ref/nano/nano_ref.py on the CPU (no GPU device is passed in) inside the reference image
+# built from ref/Dockerfile (python:3.14-slim, torch 2.15 CPU, mistral_common 1.13; see
+# ref/requirements.txt). The image is built on first use; IMAGE=... uses another image that has
+# the same packages under /opt/venv. Extra arguments go to the script.
 #
 #   MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview ref/nano/run.sh                  # en, zh, code
 #   MODEL=... ref/nano/run.sh --prompts en --gen 4 --dump-steps 1                  # smoke test
@@ -13,8 +14,12 @@
 set -euo pipefail
 
 MODEL=${MODEL:?set MODEL to the NemoChonk-Nano-95B-A7B-Preview checkpoint directory}
-IMAGE=${IMAGE:-qwen4-vllm-xpu:dflash2-20261204}
 HERE=$(cd "$(dirname "$0")" && pwd)
+IMAGE=${IMAGE:-crocinfer-ref:cpu}
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  [[ $IMAGE == crocinfer-ref:cpu ]] || { echo "image $IMAGE not found" >&2; exit 1; }
+  docker build -t "$IMAGE" "$HERE/.."
+fi
 if [[ -z ${DUMPS:-} ]]; then
   common=$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)
   DUMPS=$(dirname "$common")/ref/dumps/nano

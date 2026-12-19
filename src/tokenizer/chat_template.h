@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from the Qwen4 checkpoint's encoding_qwen4.py, including its tool prompt text
+// (Apache-2.0, Copyright 2026 Alibaba Cloud); see NOTICE.
 // Qwen4 chat rendering (encoding_qwen4.py, Qwen4ChatEncoder.encode; images as one
 // <|vision_start|><|image_pad|><|vision_end|> placeholder each, other media rejected): system / developer / user / assistant / tool turns, assistant reasoning and tool calls, the
 // tools block, tool results reordered to the calls' order, and the thinking controls

@@ -1,4 +1,4 @@
-# b70-engine roadmap (restarted 2026-12-16)
+# Qwen4-35B-A3B phase log (P1-P5)
 
 A standalone inference engine for Intel Arc Pro B70 (Xe2, BMG-G31). No vLLM, llama.cpp or PyTorch at run time.
 Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two cards.
@@ -38,18 +38,18 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 ## Phases and gates
 
 - P1 correctness. Loader + packer, tokenizer, every op with a CPU reference test, single-card-per-layer
-  forward on TP=2, prefill token by token then chunked. Gate C (revised 2026-12-16): teacher-forced NLL on
-  the fixed texts of qwen4-xpu/ppl_check.py within 0.01 of vLLM (en/zh/code 1.926-1.934 / 1.261-1.266 /
+  forward on TP=2, prefill token by token then chunked. Gate C: teacher-forced NLL on
+  three fixed texts (en / zh / code) within 0.01 of vLLM (en/zh/code 1.926-1.934 / 1.261-1.266 /
   0.877-0.881). Exact greedy agreement with the HF oracle is not a usable gate: the router ranks bf16
   logits, ties are frequent, and a 0.4% difference in MoE rounding flips expert choices (with the oracle's
   routing forced, the stream stays within 0.4-1.5% over 40 layers and the first token matches).
-  **PASSED 2026-12-16: 1.9292 / 1.2669 / 0.8731; eager BF16 decode already 92-93 tok/s.**
+  **PASSED: 1.9292 / 1.2669 / 0.8731; eager BF16 decode already 92-93 tok/s.**
   Noise floor of this metric: replacing the hyper-connection kernels by a version whose outputs differ
   in at most one element by one bf16 ulp moved zh by 0.016 (routing flips amplify it). Treat
   differences below ~0.02 per text as equal.
 - P2 parity. Graph-captured decode step, gemv_small + moe_decode + LL all-reduce. Gate G1: >= 95 tok/s
-  no-spec (the vLLM plugin does 94.8).
-  **PASSED 2026-12-16: 115.7 tok/s** (dense-FP8 pack, every projection read KN by gemv_small / gemv_kn,
+  no-spec (the vLLM XPU path does 94.8).
+  **PASSED: 115.7 tok/s** (dense-FP8 pack, every projection read KN by gemv_small / gemv_kn,
   one recorded graph per rank and step; NLL en/zh/code 1.9095 / 1.2825 / 0.8847). Graphs alone gave
   ~1% (92.9 -> 93.7 on BF16): the step is kernel-bound, not launch-bound. Graph-mode ablation
   (`B70_SKIP=<sections> b70-run --decode-bench N`), ms per token of 8.65: MoE experts 1.89, HC 1.79,
@@ -57,10 +57,10 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   all-reduce 1.09 (13.6 us each), MoE glue 1.08 (27 us, BF16 router + dequantised shared expert),
   proj_out 0.49, lm_head 0.46 (at the read floor), attention + QSA 0.38, PLE 0.15, combine 0.11.
 - P3 speed. Fusions, QSA indexer, rank-skew removal. Gate G2: >= 130 tok/s no-spec (go/no-go).
-  2026-12-17 GDN decode path (gdn_decode, T = 1: prep / state / norm kernels, LPC lanes per state
+  GDN decode path (gdn_decode, T = 1: prep / state / norm kernels, LPC lanes per state
   column): 31 -> 6.2 us per layer in a graph (L2-flushed: 10.5), decode 115.7 -> 128.7 tok/s.
   (A 64 KiB touch of the host-USM n-gram table at load only hid part of the PLE stall: see below.)
-  2026-12-17 MoE glue on KN Linear (BF16 router + shared_expert_gate padded to 272 columns, FP8
+  MoE glue on KN Linear (BF16 router + shared_expert_gate padded to 272 columns, FP8
   shared gate|up and down, moe_route, the gate product in moe_decode's sum via add_scale) and every
   combine fused with the next HC norm (hc_combine_norm; NLL bit-identical): **130.3 tok/s, gate G2
   PASSED**. Measurement lesson: ablating a section that feeds the router (B70_SKIP=moe_glue) freezes
@@ -69,7 +69,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   flushed before every call, sums to the measured step). Cold costs per token now: MoE experts
   1.78 ms (44.5 us x 40, read floor 21), HC 1.70 (21 us x 81, floor 7.2), all-reduce ~1.0,
   in-projections 1.09, MoE glue 0.60, lm_head 0.44, proj_out 0.39, GDN 0.32.
-  2026-12-17 MoE expert kernels, tried and reverted: (a) gate_up with a last-arriver act (fence +
+  MoE expert kernels, tried and reverted: (a) gate_up with a last-arriver act (fence +
   atomic cost 3.6 us: two waves of work-groups each pay it), (b) two sync-free kernels (gate_up
   owns whole-K column tiles and forms act; down owns all top-k x I rows of a column tile and stores
   the output), (c) (b) plus the shared expert as a ninth row. Alone after an L2 flush (b) was 39 vs
@@ -78,7 +78,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   ~0.4 us in the real step (5 empty kernels per layer: +0.08 ms/token), so the MoE block's ~60 us
   per layer against a 26 us read floor is not kernel count; experts spread over 16 GB change
   nothing (no TLB effect); both cards hold 2800 MHz at ~140 W during decode.
-  2026-12-17 real per-kernel timeline: `scripts/profile.sh` (unitrace on the legacy L0 adapter; on
+  Real per-kernel timeline: `scripts/profile.sh` (unitrace on the legacy L0 adapter; on
   the v2 adapter its timestamp query of a graph's counter-based events blocks ~10 s per step, which
   looked like a load hang). Device time per step on card 1 (us): MoE experts 1634 (gate_up 19,
   down 18.5 at 227 GB/s against 7.2 floor, sum 3.4), HC 1429 (17.6 per call, read floor ~7.7: the
@@ -88,7 +88,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   Kernel time 7471 us against a 7660 us step: the gaps between ~1170 kernels cost ~190 us in
   total, which is why removing kernels never paid. What is left is inside the kernels: MoE down,
   the small HC GEMVs, the BF16 PLE projection.
-  2026-12-17 PLE stalls fixed: decode steps still froze for 10-14 s now and then (about once per
+  PLE stalls fixed: decode steps still froze for 10-14 s now and then (about once per
   5-8 k steps, more often after large memory releases; vmstat showed compaction and swap-out just
   before). The 20 GB table no longer lives in host USM (bound into both GPU VMs): the host pack
   stays a read-only, mlocked file mapping, step() hashes and gathers the 16 rows per token on the
@@ -96,13 +96,13 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   embedding with the tokens in one copy. No stall since; RAM use drops by 20 GB. Without the mlock
   an 80 GB memory churn evicts table pages and steps wait on the disk (10-30 ms), so the container
   needs `--ulimit memlock=-1:-1` (scripts/run.sh passes it; the engine warns otherwise).
-- P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the plugin's MTP2 123/114/172
+- P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the vLLM XPU path's MTP 2 at 123/114/172
   (en/zh/code) by >= 15%.
-  2026-12-17 gate passed: 166.0 / 151.5 / 237.9 tok/s (+35 / +33 / +38 %; plain decode 130.2) on the
-  lang_bench prompts, 300 greedy tokens, `b70-run --spec-bench 300`.
+  Gate passed: 166.0 / 151.5 / 237.9 tok/s (+35 / +33 / +38 %; plain decode 130.2) on the
+  three benchmark prompts (en / zh / code), 300 greedy tokens, `b70-run --spec-bench 300`.
   - MTP layer: fc_embedding(norm(embed(t))) + fc_hidden(norm(stream)) per branch, one attention
     decoder layer with its own caches, its final mixer, the shared lm_head. First-draft acceptance
-    teacher-forced (`--mtp-check`): en 0.52, zh 0.43, code 0.93 (the plugin logged 0.51-0.63 mixed).
+    teacher-forced (`--mtp-check`): en 0.52, zh 0.43, code 0.93 (vLLM logged 0.51-0.63 mixed).
   - Verify step = one graph: rows [last token | drafts]; GDN writes per-row snapshots, the PLE conv
     state is kept; a device kernel finds the accepted prefix and rolls GDN / PLE back (KV, indexer
     keys and pooled blocks are positional); then the MTP layer on every row (the main model's own
@@ -121,8 +121,8 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
     draft), sampling (temperature > 0) with speculation, one unexplained all-reduce timeout in
     ~20 runs (rank 1 waiting at site 2 on its peer, not reproduced).
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with
-  int8/int4 DPAS. Gate G4: replaces the qwen4-35b-a3b-fp8 llama-swap entry.
-  2026-12-17 server (`b70-serve`, src/server): HTTP/1.1 on POSIX sockets, one sequence at a time; chat
+  int8/int4 DPAS. Gate G4: an OpenAI-compatible server that can stand in for the vLLM one.
+  Server (`b70-serve`, src/server): HTTP/1.1 on POSIX sockets, one sequence at a time; chat
   and text completions, SSE streaming, reasoning split at </think>, Qwen4 XML tool calls (port of the
   checkpoint's qwen4_detector.py, 60/60 cases identical whole and streamed), stop strings, client
   disconnects end the generation. The chat template gained tools, assistant tool calls and tool results
@@ -162,12 +162,12 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   11.4 D2H and 14.4 H2D). Left in prefill: the MoE at ~1.29 ms per 1024 rows against ~0.69 ms of
   weight reads (its fp32 slot outputs cost a 64 MB round trip), the FP8 GEMMs' pre-pass of x, the
   HC up projection and mix as two passes.
-  256K context (2026-12-19, `b70-serve --capacity 262144`): 23.6 GB per card. Passphrase retrieval
+  256K context (`b70-serve --capacity 262144`): 23.6 GB per card. Passphrase retrieval
   from llama.cpp source code (greedy, reasoning effort low) passes at 32K (depth 0.5), 140K (0.25, 0.75)
   and 256K tokens (0.1, 0.5, 0.9). Prefill 5103 / 3870 / 3285 tok/s at 32K / 140K / 256K (78 s for
   256K tokens); decode after a 256K prompt 184 tok/s (1000 tokens, MTP). Prompts over the capacity get
   HTTP 400.
-  Image input (2026-12-19): OpenAI image_url / image parts (data: URLs; PNG, JPEG, GIF, BMP) through
+  Image input: OpenAI image_url / image parts (data: URLs; PNG, JPEG, GIF, BMP) through
   src/vision (CPU preprocessing, bit-identical to Qwen2VLImageProcessorFast except JPEG decoding) and
   the 27-block vision tower on each card (src/model/qwen4_vision; 18 / 82 / 603 ms for 1024 / 4096 /
   16384 patches, merged output at the bf16 floor against HF, 2e-2 rel_rms), M-RoPE rotary rows per
@@ -184,6 +184,5 @@ per-layer activations, indexer selections, router choices and logits to ref/dump
 
 ## Rules
 
-- Development runs with production stopped (llama-swap and ComfyUI down since 2026-12-16).
 - Every GPU spin is bounded well under 1 s (xe job timeout is 5 s; a timeout resets the queue).
 - Never commit weights, dumps, local paths or keys. SPDX header on every source file.

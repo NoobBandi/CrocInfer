@@ -1,7 +1,7 @@
 # NemoChonk Nano on two B70s: plan (P6)
 
-NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) replaces the Strata Flash-Next entry. The exact model
-spec is docs/NANO_ARCH.md; the CPU reference is ref/nano/.
+The plan for NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano), written before the port. The exact
+model spec is docs/NANO_ARCH.md; the CPU reference is ref/nano/.
 
 ## Checkpoint facts (consolidated-*.safetensors, 63.3 GB)
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from vLLM's Python parser code (Apache-2.0, Copyright contributors to the vLLM project); see NOTICE.
 // Port of vLLM's Mistral output parsing (see mistral_parser.h). The structure follows the Python:
 //   Lexer   vllm/parser/engine/incremental_lexer.py (prefix-match buffering of terminal spellings)
 //   Engine  vllm/parser/engine/streaming_parser_engine.py with mistral_config("special_token")

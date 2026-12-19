@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 #
 # b70-engine build image: Intel oneAPI DPC++ 2026.1 + Intel GPU user-space
 # runtime 26.35.39758.10 for Arc Pro B70 (Battlemage G31, Xe2).
