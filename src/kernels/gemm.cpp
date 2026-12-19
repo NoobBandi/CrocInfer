@@ -21,8 +21,54 @@ struct Params {
   const float* scale;
   void* out;
   float* part;  // split-K: [ksplit][M][N] fp32 partial sums (unscaled)
-  int M, K, N, ldx, ldo, out_mode, ntiles_m, tpg, ksplit, kchunk;
+  const uint16_t* bias;
+  const uint16_t* res;
+  int M, K, N, ldx, ldo, out_mode, ntiles_m, tpg, ksplit, kchunk, act, ldr, band;
 };
+
+// Epilogue activations on fp32 values of bf16-rounded projections (results rounded by the caller).
+//   gelu_tanh(y) = 0.5 y (1 + tanh(u)) = y / (1 + exp(-2u)), u = sqrt(2/pi) (y + 0.044715 y^3)
+//   gelu_erf(y) = 0.5 y (1 + erf(y / sqrt 2)), with 1 + erf(z) = erfc(-z) from the Chebyshev fit of
+//   Numerical Recipes (erfcc, relative error < 1.2e-7 everywhere: no cancellation for negative y).
+constexpr float kGeluC = 0.7978845608028654f, kGeluK = 0.044715f, kRsqrt2 = 0.7071067811865476f;
+
+template <int N>
+inline esimd::simd<float, N> act_esimd(esimd::simd<float, N> y, int act) SYCL_ESIMD_FUNCTION {
+  if (act == kGeluTanh) {
+    esimd::simd<float, N> u = kGeluC * (y + kGeluK * y * y * y);
+    return y * esimd::inv(1.0f + esimd::exp(-2.0f * u));
+  }
+  esimd::simd<float, N> z = esimd::abs(y) * kRsqrt2;
+  esimd::simd<float, N> t = esimd::inv(1.0f + 0.5f * z);
+  esimd::simd<float, N> r =
+      -1.26551223f +
+      t * (1.00002368f +
+           t * (0.37409196f +
+                t * (0.09678418f +
+                     t * (-0.18628806f +
+                          t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f))))))));
+  esimd::simd<float, N> c = t * esimd::exp(r - z * z);  // erfc(|z|)
+  esimd::simd<float, N> one_plus = esimd::merge(2.0f - c, c, y >= 0.0f);
+  return 0.5f * y * one_plus;
+}
+
+inline float act_scalar(float y, int act) {
+  if (act == kGeluTanh) {
+    const float u = kGeluC * (y + kGeluK * y * y * y);
+    return y / (1.0f + sycl::exp(-2.0f * u));
+  }
+  const float z = sycl::fabs(y) * kRsqrt2;
+  const float t = 1.0f / (1.0f + 0.5f * z);
+  const float r =
+      -1.26551223f +
+      t * (1.00002368f +
+           t * (0.37409196f +
+                t * (0.09678418f +
+                     t * (-0.18628806f +
+                          t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f))))))));
+  const float c = t * sycl::exp(r - z * z);
+  return 0.5f * y * (y >= 0.0f ? 2.0f - c : c);
+}
 
 template <int N>
 inline esimd::simd<float, N> bf16_round(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION {
@@ -104,9 +150,18 @@ struct GemmKernel {
     const int t = static_cast<int>(it.get_local_id(0));
     const int g = static_cast<int>(it.get_group(0));
     const int groups_m = (p.ntiles_m + p.tpg - 1) / p.tpg;
-    const int gps = groups_m * ((p.N + NC - 1) / NC);  // groups per K slice
+    const int tiles_n = (p.N + NC - 1) / NC;
+    const int gps = groups_m * tiles_n;  // groups per K slice
     const int kz = g / gps, gk = g % gps;
-    const int tn = gk / groups_m, tm = (gk % groups_m) * p.tpg + t;
+    int tn, gm;
+    if (p.band > 0) {  // bands of p.band row groups, all column tiles of a band in turn
+      const int bi = gk / (p.band * tiles_n), r = gk % (p.band * tiles_n);
+      const int rows = groups_m - bi * p.band < p.band ? groups_m - bi * p.band : p.band;
+      tn = r / rows, gm = bi * p.band + r % rows;
+    } else {
+      tn = gk / groups_m, gm = gk % groups_m;
+    }
+    const int tm = gm * p.tpg + t;
     if (tm >= p.ntiles_m) return;
     const int m0 = tm * RM, n0 = tn * NC;
     const int kb = kz * p.kchunk, ke = kb + p.kchunk < p.K ? kb + p.kchunk : p.K;
@@ -157,6 +212,12 @@ struct GemmKernel {
       if (n >= p.N) break;
       esimd::simd<float, 16> sc = 1.0f;
       if constexpr (FP8) sc = esimd::block_load<float, 16>(p.scale + n) * 256.0f;
+      esimd::simd<float, 16> bias = 0.0f;
+      if (p.bias) {
+        esimd::simd<uint32_t, 16> bu = esimd::block_load<uint16_t, 16>(p.bias + n);
+        bu <<= 16;
+        bias = bu.template bit_cast_view<float>();
+      }
 #pragma unroll
       for (int i = 0; i < RB; ++i)
 #pragma unroll
@@ -165,6 +226,16 @@ struct GemmKernel {
           if (m >= p.M) break;
           esimd::simd<float, 16> y = acc[i][b].template select<16, 1>(r * 16) * sc;
           if (p.out_mode == kBf16) {
+            if (p.bias || p.act || p.res) {
+              y = bf16_round<16>(y + bias);
+              if (p.act) y = bf16_round<16>(act_esimd<16>(y, p.act));
+              if (p.res) {
+                esimd::simd<uint32_t, 16> ru =
+                    esimd::block_load<uint16_t, 16>(p.res + static_cast<size_t>(m) * p.ldr + n);
+                ru <<= 16;
+                y += ru.template bit_cast_view<float>();
+              }
+            }
             esimd::simd<uint32_t, 16> u = y.template bit_cast_view<uint32_t>();
             u = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
             esimd::simd<uint16_t, 16> o = u;
@@ -195,7 +266,9 @@ sycl::event reduce_split(sycl::queue& q, const Params& p) {
   const float* part = p.part;
   const float* scale = p.scale;
   void* out = p.out;
-  const int M = p.M, N = p.N, ldo = p.ldo, mode = p.out_mode, ks = p.ksplit;
+  const uint16_t* bias = p.bias;
+  const uint16_t* res = p.res;
+  const int M = p.M, N = p.N, ldo = p.ldo, mode = p.out_mode, ks = p.ksplit, act = p.act, ldr = p.ldr;
   const size_t mn = static_cast<size_t>(M) * N;
   return q.parallel_for(sycl::range<1>(mn / 4), [=](sycl::id<1> i) {
     const size_t e = i[0] * 4;
@@ -206,6 +279,19 @@ sycl::event reduce_split(sycl::queue& q, const Params& p) {
       for (int j = 0; j < 4; ++j) s[j] *= scale[n + j] * 256.0f;
     const size_t o = static_cast<size_t>(m) * ldo + n;
     if (mode == kBf16) {
+      if (bias || act || res)
+        for (int j = 0; j < 4; ++j) {
+          const auto rnd = [](float v) {
+            const uint32_t u = sycl::bit_cast<uint32_t>(v);
+            return sycl::bit_cast<float>(((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16) << 16);
+          };
+          float y = s[j];
+          if (bias) y += sycl::bit_cast<float>(static_cast<uint32_t>(bias[n + j]) << 16);
+          y = rnd(y);
+          if (act) y = rnd(act_scalar(y, act));
+          if (res) y += sycl::bit_cast<float>(static_cast<uint32_t>(res[static_cast<size_t>(m) * ldr + n + j]) << 16);
+          s[j] = y;
+        }
       sycl::vec<uint16_t, 4> b;
       for (int j = 0; j < 4; ++j) {
         const uint32_t u = sycl::bit_cast<uint32_t>(s[j]);
@@ -267,6 +353,10 @@ std::string check(const Desc& d) {
   // the bf16 path reads x with 2D block loads (64-byte base); the FP8 pre-pass reads 16 bytes at a time
   if (!al(d.x, fp8 ? 16 : 64)) return fp8 ? "x must be 16-byte aligned" : "x must be 64-byte aligned";
   if (fp8 && (!d.ws || !al(d.ws, 64))) return "FP8 needs a 64-byte aligned workspace";
+  if ((d.bias || d.act || d.residual) && d.out_mode != kBf16) return "bias / act / residual need bf16 output";
+  if (d.act < kActNone || d.act > kGeluErf) return "unknown activation";
+  if (d.bias && !al(d.bias, 16)) return "bias must be 16-byte aligned";
+  if (d.residual && (!al(d.residual, 16) || d.ldr < d.N || d.ldr % 8)) return "residual rows must be 16-byte aligned, ldr >= N";
   return "";
 }
 
@@ -276,6 +366,7 @@ sycl::event run(sycl::queue& q, const Desc& d) {
   Params p{};
   p.x = d.x, p.w = static_cast<const uint8_t*>(d.w), p.scale = d.scale, p.out = d.out;
   p.M = d.M, p.K = d.K, p.N = d.N, p.ldx = d.ldx, p.ldo = d.ldo, p.out_mode = d.out_mode;
+  p.bias = d.bias, p.res = d.residual, p.act = d.act, p.ldr = d.ldr, p.band = d.m_band;
   const bool fp8 = d.scale != nullptr;
   if (fp8) {
     to_half(q, d.x, d.ldx, d.M, d.K, static_cast<uint16_t*>(d.ws));
