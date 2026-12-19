@@ -16,6 +16,17 @@
 // PCRE2 headers in the build image, and PCRE2's \s differs from White_Space (U+0085).
 //
 // Invalid UTF-8 bytes are treated as single "other" characters (class of punctuation).
+//
+// pretokenize_tekken: the same for the tekken pattern (Mistral, tekken.json config.pattern, v15):
+//
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+//   |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+//   |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+//   |\p{N}{1,2}
+//   | ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   |\s*[\r\n]+
+//   |\s+(?!\S)
+//   |\s+
 #pragma once
 
 #include <cstddef>
@@ -27,8 +38,11 @@
 namespace b70::tok {
 
 enum class CharClass : uint8_t { Other = 0, Letter = 1, Mark = 2, Number = 3, Space = 4 };
+// Letters split by case for the tekken pattern: Upper = Lu or Lt, Lower = Ll, Caseless = Lm or Lo.
+enum class FineClass : uint8_t { Other = 0, Upper = 1, Mark = 2, Number = 3, Space = 4, Lower = 5, Caseless = 6 };
 
 CharClass char_class(uint32_t cp);
+FineClass fine_class(uint32_t cp);
 bool is_white_space(uint32_t cp);
 const char* unicode_version();
 
@@ -37,5 +51,6 @@ size_t utf8_next(std::string_view s, size_t i, uint32_t* cp);
 
 // Appends the [begin, end) byte ranges of the regex pieces of `text` to `out`.
 void pretokenize(std::string_view text, std::vector<std::pair<size_t, size_t>>& out);
+void pretokenize_tekken(std::string_view text, std::vector<std::pair<size_t, size_t>>& out);
 
 }  // namespace b70::tok

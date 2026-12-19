@@ -121,6 +121,8 @@ std::string utf8_replace_invalid(std::string_view bytes) { return decode_utf8(by
 
 Tokenizer Tokenizer::from_dir(const std::string& model_dir) {
   namespace fs = std::filesystem;
+  if (fs::exists(fs::path(model_dir) / "tekken.json") && !fs::exists(fs::path(model_dir) / "tiktoken.model"))
+    return from_tekken((fs::path(model_dir) / "tekken.json").string());
   return Tokenizer((fs::path(model_dir) / "tiktoken.model").string(), (fs::path(model_dir) / "tokenizer_config.json").string());
 }
 
@@ -176,12 +178,47 @@ Tokenizer::Tokenizer(const std::string& tiktoken_path, const std::string& config
   build_index();
 }
 
+Tokenizer Tokenizer::from_tekken(const std::string& path) {
+  const json::Value t = json::parse(io::read_file(path));
+  const json::Value& cfg = t.at("config");
+  const std::string version = cfg.at("version").as_string();
+  if (version != "v15") throw std::runtime_error("tekken.json: version " + version + " (only v15 is checked)");
+  Tokenizer k;
+  k.format_ = Format::Tekken;
+  const auto& specials = t.at("special_tokens").as_array();
+  const int32_t num_special = static_cast<int32_t>(cfg.at("default_num_special_tokens").as_int());
+  const int32_t num_vocab = static_cast<int32_t>(cfg.at("default_vocab_size").as_int()) - num_special;
+  if (static_cast<int32_t>(specials.size()) != num_special) throw std::runtime_error("tekken.json: special token count");
+  const auto& vocab = t.at("vocab").as_array();
+  if (static_cast<int32_t>(vocab.size()) < num_vocab) throw std::runtime_error("tekken.json: vocabulary too small");
+  k.offsets_.push_back(0);
+  for (int32_t i = 0; i < num_special; ++i) {
+    const json::Value& s = specials[i];
+    if (s.at("rank").as_int() != i) throw std::runtime_error("tekken.json: special ranks are not 0..n-1");
+    const std::string& str = s.at("token_str").as_string();
+    k.blob_ += str;
+    k.offsets_.push_back(static_cast<uint32_t>(k.blob_.size()));
+    if (!k.special_.emplace(str, i).second) throw std::runtime_error("duplicate special token " + str);
+  }
+  for (int32_t r = 0; r < num_vocab; ++r) {
+    if (vocab[r].at("rank").as_int() != r) throw std::runtime_error("tekken.json: vocabulary ranks are not 0..n-1");
+    k.blob_ += b64decode(vocab[r].at("token_bytes").as_string());
+    k.offsets_.push_back(static_cast<uint32_t>(k.blob_.size()));
+  }
+  k.base_lo_ = num_special;
+  k.num_base_ = num_vocab;
+  k.eos_ = k.special_id("</s>");
+  k.pad_ = k.special_id("<pad>");
+  k.build_index();
+  return k;
+}
+
 void Tokenizer::build_index() {
   size_t cap = 1;
   while (cap < static_cast<size_t>(num_base_) * 2) cap <<= 1;
   table_.assign(cap, -1);
   mask_ = cap - 1;
-  for (int32_t id = 0; id < num_base_; ++id) {
+  for (int32_t id = base_lo_; id < base_lo_ + num_base_; ++id) {
     const auto* p = reinterpret_cast<const uint8_t*>(blob_.data()) + offsets_[id];
     const size_t n = offsets_[id + 1] - offsets_[id];
     uint64_t h = hash_bytes(p, n) & mask_;
@@ -300,7 +337,8 @@ void Tokenizer::bpe(const uint8_t* p, size_t n, std::vector<int32_t>& out) const
 
 void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& out) const {
   std::vector<std::pair<size_t, size_t>> pieces;
-  pretokenize(text, pieces);
+  if (format_ == Format::Tekken) pretokenize_tekken(text, pieces);
+  else pretokenize(text, pieces);
   for (const auto& [b, e] : pieces) {
     const auto* p = reinterpret_cast<const uint8_t*>(text.data()) + b;
     const int32_t id = lookup(p, e - b);
@@ -310,7 +348,7 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& out
 }
 
 void Tokenizer::encode(std::string_view text, bool allow_special, std::vector<int32_t>& out) const {
-  if (!allow_special) {
+  if (!allow_special || format_ == Format::Tekken) {
     encode_ordinary(text, out);
     return;
   }

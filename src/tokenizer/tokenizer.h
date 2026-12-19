@@ -4,6 +4,11 @@
 // 276 special tokens that follow the base vocabulary (named ones from tokenizer_config.json
 // added_tokens_decoder, the rest "<|reserved_token_ID|>"). Matches tiktoken token for token
 // (tests/tokenizer_check.py).
+//
+// The same class reads Mistral's tekken.json (from_tekken): the special tokens take ids
+// 0 .. num_special - 1 and the BPE vocabulary follows (id = rank + num_special), with the tekken
+// pre-tokenisation pattern. Merges compare ids, which order like ranks either way. As in
+// mistral_common, ordinary text never produces special tokens.
 #pragma once
 
 #include <cstddef>
@@ -17,8 +22,11 @@ namespace b70::tok {
 
 class Tokenizer {
  public:
-  // model_dir holds tiktoken.model and tokenizer_config.json.
+  // model_dir holds tiktoken.model and tokenizer_config.json, or tekken.json.
   static Tokenizer from_dir(const std::string& model_dir);
+  static Tokenizer from_tekken(const std::string& tekken_path);
+  enum class Format { Qwen, Tekken };
+  Format format() const { return format_; }
   Tokenizer(const std::string& tiktoken_path, const std::string& tokenizer_config_path);
 
   // tokenize_segment(text, allow_special): special-token strings become their ids only when
@@ -32,11 +40,12 @@ class Tokenizer {
 
   std::string_view token_bytes(int32_t id) const;  // throws on an unknown id
   int32_t special_id(std::string_view s) const;    // -1 when s is not a special token
-  bool is_special(int32_t id) const { return id >= num_base_ && id < vocab_size(); }
+  bool is_special(int32_t id) const { return (id < base_lo_ || id >= base_lo_ + num_base_) && id >= 0 && id < vocab_size(); }
   int32_t num_base_tokens() const { return num_base_; }
+  int32_t first_base_id() const { return base_lo_; }
   int32_t vocab_size() const { return static_cast<int32_t>(offsets_.size()) - 1; }
-  int32_t eos_id() const { return eos_; }  // <|im_end|>
-  int32_t pad_id() const { return pad_; }  // <|endoftext|>
+  int32_t eos_id() const { return eos_; }  // <|im_end|> (tekken: </s>)
+  int32_t pad_id() const { return pad_; }  // <|endoftext|> (tekken: <pad>)
 
  private:
   Tokenizer() = default;
@@ -50,6 +59,8 @@ class Tokenizer {
   std::vector<int32_t> table_;    // open-addressing hash of the base tokens' bytes -> id
   uint64_t mask_ = 0;
   int32_t num_base_ = 0;
+  int32_t base_lo_ = 0;  // id of rank 0
+  Format format_ = Format::Qwen;
   int32_t eos_ = -1, pad_ = -1;
   std::unordered_map<std::string, int32_t> special_;
   std::vector<size_t> special_lens_;  // distinct lengths, longest first

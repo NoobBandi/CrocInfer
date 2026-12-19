@@ -206,6 +206,11 @@ def build_corpus(model_dir: Path, extras):
     for s in random_codepoints(rng, 100, 120):
         add(s, "random-cp")
     # long runs (the heap BPE path is used for pieces over 256 bytes)
+    # tekken: case splits, right-aligned digit groups, slashes after punctuation, marks
+    for s in ["McDonald iPhone HTTPServer ABCdef aBC XMLHttpRequest ǅemal Ǆ", "1234567 12 345 6789 1234567890123 ٣٤٥٦٧ ১২৩৪",
+              "a/b//c http://x.io/a?b=c ./run.sh -- //comment\n\r\n", "e\u0301e\u0301 \u0301\u0302x Ω\u0308a 한국어 日本語テキスト",
+              ".\n/\n/ \n", "x1y22z333w4444"]:
+        add(s, "tekken", both=True)
     for s in ["a" * 5000, "ab" * 1500, " " * 3000 + "x", "\n" * 2000, "中" * 700, "的是不了人我在有" * 200,
               "😀" * 300, "!" * 1000, "1" * 1000, "́" * 400, "abc" + "́" * 300, "x" + " \t" * 500 + "\n" * 3,
               "Supercalifragilisticexpialidocious" * 40, "ŁódźŻółćĘśćńą" * 50]:
@@ -334,10 +339,34 @@ def chat_cases():
 # ---------------------------------------------------------------------------------------------------
 # oracle (runs inside the image with transformers / tiktoken)
 
-def oracle(model: str, work: Path):
-    from transformers import AutoTokenizer
+class TekkenOracle:
+    """mistral_common's Tekkenizer behind the calls the oracle makes (text never yields special tokens)."""
 
-    tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    def __init__(self, path):
+        from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+        from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+        self.t = Tekkenizer.from_file(path)
+        self.keep = SpecialTokenPolicy.KEEP
+        self.vocab_size = self.t.n_words
+        self.num_special = self.t.num_special_tokens
+
+    def tokenize_segment(self, text, allow_special):
+        return self.t.encode(text, bos=False, eos=False)
+
+    def decode(self, ids):
+        return self.t.decode(ids, special_token_policy=self.keep)
+
+
+def is_tekken(model) -> bool:
+    return (Path(model) / "tekken.json").is_file() and not (Path(model) / "tiktoken.model").is_file()
+
+
+def oracle(model: str, work: Path):
+    if is_tekken(model):
+        tok = TekkenOracle(str(Path(model) / "tekken.json"))
+    else:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
     rng = random.Random(99)
     enc_out, all_ids = [], []
     for name in ("encode", "sweep"):
@@ -362,7 +391,8 @@ def oracle(model: str, work: Path):
     vocab = tok.vocab_size
     for _ in range(400):
         n = rng.randint(1, 60)
-        dec.append([rng.choice([rng.randrange(0, 256), rng.randrange(0, vocab), rng.randrange(248044, vocab)])
+        special_lo, special_hi = (0, tok.num_special) if is_tekken(model) else (248044, vocab)
+        dec.append([rng.choice([rng.randrange(0, 256), rng.randrange(0, vocab), rng.randrange(special_lo, special_hi)])
                     for _ in range(n)])
     with open(work / "decode.jsonl", "w", encoding="utf-8") as o, \
             open(work / "decode.expected.jsonl", "w", encoding="utf-8") as e:
@@ -370,7 +400,7 @@ def oracle(model: str, work: Path):
             o.write(json.dumps({"ids": ids}) + "\n")
             e.write(json.dumps({"text": tok.decode(ids)}, ensure_ascii=False) + "\n")
     with open(work / "chat.jsonl", encoding="utf-8") as f, open(work / "chat.expected.jsonl", "w", encoding="utf-8") as o:
-        for line in f:
+        for line in (f if not is_tekken(model) else []):
             d = json.loads(line)
             opts = dict(d["options"])
             kw = {k: opts[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking", "tools") if k in opts}
@@ -462,7 +492,7 @@ def main():
     sweep = [] if a.no_sweep else sweep_corpus()
     if sweep:
         write_jsonl(work / "sweep.jsonl", sweep)
-    chats = chat_cases()
+    chats = [] if is_tekken(model_dir) else chat_cases()
     write_jsonl(work / "chat.jsonl", chats)
 
     print("running the Python tokenizer ...", flush=True)
