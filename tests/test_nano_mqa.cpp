@@ -508,7 +508,7 @@ int main(int argc, char** argv) {
   G.kv = sycl::malloc_device<uint8_t>(static_cast<size_t>(CAP) * b70::kNanoKvRowBf16, q);
   G.ik = sycl::malloc_device<uint8_t>(static_cast<size_t>(CAP) * ID, q);
   G.iks = sycl::malloc_device<float>(CAP, q);
-  const size_t dbytes = b70::nano_mqa_decode_scratch_bytes(CAP), pbytes = b70::nano_mqa_prefill_scratch_bytes(CAP, PMAX, PPASS);
+  const size_t dbytes = b70::nano_mqa_decode_scratch_bytes(CAP, 128), pbytes = b70::nano_mqa_prefill_scratch_bytes(CAP, PMAX, PPASS);
   std::printf("scratch: decode %.1f MB, prefill %.1f MB (max %d rows, %d per pass)\n", dbytes / 1e6, pbytes / 1e6, PMAX, PPASS);
   G.dsc = sycl::malloc_device<uint8_t>(dbytes, q);
   G.psc = sycl::malloc_device<uint8_t>(pbytes, q);
