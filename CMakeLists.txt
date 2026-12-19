@@ -14,7 +14,8 @@ target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-
 
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
-            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp)
+            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
+            src/kernels/moe_mxfp4.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -24,6 +25,8 @@ target_link_libraries(test_moe_prefill b70_kernels)
 add_executable(test_gemm tests/test_gemm.cpp)
 target_include_directories(test_gemm PRIVATE tests)
 target_link_libraries(test_gemm b70_kernels)
+add_executable(test_moe_mxfp4 tests/test_moe_mxfp4.cpp)
+target_link_libraries(test_moe_mxfp4 b70_kernels)
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
 

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+// Correctness (against a CPU reference with the same rounding points) and device timing of
+// b70::moe_mxfp4_decode. Shapes default to NemoChonk Nano per card at TP=2: E=512, K=768 (latent),
+// I=2048 (half of 4096), top-10.
+//
+//   test_moe_mxfp4 [M] [iters]
+
+#include "b70/moe_mxfp4.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+float bf16f(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+uint16_t fbf16(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+float rbf16(float f) { return bf16f(fbf16(f)); }
+float fp4(int n) {
+  static const float v[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  return (n & 8) ? -v[n & 7] : v[n & 7];
+}
+float e8m0(uint8_t s) { return s == 0 ? 0.f : std::ldexp(1.0f, static_cast<int>(s) - 127); }
+// element c of an MXFP4 row (bytes w, scales sc)
+float elem(const uint8_t* w, const uint8_t* sc, int c) {
+  const uint8_t b = w[c / 2];
+  return fp4(c % 2 ? b >> 4 : b & 15) * e8m0(sc[c / 32]);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int M = argc > 1 ? std::atoi(argv[1]) : 1;
+  const int iters = argc > 2 ? std::atoi(argv[2]) : 200;
+  b70::MoeMxfp4Shape s{M, 768, 2048, 512, 10, 16.0f};
+  if (!b70::moe_mxfp4_supported(s)) {
+    std::printf("shape not supported\n");
+    return 1;
+  }
+  const int K = s.K, I = s.I, E = s.E, T = s.topk, R = M * T;
+  std::mt19937 g(7);
+  const size_t w1b = static_cast<size_t>(E) * I * K / 2, w2b = static_cast<size_t>(E) * K * I / 2;
+  std::vector<uint8_t> w1(w1b), w2(w2b), s1(static_cast<size_t>(E) * I * K / 32), s2(static_cast<size_t>(E) * K * I / 32);
+  for (auto& b : w1) b = static_cast<uint8_t>(g());
+  for (auto& b : w2) b = static_cast<uint8_t>(g());
+  std::uniform_int_distribution<int> sd(118, 123);
+  for (auto& b : s1) b = static_cast<uint8_t>(sd(g));
+  for (auto& b : s2) b = static_cast<uint8_t>(sd(g));
+  for (size_t i = 0; i < s1.size(); i += 997) s1[i] = 0;  // a few all-zero blocks
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> x(static_cast<size_t>(M) * K);
+  for (auto& v : x) v = fbf16(nd(g));
+  std::vector<int32_t> ids(R);
+  std::vector<float> tw(R);
+  for (int m = 0; m < M; ++m) {
+    std::vector<int> pool(E);
+    for (int e = 0; e < E; ++e) pool[e] = e;
+    std::shuffle(pool.begin(), pool.end(), g);
+    float sum = 0;
+    for (int t = 0; t < T; ++t) ids[m * T + t] = pool[t], tw[m * T + t] = std::uniform_real_distribution<float>(0.1f, 1.f)(g), sum += tw[m * T + t];
+    for (int t = 0; t < T; ++t) tw[m * T + t] *= 3.16f / sum;
+  }
+
+  // CPU reference
+  std::vector<double> ref(static_cast<size_t>(M) * K, 0.0);
+  for (int r = 0; r < R; ++r) {
+    const int tok = r / T, e = ids[r];
+    std::vector<float> h(I);
+    for (int n = 0; n < I; ++n) {
+      const size_t row = static_cast<size_t>(e) * I + n;
+      double acc = 0;
+      for (int k = 0; k < K; ++k) acc += static_cast<double>(elem(&w1[row * K / 2], &s1[row * K / 32], k)) * bf16f(x[tok * K + k]);
+      const float a0 = rbf16(static_cast<float>(acc));
+      const float c = rbf16(16.0f * std::tanh(a0 / 16.0f));
+      const float rl = c > 0 ? c : 0;
+      h[n] = rbf16(rl * rl);
+    }
+    for (int j = 0; j < K; ++j) {
+      const size_t row = static_cast<size_t>(e) * K + j;
+      double acc = 0;
+      for (int n = 0; n < I; ++n) acc += static_cast<double>(elem(&w2[row * I / 2], &s2[row * I / 32], n)) * h[n];
+      ref[tok * K + j] += tw[r] * acc;
+    }
+  }
+
+  sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order{}};
+  auto* dw1 = sycl::malloc_device<uint8_t>(w1.size(), q);
+  auto* dw2 = sycl::malloc_device<uint8_t>(w2.size(), q);
+  auto* ds1 = sycl::malloc_device<uint8_t>(s1.size(), q);
+  auto* ds2 = sycl::malloc_device<uint8_t>(s2.size(), q);
+  auto* dx = sycl::malloc_device<uint16_t>(x.size(), q);
+  auto* dids = sycl::malloc_device<int32_t>(R, q);
+  auto* dtw = sycl::malloc_device<float>(R, q);
+  auto* dout = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
+  auto* ws = reinterpret_cast<float*>(sycl::malloc_device<uint8_t>(b70::moe_mxfp4_workspace_bytes(s), q));
+  q.memcpy(dw1, w1.data(), w1.size());
+  q.memcpy(dw2, w2.data(), w2.size());
+  q.memcpy(ds1, s1.data(), s1.size());
+  q.memcpy(ds2, s2.data(), s2.size());
+  q.memcpy(dx, x.data(), x.size() * 2);
+  q.memcpy(dids, ids.data(), R * 4);
+  q.memcpy(dtw, tw.data(), R * 4).wait();
+  b70::MoeMxfp4Args a{dout, dx, dw1, ds1, dw2, ds2, dtw, dids, ws};
+  b70::moe_mxfp4_decode(q, s, a).wait();
+  std::vector<float> got(static_cast<size_t>(M) * K);
+  q.memcpy(got.data(), dout, got.size() * 4).wait();
+  double num = 0, den = 0, maxd = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double d = got[i] - ref[i];
+    num += d * d, den += ref[i] * ref[i], maxd = std::max(maxd, std::fabs(d));
+  }
+  const double rel = std::sqrt(num / std::max(den, 1e-30));
+  std::printf("M=%d: rel_rms %.3e, max abs diff %.3e (ref rms %.3e)\n", M, rel, maxd, std::sqrt(den / got.size()));
+
+  // timing: routing over all 512 experts, new ids per iteration so L2 does not hold them
+  std::vector<int32_t> all_ids(static_cast<size_t>(iters) * R);
+  for (auto& v : all_ids) v = static_cast<int32_t>(g() % E);
+  auto* dall = sycl::malloc_device<int32_t>(all_ids.size(), q);
+  q.memcpy(dall, all_ids.data(), all_ids.size() * 4).wait();
+  for (int i = 0; i < 10; ++i) b70::moe_mxfp4_decode(q, s, a);
+  q.wait();
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i) {
+    b70::MoeMxfp4Args ai = a;
+    ai.topk_ids = dall + static_cast<size_t>(i) * R;
+    b70::moe_mxfp4_decode(q, s, ai);
+  }
+  q.wait();
+  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+  const double bytes = static_cast<double>(R) * (static_cast<double>(I) * K / 2 * 2 + static_cast<double>(I) * K / 32 * 2);
+  std::printf("M=%d: %.1f us per call, %.0f GB/s of expert weights (%.1f MB)\n", M, us, bytes / us / 1e3, bytes / 1e6);
+  const bool ok = rel < 2e-3;
+  std::printf("%s\n", ok ? "OK" : "FAIL");
+  return ok ? 0 : 1;
+}
