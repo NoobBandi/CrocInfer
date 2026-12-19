@@ -15,7 +15,7 @@ target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
             src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
-            src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp)
+            src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp src/kernels/nano_glue.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -112,7 +112,7 @@ add_executable(test_gemv_kn tests/test_gemv_kn.cpp)
 target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)
 
 # ---- Qwen4 model on two cards + driver ---------------------------------------------------------------
-add_library(b70_model STATIC src/model/qwen4.cpp src/model/hc_kn.cpp)
+add_library(b70_model STATIC src/model/qwen4.cpp src/model/hc_kn.cpp src/model/nano.cpp)
 target_include_directories(b70_model PUBLIC src)
 target_link_libraries(b70_model PUBLIC b70_rt b70_kernels b70_layers)
 # Vision attention: 256 registers per thread. The AOT build ignores the per-kernel grf_size property
@@ -130,6 +130,9 @@ target_link_libraries(b70_vision PUBLIC b70_kernels b70_io b70_vision_attn)
 add_executable(test_vision tests/test_vision.cpp)
 target_include_directories(test_vision PRIVATE tests)
 target_link_libraries(test_vision b70_vision)
+add_executable(b70-nano-check src/tools/nano_check.cpp)
+target_include_directories(b70-nano-check PRIVATE tests)
+target_link_libraries(b70-nano-check b70_model)
 add_executable(b70-run src/tools/run.cpp)
 target_include_directories(b70-run PRIVATE tests)
 target_link_libraries(b70-run b70_model b70_tokenizer)

@@ -29,6 +29,9 @@ struct GemvMx8 {
   bool y_bf16 = false;
   bool round_bf16 = false;          // fp32 output: store the bf16-rounded sum
   const float* add = nullptr;       // optional fp32 [M][ldy] added before the store (residual)
+  // Nano clamped ReLU^2 epilogue, the rounding points of moe_mxfp4: a = bf16(sum),
+  // y = bf16(relu(bf16(c * tanh(a / c)))^2) with c = act_clamp. 0: none.
+  float act_clamp = 0.f;
 };
 
 struct GemvMx8Config {

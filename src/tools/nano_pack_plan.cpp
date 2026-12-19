@@ -288,8 +288,8 @@ class Planner {
     copy(out + "router_bias", pre + "router_biases", Split::Replicated, "router");
     experts(out, pre, 512, "experts");
     copy(out + "lat_norm", pre + "routed_expert_norm.weight", Split::Replicated, "router");
-    const auto [u0, un] = part(D);
-    kn_bf16(out + "up_proj", {{&src(pre + "routed_expert_up_proj.weight"), u0, un}}, 0, 768, Split::Column, "router");
+    const auto [u0, un] = part(768);
+    kn_bf16(out + "up_proj", {{&src(pre + "routed_expert_up_proj.weight"), 0, D}}, u0, un, Split::Row, "router");
     const auto [h0, hn] = part(4096);
     mx8(out + "sh_w1", {pre + "shared_experts.w1"}, {{h0, hn}}, 0, D, Split::Column, "shared_expert");
     mx8(out + "sh_w2", {pre + "shared_experts.w2"}, {{0, -1}}, h0, hn, Split::Row, "shared_expert");

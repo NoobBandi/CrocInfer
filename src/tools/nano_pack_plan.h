@@ -19,7 +19,8 @@
 //   sparse MQA: query heads (16 -> 8) for wq and wo (by input); the KV head and the indexer are
 //        replicated;
 //   MoE: expert hidden split (w1 rows, w2 input columns), shared expert likewise, latent up_proj by
-//        output rows; router, latent down_proj and norms replicated;
+//        input (K halves of the normed latent, so its partial joins the shared expert's in one
+//        all-reduce); router, latent down_proj and norms replicated;
 //   dense FFN: hidden split; mtp_linear by input (rank 0 the embedding half, rank 1 the hidden half);
 //   lm_head (output) by vocabulary rows; tok_embeddings in the host file.
 #pragma once

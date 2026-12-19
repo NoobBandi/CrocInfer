@@ -22,6 +22,7 @@ struct GemvMx8Params {
   B70_GLOBAL uint16_t* yb;
   const B70_GLOBAL float* add;
   int ldx, ldy, K, N, round;
+  float clamp;
 };
 
 // e4m3 byte pair -> two fp16 bit patterns holding value * 2^-8 (exact, denormals included).
@@ -141,6 +142,11 @@ struct GemvMx8Kernel {
       if (row < p.N) {
         const size_t o2 = static_cast<size_t>(m) * p.ldy + row;
         if (p.add) v += p.add[o2];
+        if (p.clamp > 0.f) {
+          const float a = rbf(v);
+          const float c = sycl::fmax(rbf(p.clamp * sycl::tanh(a / p.clamp)), 0.f);
+          v = rbf(c * c);
+        }
         if (p.yb) p.yb[o2] = float_to_bf16(v);
         else p.yf[o2] = p.round ? rbf(v) : v;
       }
@@ -188,6 +194,7 @@ sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d, const GemvMx8Config& c) {
   kp.yf = d.y_bf16 ? nullptr : G(static_cast<float*>(d.y));
   kp.yb = d.y_bf16 ? G(static_cast<uint16_t*>(d.y)) : nullptr;
   kp.add = G(d.add);
+  kp.clamp = d.act_clamp;
   kp.ldx = d.ldx, kp.ldy = d.ldy, kp.K = d.K, kp.N = d.N, kp.round = d.round_bf16 ? 1 : 0;
   switch (d.M) {
     case 1: return dispatch<1>(q, kp, c);
