@@ -229,6 +229,7 @@ struct Nano::Rank {
   float* part2 = nullptr;      // [8][3072] FFN partial
   float* u = nullptr;          // [8][3072] all-reduced FFN output
   uint16_t* fin = nullptr;     // [8][3072] final hidden of the last step
+  uint16_t* snap_fin = nullptr;  // [3072] the final hidden of the row before the prefix snapshot
   float* logits = nullptr;     // [8][131072]
   void* cand_ws = nullptr;     // lm_candidates workspace
   int32_t* sampled = nullptr;  // [8]
@@ -473,6 +474,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
         k.gdp.state = R->dev<float>(kGdpState);
         k.gdp.conv_state = R->dev<uint16_t>(3 * kGdpC);
         k.gdp.snap_state = R->dev<float>(kGdpState);
+        if (!R->snap_fin) R->snap_fin = R->dev<uint16_t>(D::kD);
         k.gdp.snap_conv = R->dev<uint16_t>(3 * kGdpC);
         k.gdp.state_all = R->dev<float>((D::kMaxM - 1) * kGdpState);
         k.gdp.conv_all = R->dev<uint16_t>((D::kMaxM - 1) * 3 * kGdpC);
@@ -610,6 +612,14 @@ void Nano::reset() {
   }
   pos_ = 0;
   snap_pos_ = -1;
+  mtp_next_ = -1;
+  steps_ = 0;  // a request's seed then gives the same tokens every time
+}
+
+void Nano::mtp_fix(int32_t tok) {
+  if (!mtp_ || pos_ < 1 || mtp_next_ == tok) return;
+  mtp_step(&tok, 1, pos_ - 1, MtpIn::Target, last_rows_ - 1, nullptr);
+  mtp_next_ = tok;
 }
 
 void Nano::save_prefix() {
@@ -621,8 +631,11 @@ void Nano::save_prefix() {
         R->q->memcpy(g.snap_conv, g.conv_state, 3 * kGdpC * 2);
       }
   }
+  if (pos_ > 0)
+    for (auto& R : ranks_) R->q->memcpy(R->snap_fin, R->fin + static_cast<size_t>(last_rows_ - 1) * D::kD, D::kD * 2);
   for (auto& R : ranks_) R->q->wait();
   snap_pos_ = pos_;
+  snap_mtp_next_ = mtp_next_;
 }
 
 bool Nano::restore_prefix() {
@@ -635,8 +648,12 @@ bool Nano::restore_prefix() {
         R->q->memcpy(g.conv_state, g.snap_conv, 3 * kGdpC * 2);
       }
   }
+  if (snap_pos_ > 0)
+    for (auto& R : ranks_) R->q->memcpy(R->fin, R->snap_fin, D::kD * 2);
   for (auto& R : ranks_) R->q->wait();
   pos_ = snap_pos_;
+  last_rows_ = 1;
+  mtp_next_ = snap_mtp_next_;
   return true;
 }
 
@@ -716,6 +733,7 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
   if (n < 1) return;
   if (pos_ + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
   if (mtp_ && next < 0) throw std::runtime_error("Nano: prefill with the MTP layer needs the next token");
+  mtp_fix(tokens[0]);
   for (int c = 0; c < n; c += opt_.prefill_chunk) {
     const int T = std::min(opt_.prefill_chunk, n - c);
     upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + c, T, {ranks_[0]->q, ranks_[1]->q},
@@ -735,7 +753,9 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
     par_->check();
     ar_->check();
     pos_ += T;
+    last_rows_ = T;
   }
+  mtp_next_ = mtp_ ? next : -1;
 }
 
 void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {
@@ -749,6 +769,7 @@ void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams
   pend_ = first;
   // MTP row pos - 1: (first, the last step's final hidden) -> the first draft
   mtp_step(&first, 1, pos_ - 1, MtpIn::Target, last_rows_ - 1, &d1_);
+  mtp_next_ = first;
   m_row_ = 0;
 }
 
@@ -795,6 +816,7 @@ void Nano::spec_cycle(std::vector<int32_t>& out) {
   d1_ = dr[j];
   m_row_ = j;
   pend_ = o[j];
+  mtp_next_ = o[j];
   spec_stats_.cycles++;
   spec_stats_.drafted += k;
   spec_stats_.accepted += j;
@@ -965,6 +987,8 @@ void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits
   LmSampleParams s;
   if (sp) s = *sp;
   else s.temperature = 0.0f;
+  const bool verify_step = ranks_[0]->verify;
+  if (!verify_step) mtp_fix(tokens[0]);  // the MTP row before this step pairs its hidden with tokens[0]
   upload_inputs(tokens, M, pos_, &s);
   last_rows_ = M;
   const uint16_t* hid[2] = {ranks_[0]->fin, ranks_[1]->fin};
@@ -980,7 +1004,10 @@ void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits
               });
     finish(M, out_tokens);
   }
+  if (mtp_ && !verify_step && M > 1)  // MTP rows of this step's rows but the last (its token comes later)
+    mtp_step(tokens + 1, M - 1, pos_, MtpIn::Target, 0, nullptr);
   pos_ += M;
+  if (!verify_step) mtp_next_ = -1;
 }
 
 void Nano::submit_trunk(int M, const LmSampleParams&) {

@@ -5,6 +5,7 @@
 //
 //   b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
 //             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
+//             [--drafts 2]  (NemoChonk Nano: MTP drafts per cycle, 0..3)
 //
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
 // The generate loop drives an Engine (below): reset / prefill / step, plus optional prefix snapshots,
@@ -187,17 +188,24 @@ class Qwen4Engine final : public Engine {
   model::Qwen4& m_;
 };
 
-// NemoChonk Nano: no prefix snapshot, speculation or images yet (model::Nano has an MTP head and the
-// runner will gain both; they plug in through the capabilities above).
+// NemoChonk Nano: prefix snapshot and MTP speculative decoding (no image input).
 class NanoEngine final : public Engine {
  public:
   explicit NanoEngine(model::Nano& m) : m_(m) {}
+  model::Nano::SpecConfig spec_cfg;
   void reset() override { m_.reset(); }
   int position() const override { return m_.position(); }
-  void prefill(const int32_t* tokens, int n, int32_t /*next*/) override { m_.prefill(tokens, n); }
+  void prefill(const int32_t* tokens, int n, int32_t next) override { m_.prefill(tokens, n, next); }
   void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) override {
     m_.step(tokens, M, out, nullptr, &sp);
   }
+  bool has_snapshot() const override { return true; }
+  void save_prefix() override { m_.save_prefix(); }
+  bool restore_prefix() override { return m_.restore_prefix(); }
+  bool has_spec() const override { return true; }
+  void spec_begin(bool on) override { m_.set_mtp(on); }
+  void spec_start(int32_t first, const LmSampleParams& sp) override { m_.spec_start(first, spec_cfg, &sp); }
+  void spec_cycle(std::vector<int32_t>& out) override { m_.spec_cycle(out); }
 
  private:
   model::Nano& m_;
@@ -928,8 +936,9 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   s.defaults.temperature = 1.0f, s.defaults.top_p = 1.0f, s.defaults.top_k = 0, s.defaults.min_p = 0.005f;
   s.spec = arg(argc, argv, "--spec", "1") != "0";
   s.reuse = arg(argc, argv, "--reuse", "1") != "0";
-  if (!eng.has_spec()) std::fprintf(stderr, "speculative decoding: not available for this model yet\n");
-  if (!eng.has_snapshot()) std::fprintf(stderr, "prefix reuse: not available for this model yet\n");
+  eng.spec_cfg.drafts = std::stoi(arg(argc, argv, "--drafts", std::to_string(eng.spec_cfg.drafts)));
+  std::fprintf(stderr, "speculative decoding: %s\n",
+               s.spec ? ("MTP, " + std::to_string(eng.spec_cfg.drafts) + " drafts per cycle").c_str() : "off");
   return run_server(s, host, port);
 }
 

@@ -175,6 +175,9 @@ class Nano {
   NanoCore core_;
   int pos_ = 0;
   int snap_pos_ = -1;
+  int32_t mtp_next_ = -1;            // token paired into MTP row position() - 1 (-1: that row is not written)
+  int32_t snap_mtp_next_ = -1;
+  void mtp_fix(int32_t tok);         // (re)writes MTP row position() - 1 for the token after it
   int mtp_pos0_ = 0;                 // MTP position of row 0 of the running mtp_step
   bool mtp_ = false;
   // speculative state
