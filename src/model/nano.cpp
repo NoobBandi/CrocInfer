@@ -8,6 +8,7 @@
 #include <functional>
 #include <stdexcept>
 
+#include "b70/gdp.h"
 #include "b70/gemv_kn.h"
 #include "b70/gemv_mx8.h"
 #include "b70/gemv_nk.h"
@@ -27,6 +28,10 @@ constexpr int kLatHalf = D::kLatent / 2;
 constexpr int kFfnHidden = 6144;  // dense FFN hidden per rank (the widest MXFP8 activation)
 constexpr int kGdpCore = 768;     // 12 heads x 64 per rank
 constexpr int kMqaCore = 2048;    // 8 heads x 256 per rank
+constexpr int kGdpHeads = 12;     // per rank
+constexpr int kGdpC = 8448;       // conv channels per rank: q 1536 | k 4608 | v 2304
+constexpr int kGdpProj = 9264;    // in_proj columns: conv channels | gate 768 | decay 12 | beta 36
+constexpr size_t kGdpState = static_cast<size_t>(kGdpHeads) * 64 * 128;  // fp32
 // all-reduce sites: 2 per block, then the MTP head's three
 constexpr int kMtpSite = 2 * D::kBlocks;
 
@@ -132,12 +137,15 @@ struct Nano::Rank {
   struct Gdp {
     Kn in_proj, wo;
     const uint16_t *conv = nullptr, *A_log = nullptr, *dt_bias = nullptr, *o_norm = nullptr;
+    float* state = nullptr;          // [12][64][128] fp32
+    uint16_t* conv_state = nullptr;  // [3][8448] bf16
   };
   Gdp load_gdp(const std::string& p) const {
     Gdp g;
     g.in_proj = knw(p + "in_proj"), g.wo = knw(p + "wo");
     g.conv = bf(p + "conv"), g.A_log = bf(p + "A_log"), g.dt_bias = bf(p + "dt_bias"), g.o_norm = bf(p + "o_norm");
     if (g.wo.K != kGdpCore) throw std::runtime_error("Nano: " + p + "wo shape");
+    if (g.in_proj.N != kGdpProj || g.in_proj.K != D::kD) throw std::runtime_error("Nano: " + p + "in_proj shape");
     return g;
   }
 
@@ -166,6 +174,7 @@ struct Nano::Rank {
   uint16_t* x_sc = nullptr;    // [8][3072]
   uint16_t* x_ffn = nullptr;   // [8][3072]
   uint16_t* core = nullptr;    // [8][2048] mixer core output (wo input)
+  uint16_t* proj = nullptr;    // [8][9264] GDP in_proj output
   float* part = nullptr;       // [8 * 3840]: mixer partial [M][3072] then latent partial [M][768]
   float* red = nullptr;        // all-reduce output, same layout
   float* rout = nullptr;       // [8][1280] router logits | latent
@@ -189,9 +198,9 @@ struct Nano::Rank {
   uint32_t* kn_ctr = nullptr;
   size_t kn_scratch_n = 0, kn_ctr_n = 0;
 
-  void gemv_kn(const Kn& k, int M, const uint16_t* x, int ldx, float* out, int ldo) {
+  void gemv_kn(const Kn& k, int M, const uint16_t* x, int ldx, void* out, int ldo, bool out_f32 = true) {
     gemv_kn::Desc d;
-    d.M = M, d.K = k.K, d.N = k.N, d.x = x, d.ldx = ldx, d.w = k.w, d.out = out, d.out_f32 = true, d.ldo = ldo;
+    d.M = M, d.K = k.K, d.N = k.N, d.x = x, d.ldx = ldx, d.w = k.w, d.out = out, d.out_f32 = out_f32, d.ldo = ldo;
     const auto c = gemv_kn::choose(M, k.K, k.N);
     const std::string e = gemv_kn::check(d, c);
     if (!e.empty()) throw std::runtime_error("Nano: gemv_kn " + std::to_string(k.K) + "x" + std::to_string(k.N) + ": " + e);
@@ -215,6 +224,19 @@ struct Nano::Rank {
     nano_rmsnorm(*q, d);
   }
 
+  // GDP core of this rank's 12 heads: in_proj (bf16) -> conv, delta rule, gated norm -> core [M][768].
+  void gdp_core(const Gdp& g, int M, const uint16_t* x) {
+    gemv_kn(g.in_proj, M, x, D::kD, proj, kGdpProj, false);
+    GdpArgs a{};
+    a.qkv = proj, a.ld_qkv = kGdpProj;
+    a.gate = proj + kGdpC, a.ld_gate = kGdpProj;
+    a.a = proj + kGdpC + 768, a.ld_a = kGdpProj;
+    a.bl = proj + kGdpC + 768 + kGdpHeads, a.ld_bl = kGdpProj;
+    a.conv_w = g.conv, a.A_log = g.A_log, a.dt_bias = g.dt_bias, a.o_norm = g.o_norm;
+    a.state = g.state, a.conv_state = g.conv_state;
+    a.y = core, a.ld_y = kGdpCore;
+    gdp_decode(*q, GdpShape{M, kGdpHeads}, a);
+  }
   // Router + latent from x_sc, top-10, this rank's half of the routed experts -> lat_part [M][768].
   void routed(const Moe& m, int M, const uint16_t* xs, float* lat_part, Probes& pr) {
     gemv_kn(m.router, M, xs, D::kD, rout, kRouterN);
@@ -266,7 +288,11 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
       const std::string p = B(b);
       k.attn_read = R->bf(p + "attn_read"), k.attn_write = R->bf(p + "attn_write");
       k.attn_retain = R->bf(p + "attn_retain"), k.attn_norm = R->bf(p + "attn_norm");
-      if (blocks_[b].gdp) k.gdp = R->load_gdp(p);
+      if (blocks_[b].gdp) {
+        k.gdp = R->load_gdp(p);
+        k.gdp.state = R->dev<float>(kGdpState);
+        k.gdp.conv_state = R->dev<uint16_t>(3 * kGdpC);
+      }
       else k.mqa = R->load_mqa(p);
       if (blocks_[b].ffn == '.') continue;
       k.ffn_read = R->bf(p + "ffn_read"), k.ffn_write = R->bf(p + "ffn_write");
@@ -295,6 +321,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->x_sc = R->dev<uint16_t>(M * D::kD);
     R->x_ffn = R->dev<uint16_t>(M * D::kD);
     R->core = R->dev<uint16_t>(M * kMqaCore);
+    R->proj = R->dev<uint16_t>(M * kGdpProj);
     R->part = R->dev<float>(M * kPartW);
     R->red = R->dev<float>(M * kPartW);
     R->rout = R->dev<float>(M * kRouterN);
@@ -315,7 +342,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
     R->moe_ws = static_cast<float*>(static_cast<void*>(R->dev<uint8_t>(moe_mxfp4_workspace_bytes(ms))));
     // gemv_kn scratch: the largest over the shapes used and every M
-    const std::pair<int, int> shapes[] = {{D::kD, kRouterN}, {kLatHalf, D::kD}, {kGdpCore, D::kD}};
+    const std::pair<int, int> shapes[] = {{D::kD, kRouterN}, {kLatHalf, D::kD}, {kGdpCore, D::kD}, {D::kD, kGdpProj}};
     for (int m = 1; m <= M; ++m)
       for (auto [K, N] : shapes) {
         gemv_kn::Desc d;
@@ -330,6 +357,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->q->wait();
     ranks_.push_back(std::move(R));
   }
+  reset();
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -340,7 +368,19 @@ Nano::~Nano() {
   }
 }
 
-void Nano::reset() { pos_ = 0; }
+void Nano::reset() {
+  // recurrent state only: the KV and indexer caches are positional (rows >= the position are
+  // rewritten before they are read)
+  for (auto& R : ranks_) {
+    for (int b = 0; b < D::kBlocks; ++b)
+      if (blocks_[b].gdp) {
+        R->q->memset(R->blk[b].gdp.state, 0, kGdpState * 4);
+        R->q->memset(R->blk[b].gdp.conv_state, 0, 3 * kGdpC * 2);
+      }
+    R->q->wait();
+  }
+  pos_ = 0;
+}
 
 void Nano::run_block(int b, int M) {
   const Block& bk = blocks_[b];
@@ -365,8 +405,10 @@ void Nano::run_block(int b, int M) {
     float* lat_part = R->part + M * D::kD;
     if (bk.ffn == 'E') R->routed(k.moe, M, R->x_sc, lat_part, pr);
     else q.memset(lat_part, 0, static_cast<size_t>(M) * D::kLatent * 4);
-    if (!core_ || !core_(b, r, M, R->x_mix, R->core, q))
-      throw std::runtime_error(std::string("Nano: the ") + (bk.gdp ? "GDP" : "sparse MQA") + " mixer is not wired in yet");
+    if (!core_ || !core_(b, r, M, R->x_mix, R->core, q)) {
+      if (bk.gdp) R->gdp_core(k.gdp, M, R->x_mix);
+      else throw std::runtime_error("Nano: the sparse MQA mixer is not wired in yet");
+    }
     if (bk.gdp) R->gemv_kn(k.gdp.wo, M, R->core, kGdpCore, R->part, D::kD);
     else R->mx8(k.mqa.wo, M, R->core, kMqaCore, R->part, D::kD, false, 0.f, nullptr);
     ar_->run(r, 2 * b, R->part, R->red, nullptr, M * kPartW);

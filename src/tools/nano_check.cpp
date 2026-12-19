@@ -13,7 +13,8 @@
 // (selected experts compared as sets; flips at near-ties are expected, see NANO_ARCH 13.9).
 // --full: the whole prompt through the engine's own mixers in steps of --rows rows (every probe
 // against its prompt row), then N generated tokens teacher-forced one per step: greedy agreement
-// and the logits at the reference's top-20 ids (greedy_top20_*).
+// and the logits at the reference's top-20 ids (greedy_top20_*). With --core-from-dump only the MQA
+// cores come from the dump (GDP runs in the engine) and the decode phase is skipped.
 
 #include <algorithm>
 #include <cmath>
@@ -172,6 +173,7 @@ int main(int argc, char** argv) {
       const auto t20l = oracle::to_float(oracle::load_npy(dump + "/greedy_top20_logits.npy"));
       const int ngen = static_cast<int>(t20l.size() / 20);
       gen = std::min(gen, std::min(ngen - 1, static_cast<int>(seq.size()) - prompt - 1));
+      if (core_dump) gen = 0;  // the dump has MQA cores of the prompt rows only
       std::vector<float> logits(static_cast<size_t>(rows) * NanoDims::kVocab);
       int agree = 0, total = 0;
       double worst_abs = 0;
@@ -196,6 +198,11 @@ int main(int argc, char** argv) {
         const int n = std::min(rows, prompt - c);
         std::vector<int32_t> tok(seq.begin() + c, seq.begin() + c + n);
         probe_row0 = c;
+        if (core_dump) {  // MQA cores of these prompt rows from the dump; GDP runs in the engine
+          cores.clear();
+          for (int b = 0; b < NanoDims::kBlocks; ++b)
+            if (!nano.blocks()[b].gdp) load_core(b, pf + fname(b, "attn.out") + ".npy", c, n, 4096);
+        }
         nano.step(tok.data(), n, next.data(), logits.data());
         if (c + n == prompt) score(logits.data() + static_cast<size_t>(n - 1) * NanoDims::kVocab, 0, next[n - 1]);
       }
