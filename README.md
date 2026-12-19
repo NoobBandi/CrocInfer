@@ -168,11 +168,13 @@ src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce
 src/io/          safetensors and pack readers, pack format
 src/tokenizer/   tiktoken BPE, chat template
 src/server/      b70-serve: HTTP, streamed text, tool-call parser
+src/vision/      image decode and preprocessing for the vision tower (CPU, matches the HF processor)
 src/tools/       b70-pack, b70-run, b70-tokenize
 tests/           kernel and model tests, oracle exporter
 docker/          pinned build image
 docs/            ROADMAP.md (design, measurements), PACK.md (pack format, split rules)
 probes/, sim/, bench/   hardware probes, speculation simulator, baseline notes
+third_party/stb/ stb_image.h v2.30 (public domain / MIT, license text at its end)
 ```
 
 ## Development rules
@@ -183,4 +185,5 @@ probes/, sim/, bench/   hardware probes, speculation simulator, baseline notes
 
 ## License
 
-Apache-2.0: every source file carries `SPDX-License-Identifier: Apache-2.0`.
+Apache-2.0: every source file carries `SPDX-License-Identifier: Apache-2.0`. The vendored
+`third_party/stb/stb_image.h` keeps its own public domain / MIT license.
