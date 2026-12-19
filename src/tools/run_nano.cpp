@@ -355,12 +355,12 @@ int run_nano(int argc, char** argv) {
 
   const int max_new_arg = std::stoi(arg(argc, argv, "--max-new", "1024"));
   if (max_new_arg < 1) throw std::runtime_error("--max-new must be positive");
-  std::printf("sampling: %s; reasoning effort %s%s\n",
-              greedy ? "greedy"
-                     : ("temperature " + std::to_string(sp.temperature) + ", top-p " + std::to_string(sp.top_p) +
-                        ", min-p " + std::to_string(sp.min_p) + ", seed " + std::to_string(sp.seed))
-                           .c_str(),
-              arg(argc, argv, "--reasoning-effort", "high").c_str(), ignore_eos ? "; </s> ignored" : "");
+  char samp[160] = "greedy";
+  if (!greedy)
+    std::snprintf(samp, sizeof samp, "temperature %g, top-p %g, min-p %g, seed %llu", sp.temperature, sp.top_p, sp.min_p,
+                  static_cast<unsigned long long>(sp.seed));
+  std::printf("sampling: %s; reasoning effort %s%s\n", samp, arg(argc, argv, "--reasoning-effort", "high").c_str(),
+              ignore_eos ? "; </s> ignored" : "");
   for (auto& [name, ids] : prompts) {
     const int P = static_cast<int>(ids.size());
     if (P >= opt.capacity) throw std::runtime_error(name + ": the prompt has " + std::to_string(P) + " tokens, --capacity is " +

@@ -60,3 +60,22 @@ These are the prompts `b70-run --spec-bench` has built in.
 `--prefill-bench` times `prefill()` of a prompt of N tokens: the tokens of `prefill.txt` (an English text written for this),
 repeated. For Nano the MTP layer's cache rows are written as well, as `b70-serve` does when it
 speculates; best of two runs. For Qwen4: best of three runs, at the default micro-batch split.
+
+## Reference results
+
+`scripts/bench.sh` on the development machine (two B70s, decode tok/s, 2026-12):
+
+| prompt | Nano plain | Nano 1 / 2 / 3 drafts | Qwen4 plain | Qwen4 max 7 drafts |
+|---|---|---|---|---|
+| en | 103.6 | 147.0 / 151.9 / 149.6 | 129.0 | 166.0 |
+| zh | 103.8 | 131.8 / 135.0 / 122.1 | 129.0 | 151.3 |
+| code | 103.8 | 155.8 / 175.9 / 172.9 | 126.3 | 240.4 |
+
+Prefill tok/s at 1K / 8K / 32K tokens: Nano 3248 / 2845 / 2746 (with the MTP rows), Qwen4
+6118 / 6063 / 5195.
+
+- Nano's greedy output with speculation equals plain decoding for all 256 tokens (the
+  "same as plain" column). Qwen4's verify steps run M > 1 kernels that round differently, so its
+  speculative text leaves the plain one after some tokens; both are valid greedy decodes.
+- The speculative cycles are driven by the host. A busy host CPU (a parallel build, for example)
+  cost Nano up to 5 % in our runs; benchmark on an idle machine.
