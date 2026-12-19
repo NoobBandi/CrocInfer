@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime/cluster.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -19,6 +20,8 @@ using sycl::event;
 
 // ---------------------------------------------------------------------------------------------------
 Cluster::Cluster(int world, bool profiling) {
+  // free_bytes() needs Sysman, which Level Zero reads at initialisation (the first SYCL call)
+  ::setenv("ZES_ENABLE_SYSMAN", "1", 0);
   std::vector<sycl::device> gpus;
   for (auto& p : sycl::platform::get_platforms()) {
     if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) continue;
@@ -61,6 +64,44 @@ std::string device_alloc_error(const char* who, int rank, size_t bytes, bool cap
 }
 
 // ---------------------------------------------------------------------------------------------------
+size_t Cluster::free_bytes(int r) const {
+  try {
+    return dev.at(r).get_info<sycl::ext::intel::info::device::free_memory>();
+  } catch (const std::exception&) {
+    return SIZE_MAX;
+  }
+}
+
+namespace {
+std::string gib(size_t b) {
+  char s[32];
+  std::snprintf(s, sizeof s, "%.1f GiB", b / 1073741824.0);
+  return s;
+}
+}  // namespace
+
+void Cluster::require_free(int r, size_t bytes, const std::string& what) const {
+  constexpr size_t kMargin = size_t(1) << 30;  // the caches and workspaces that follow the weights
+  const size_t f = free_bytes(r);
+  if (f == SIZE_MAX || f >= bytes + kMargin) return;
+  const size_t total = dev.at(r).get_info<sycl::info::device::global_mem_size>();
+  throw std::runtime_error("card " + std::to_string(r) + " has " + gib(f) + " free of " + gib(total) + ", " + what +
+                           " needs " + gib(bytes) + " (+ about 1 GiB): another process holds " + gib(total - f) +
+                           " of it (another server? xpu-smi ps / docker ps), stop it first");
+}
+
+void Cluster::check_resident(const std::string& model) const {
+  constexpr size_t kMin = size_t(128) << 20;
+  for (int r = 0; r < world(); ++r) {
+    const size_t f = free_bytes(r);
+    if (f != SIZE_MAX && f < kMin)
+      throw std::runtime_error(model + ": card " + std::to_string(r) + " has only " + std::to_string(f >> 20) +
+                               " MiB free after loading, so allocations may have spilled to system memory (the xe "
+                               "driver does that instead of failing; decoding then runs several times slower). Use "
+                               "a smaller --capacity or stop other GPU processes");
+  }
+}
+
 Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_(cluster), rank_(rank) {
   pack_ = std::make_unique<io::PackFile>(pack_path);
   const bool host = pack_->rank() == pack::kHostRank;
@@ -73,6 +114,7 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
   const auto& h = pack_->header();
   bytes_ = h.data_bytes;
   if (pack_->tensors().empty()) return;
+  if (!host) cl_.require_free(rank, bytes_, pack_path);
   const auto& t0 = pack_->tensors().front();
   const uint8_t* src = t0.data - t0.offset + h.data_offset;  // start of the data region in the map
 

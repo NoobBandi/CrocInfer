@@ -14,6 +14,7 @@
 #include <array>
 
 #include <cstdint>
+#include <string>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,6 +35,17 @@ struct Cluster {
   // Takes the first `world` Level Zero GPUs (ONEAPI_DEVICE_SELECTOR decides which are visible).
   explicit Cluster(int world = kWorld, bool profiling = false);
   int world() const { return static_cast<int>(dev.size()); }
+
+  // Free device memory of rank r in bytes (Level Zero Sysman, enabled by the constructor), or
+  // SIZE_MAX when the driver does not report it.
+  size_t free_bytes(int r) const;
+  // Throws unless rank r has `bytes` free (+ a margin), naming `what` and what holds the card. The xe
+  // driver does not fail allocations past the card's memory: it spills them to system memory and the
+  // engine then runs several times slower, so this is checked up front.
+  void require_free(int r, size_t bytes, const std::string& what) const;
+  // After a model is loaded: throws if a card has (almost) no memory left, i.e. allocations may have
+  // spilled to system memory.
+  void check_resident(const std::string& model) const;
 };
 
 // The message for a failed device allocation of `bytes` on rank `rank` by `who`: names the size and,

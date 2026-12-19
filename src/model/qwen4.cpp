@@ -566,6 +566,7 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     ranks_.push_back(std::move(R));
   }
   reset();
+  cl_.check_resident("Qwen4");
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

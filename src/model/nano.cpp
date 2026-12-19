@@ -594,6 +594,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     ranks_.push_back(std::move(R));
   }
   reset();
+  cl_.check_resident("NemoChonk Nano");
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
