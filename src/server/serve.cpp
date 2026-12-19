@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -30,6 +32,7 @@
 
 #include "io/json.h"
 #include "model/qwen4.h"
+#include "model/qwen4_vision.h"
 #include "runtime/cluster.h"
 #include "server/http.h"
 #include "server/text_stream.h"
@@ -239,7 +242,7 @@ struct Server {
       encode_image(im, row);
       feats.push_back({im.slot, im.gh * im.gw, row});
     }
-    encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
+    encode_s = feats.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
     eng.set_image_features(feats);
     if (!feats.empty() && body - from < kPrefillMin) throw BadRequest("internal: image rows below the prefill size");
     reused = static_cast<long>(from);
@@ -609,7 +612,8 @@ int main(int argc, char** argv) {
   if (packs.empty() || model_dir.empty()) {
     std::fprintf(stderr,
                  "usage: b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
-                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]\n");
+                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]\n"
+                 "                 [--images 1] [--image-max-pixels 4194304]\n");
     return 2;
   }
   try {
@@ -622,18 +626,45 @@ int main(int argc, char** argv) {
     opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
     model::Qwen4 eng(cl, packs, opt);
     std::fprintf(stderr, "loaded in %.1f s\n", eng.load_seconds());
+    // Vision tower on both cards: each encodes into its own feature buffer (a few ms per image beats
+    // a peer copy of the features). One image at a time, up to --image-max-pixels.
+    const bool images = arg(argc, argv, "--images", "1") != "0";
+    const int64_t max_pixels = std::stoll(arg(argc, argv, "--image-max-pixels", "4194304"));
+    const int max_patches = static_cast<int>(std::min<int64_t>(max_pixels / 256, 4 * opt.image_tokens));
+    std::vector<std::unique_ptr<model::Qwen4Vision>> vis;
+    std::vector<uint16_t*> patch_dev;
+    if (images) {
+      const auto tv = std::chrono::steady_clock::now();
+      for (int r = 0; r < cl.world(); ++r) {
+        vis.push_back(std::make_unique<model::Qwen4Vision>(cl.q[r], model_dir, max_patches));
+        patch_dev.push_back(sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(max_patches) * 1536, cl.q[r]));
+      }
+      std::fprintf(stderr, "vision tower loaded in %.1f s (up to %d patches per image)\n",
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count(), max_patches);
+    }
     Server s{eng, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity};
     s.spec = arg(argc, argv, "--spec", "1") != "0";
     s.reuse = arg(argc, argv, "--reuse", "1") != "0";
     s.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(s.spec_cfg.max_draft)));
     s.image_tokens = opt.image_tokens;
+    if (images)
+      s.encode_image = [&](const Server::Image& im, int row) {
+        const std::vector<std::array<int, 3>> grid{{1, 2 * im.gh, 2 * im.gw}};
+        const std::string why = vis[0]->check(grid);
+        if (!why.empty()) throw BadRequest("image: " + why);
+        std::vector<sycl::event> ev;
+        for (int r = 0; r < cl.world(); ++r) {
+          cl.q[r].memcpy(patch_dev[r], im.patches.data(), im.patches.size() * 2);
+          ev.push_back(vis[r]->encode(cl.q[r], patch_dev[r], grid, eng.image_buffer(r) + static_cast<size_t>(row) * 2048));
+        }
+        for (auto& e : ev) e.wait();
+      };
     {
       std::ifstream f(model_dir + "/preprocessor_config.json");
       std::stringstream ss;
       ss << f.rdbuf();
       if (f) s.pre = vision::config_from_json(json::parse(ss.str()));
-      const int64_t cap = std::stoll(arg(argc, argv, "--image-max-pixels", "0"));
-      if (cap > 0) s.pre.max_pixels = std::min<int64_t>(s.pre.max_pixels, cap);
+      s.pre.max_pixels = std::min<int64_t>(s.pre.max_pixels, static_cast<int64_t>(max_patches) * 256);
     }
     http::Server http(host, port, [&](const http::Request& rq, http::Response& rs) { s.handle(rq, rs); });
     g_server = &http;
@@ -643,6 +674,7 @@ int main(int argc, char** argv) {
     http.run();
     std::fprintf(stderr, "stopping\n");
     std::lock_guard<std::mutex> lk(s.mu);  // let a running generation end
+    for (int r = 0; r < static_cast<int>(patch_dev.size()); ++r) sycl::free(patch_dev[r], cl.q[r]);
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

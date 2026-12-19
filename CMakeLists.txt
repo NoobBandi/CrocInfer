@@ -72,12 +72,12 @@ target_link_libraries(b70_tokenizer PUBLIC b70_io)
 
 # Image preprocessing for the vision tower (decode, smart_resize, antialiased bicubic, patchify): CPU only.
 # Precise FP so the resize weights and the normalization round exactly as torch does.
-add_library(b70_vision STATIC src/vision/image_preprocess.cpp src/vision/stb_image_impl.cpp)
-target_include_directories(b70_vision PUBLIC src PRIVATE third_party)
-target_link_libraries(b70_vision PUBLIC b70_io)
-target_compile_options(b70_vision PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
+add_library(b70_imageprep STATIC src/vision/image_preprocess.cpp src/vision/stb_image_impl.cpp)
+target_include_directories(b70_imageprep PUBLIC src PRIVATE third_party)
+target_link_libraries(b70_imageprep PUBLIC b70_io)
+target_compile_options(b70_imageprep PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 add_executable(test_image_preprocess tests/test_image_preprocess.cpp)
-target_link_libraries(test_image_preprocess b70_vision)
+target_link_libraries(test_image_preprocess b70_imageprep)
 target_compile_options(test_image_preprocess PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 add_executable(b70-tokenize src/tools/tokenize.cpp)
@@ -132,7 +132,7 @@ add_library(b70_server STATIC src/server/http.cpp src/server/text_stream.cpp src
 target_include_directories(b70_server PUBLIC src)
 target_link_libraries(b70_server PUBLIC b70_tokenizer b70_io)
 add_executable(b70-serve src/server/serve.cpp)
-target_link_libraries(b70-serve b70_model b70_server b70_tokenizer b70_vision)
+target_link_libraries(b70-serve b70_model b70_server b70_tokenizer b70_imageprep b70_vision)
 add_executable(test_tool_parser tests/test_tool_parser.cpp)
 target_link_libraries(test_tool_parser b70_server)
 add_executable(probe_graph2 tests/probe_graph2.cpp)

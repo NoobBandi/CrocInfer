@@ -28,7 +28,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 WORK_REL = "build/tokcheck"
-ORACLE_IMAGE = os.environ.get("TOKCHECK_IMAGE", "qwen4-vllm-xpu:dev")
+ORACLE_IMAGE = os.environ.get("TOKCHECK_IMAGE", "qwen4-vllm-xpu:dflash2-20261204")
 
 # ---------------------------------------------------------------------------------------------------
 # corpus
@@ -252,6 +252,16 @@ CHATS = [
      {"role": "user", "content": "Thanks"},
      {"role": "assistant", "content": "You're welcome!", "reasoning_content": "polite reply"}],
 ]
+IMG = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+IMG_CHATS = [  # image parts render as <|vision_start|><|image_pad|><|vision_end|> in place
+    [{"role": "user", "content": [IMG, {"type": "text", "text": "What is this?"}]}],
+    [{"role": "user", "content": [{"type": "text", "text": "  Compare  "}, IMG, {"type": "text", "text": " and "},
+                                  {"type": "image", "image": "data:image/png;base64,AAAA"}, {"type": "text", "text": "\n"}]}],
+    [{"role": "user", "content": [{"type": "text", "text": "Look:\n"}, IMG]},
+     {"role": "assistant", "content": "A cat."}, {"role": "user", "content": [IMG, IMG]}],
+    [{"role": "system", "content": [IMG, {"type": "text", "text": "Reference image above."}]},
+     {"role": "user", "content": "Describe it."}],
+]
 WEATHER = {"type": "function", "function": {
     "name": "get_weather", "description": "Current weather for a city. 天氣查詢",
     "parameters": {"type": "object", "properties": {
@@ -317,7 +327,7 @@ OPTIONS = [
 
 
 def chat_cases():
-    return ([{"messages": m, "options": o} for m in CHATS for o in OPTIONS] +
+    return ([{"messages": m, "options": o} for m in CHATS + IMG_CHATS for o in OPTIONS] +
             [{"messages": m, "options": dict(o, tools=t)} for m, t in TOOL_CHATS for o in TOOL_OPTIONS])
 
 

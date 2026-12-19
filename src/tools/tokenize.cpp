@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
           streamed += sd.finish();
           out = "{\"text\":" + json::quote(t.decode(ids)) + ",\"stream\":" + json::quote(streamed) + "}";
         } else if (mode == "chat") {
-          auto msgs = tok::messages_from_json(v.at("messages"));
+          std::vector<std::string> images;
+          auto msgs = tok::messages_from_json(v.at("messages"), &images);
           auto opt = options_from_json(v.find("options"));
           out = "{\"text\":" + json::quote(tok::render_chat_string(msgs, opt)) +
                 ",\"ids\":" + ids_json(tok::render_chat_tokens(t, msgs, opt)) + "}";
