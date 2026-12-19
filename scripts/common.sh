@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared by scripts/run.sh, scripts/serve.sh and scripts/pack.sh (sourced, not run).
+
+# docker/build-image.sh tags every default build with this stable tag (and a dated one).
+B70_DEFAULT_IMAGE="b70-engine-dev:2026.1-26.35"
+IMAGE="${B70_IMAGE:-$B70_DEFAULT_IMAGE}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+die() {
+  echo "$(basename "$0"): $*" >&2
+  exit 1
+}
+
+# Fails with build instructions instead of docker's pull error when the image is not present.
+require_image() {
+  command -v docker >/dev/null 2>&1 || die "docker not found; the build and the binaries run inside a Docker image"
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    {
+      echo "$(basename "$0"): docker image $IMAGE not found."
+      if [[ -z "${B70_IMAGE:-}" ]]; then
+        echo "  Build it once with docker/build-image.sh (tags $B70_DEFAULT_IMAGE),"
+        echo "  or point B70_IMAGE at another tag of it (docker image ls b70-engine-dev)."
+      else
+        echo "  B70_IMAGE=$B70_IMAGE: build or pull that tag, or unset B70_IMAGE to use $B70_DEFAULT_IMAGE"
+        echo "  (docker/build-image.sh)."
+      fi
+    } >&2
+    exit 1
+  fi
+}
+
+# docker run options that give the container the GPUs: the DRI nodes, their groups (render and card
+# nodes may have different owners), and an unlimited memlock limit for the host pack.
+# CARDS selects the visible cards as Level Zero indices (default given as $1).
+gpu_docker_args() {
+  local cards="${CARDS:-$1}" gids="" f g
+  [[ -d /dev/dri ]] || die "/dev/dri not found: no GPU driver loaded (the Intel xe kernel driver is needed)"
+  for f in /dev/dri/renderD* /dev/dri/card*; do
+    [[ -e "$f" ]] || continue
+    g="$(stat -c %g "$f")"
+    [[ " $gids " == *" $g "* ]] || gids="$gids $g"
+  done
+  [[ -n "$gids" ]] || die "no /dev/dri/renderD* or card* nodes found"
+  GPU_ARGS=(--device /dev/dri -v /dev/dri/by-path:/dev/dri/by-path:ro
+            -e "ONEAPI_DEVICE_SELECTOR=level_zero:$cards" -e SYCL_CACHE_PERSISTENT=0
+            --ulimit memlock=-1:-1)
+  for g in $gids; do GPU_ARGS+=(--group-add "$g"); done
+}
+
+# Finds binary $2 in DIR $1, either a build directory (DIR/NAME) or an install prefix (DIR/bin/NAME).
+# Sets BIN_IN_CONTAINER to its path when DIR is mounted at /engine.
+find_binary() {
+  local dir="$1" name="$2"
+  [[ -d "$dir" ]] || die "$dir: no such directory (build first, see --help)"
+  if [[ -x "$dir/bin/$name" ]]; then
+    BIN_IN_CONTAINER="/engine/bin/$name"
+  elif [[ -x "$dir/$name" ]]; then
+    BIN_IN_CONTAINER="/engine/$name"
+  else
+    die "no $name in $dir or $dir/bin. Build it first:
+  scripts/run.sh \"cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j\""
+  fi
+}
+
+abspath() {
+  [[ -d "$1" ]] || die "$1: no such directory"
+  (cd "$1" && pwd)
+}

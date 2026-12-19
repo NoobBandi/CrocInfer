@@ -6,8 +6,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 
 #include "io/crc32c.h"
@@ -141,6 +143,29 @@ const PackTensor& PackFile::get(std::string_view name, pack::Layout layout, DTyp
 
 bool PackFile::verify(const PackTensor& t, int threads) const {
   return crc32c_parallel(t.data, t.nbytes, threads) == t.crc32c;
+}
+
+void require_pack_set(const std::string& dir, const std::string& stem) {
+  namespace fs = std::filesystem;
+  const std::string expected = stem + ".{rank0,rank1,host}.b70pack";
+  const std::string make = "; make them with b70-pack --model CKPT_DIR --out " + dir + " (scripts/pack.sh)";
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec))
+    throw std::runtime_error("pack directory " + dir + " not found (expected " + expected + " in it)" + make);
+  std::string missing;
+  for (const char* part : {"rank0", "rank1", "host"}) {
+    const std::string f = stem + "." + part + ".b70pack";
+    if (!fs::is_regular_file(fs::path(dir) / f, ec)) missing += (missing.empty() ? "" : ", ") + f;
+  }
+  if (missing.empty()) return;
+  std::vector<std::string> found;
+  for (const auto& e : fs::directory_iterator(dir, ec))
+    if (e.path().extension() == ".b70pack") found.push_back(e.path().filename().string());
+  std::sort(found.begin(), found.end());
+  std::string have;
+  for (const auto& f : found) have += (have.empty() ? "" : ", ") + f;
+  throw std::runtime_error("packs: " + dir + " lacks " + missing + " (expected " + expected + "; found " +
+                           (have.empty() ? std::string("no .b70pack files") : have) + ")" + make);
 }
 
 std::vector<std::string> PackFile::verify_all(int threads) const {

@@ -36,6 +36,10 @@ struct Cluster {
   int world() const { return static_cast<int>(dev.size()); }
 };
 
+// The message for a failed device allocation of `bytes` on rank `rank` by `who`: names the size and,
+// for buffers that grow with the context (KV caches, scratch), suggests a smaller --capacity.
+std::string device_alloc_error(const char* who, int rank, size_t bytes, bool capacity_hint = true);
+
 // A tensor resident in device (or host) USM, with the pack metadata that describes it.
 struct Tensor {
   const io::PackTensor* meta = nullptr;

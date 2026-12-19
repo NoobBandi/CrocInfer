@@ -1,0 +1,2 @@
+{"normal":"Let me check.","calls":[["get_weather","{\"city\": \"Taipei\", \"days\": 3}"]],"stream_normal":"Let me check.","stream_calls":[["get_weather","{\"city\": \"Taipei\", \"days\": 3}"]]}
+{"normal":"Just text, no calls.","calls":[],"stream_normal":"Just text, no calls.","stream_calls":[]}

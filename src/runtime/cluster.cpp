@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 namespace b70::rt {
 
@@ -24,14 +25,39 @@ Cluster::Cluster(int world, bool profiling) {
     for (auto& d : p.get_devices(sycl::info::device_type::gpu)) gpus.push_back(d);
   }
   if (static_cast<int>(gpus.size()) < world)
-    throw std::runtime_error("Cluster: need " + std::to_string(world) + " Level Zero GPUs, found " +
-                             std::to_string(gpus.size()));
+    throw std::runtime_error(
+        "found " + std::to_string(gpus.size()) + " Level Zero GPU(s), need " + std::to_string(world) +
+        (world == 2 ? ": the models run on two Arc Pro B70 cards" : "") +
+        ". Select them with CARDS=0,1 (scripts/*.sh) or ONEAPI_DEVICE_SELECTOR=level_zero:0,1, and give a "
+        "container /dev/dri (sycl-ls lists what is visible)");
   dev.assign(gpus.begin(), gpus.begin() + world);
+  // Every kernel is compiled ahead of time for Battlemage G31 (-device bmg-g31) only.
+  namespace syclex = sycl::ext::oneapi::experimental;
+  for (size_t i = 0; i < dev.size(); ++i) {
+    bool g31 = false;
+    try {
+      g31 = dev[i].get_info<syclex::info::device::architecture>() == syclex::architecture::intel_gpu_bmg_g31;
+    } catch (const sycl::exception&) {
+    }
+    if (!g31)
+      std::fprintf(stderr,
+                   "warning: GPU %zu (%s) is not an Arc Pro B70 (bmg-g31); the kernels are compiled for bmg-g31 "
+                   "only and will likely fail to load on it\n",
+                   i, dev[i].get_info<sycl::info::device::name>().c_str());
+  }
   ctx = sycl::context(dev);
   sycl::property_list in_order = {sycl::property::queue::in_order()};
   sycl::property_list in_order_prof = {sycl::property::queue::in_order(),
                                        sycl::property::queue::enable_profiling()};
   for (auto& d : dev) q.emplace_back(ctx, d, profiling ? in_order_prof : in_order);
+}
+
+std::string device_alloc_error(const char* who, int rank, size_t bytes, bool capacity_hint) {
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%.2f GiB", bytes / double(1ull << 30));
+  return std::string(who) + ": device allocation of " + buf + " on card " + std::to_string(rank) +
+         " failed: out of device memory (is another process using the card?)" +
+         (capacity_hint ? "; a smaller --capacity needs less" : "");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -76,11 +102,18 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
     }
     // Lock it in RAM: under memory pressure the kernel would otherwise drop these page-cache pages and
     // the per-step host gather would wait on the disk (steps of 10-30 ms seen with 80 GB of churn).
-    if (::mlock(reinterpret_cast<void*>(a0), len) != 0)
+    if (::mlock(reinterpret_cast<void*>(a0), len) != 0) {
+      const int err = errno;
+      struct rlimit lim {};
+      std::string limit = "?";
+      if (::getrlimit(RLIMIT_MEMLOCK, &lim) == 0)
+        limit = lim.rlim_cur == RLIM_INFINITY ? "unlimited" : std::to_string(lim.rlim_cur >> 10) + " KiB";
       std::fprintf(stderr,
-                   "warning: host pack (%.1f GB) not locked in RAM (%s); decode steps can wait on the disk under "
-                   "memory pressure. Raise RLIMIT_MEMLOCK (docker: --ulimit memlock=-1:-1).\n",
-                   len / 1e9, std::strerror(errno));
+                   "warning: host pack (%.1f GB) not locked in RAM (%s; memlock limit %s); decode steps can wait on "
+                   "the disk under memory pressure. Raise the limit: docker run --ulimit memlock=-1:-1, or ulimit -l "
+                   "unlimited.\n",
+                   len / 1e9, std::strerror(err), limit.c_str());
+    }
   } else {
     auto& q = cl_.q[rank];
     // Segments: [begin, end) data-region offsets, tensors in file order never split.
@@ -98,7 +131,8 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
     }
     for (const auto& sg : segs) {
       void* p = sycl::malloc_device(sg.end - sg.begin, cl_.dev[rank], cl_.ctx);
-      if (!p) throw std::runtime_error("Weights: malloc_device failed for " + std::to_string(sg.end - sg.begin));
+      if (!p)
+        throw std::runtime_error(device_alloc_error("Weights", rank, sg.end - sg.begin, false) + " while loading " + pack_path);
       segments_.push_back(p);
     }
     // Double-buffered staging through pinned host memory: the CPU copies chunk i+1 out of the mapping
