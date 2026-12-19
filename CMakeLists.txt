@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.26)
 project(b70_engine LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -161,3 +162,9 @@ target_link_libraries(test_mistral_parser b70_server)
 add_executable(probe_graph2 tests/probe_graph2.cpp)
 target_include_directories(probe_graph2 PRIVATE src)
 target_link_libraries(probe_graph2 b70_rt)
+
+# ---- tests (CTest labels cpu / gpu / gpu2 / slow / needs-ref) and the B70_CPU_ONLY build ----------------
+include(cmake/tests.cmake)
+# Ninja: the icpx -fsycl link reports its temporary device objects (/tmp/icpx-*) as link inputs, so the
+# linker's dependency file would make every SYCL executable relink on every build.
+set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
