@@ -8,6 +8,37 @@
 
 #include <stdexcept>
 
+// ---- device builtins of the XMX path (IGC 2D block loads, SPV_INTEL_subgroup_matrix_multiply_accumulate)
+#ifdef __SYCL_DEVICE_ONLY__
+typedef int mx8_int2 __attribute__((ext_vector_type(2)));
+typedef int mx8_int8 __attribute__((ext_vector_type(8)));
+typedef uint32_t mx8_uint8 __attribute__((ext_vector_type(8)));
+typedef uint16_t mx8_us2 __attribute__((ext_vector_type(2)));
+typedef uint16_t mx8_us4 __attribute__((ext_vector_type(4)));
+typedef uint16_t mx8_us8 __attribute__((ext_vector_type(8)));
+typedef short mx8_s2 __attribute__((ext_vector_type(2)));
+typedef short mx8_s4 __attribute__((ext_vector_type(4)));
+typedef short mx8_s8 __attribute__((ext_vector_type(8)));
+typedef float mx8_f2 __attribute__((ext_vector_type(2)));
+typedef float mx8_f4 __attribute__((ext_vector_type(4)));
+typedef float mx8_f8 __attribute__((ext_vector_type(8)));
+// 2D block loads (base, width - 1 and pitch - 1 in bytes, height - 1, {x, y} in elements).
+// Transposed 32-bit block of 16 rows x 8 dwords: lane l gets row y + l, dwords x .. x + 7.
+extern "C" SYCL_EXTERNAL mx8_uint8 __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(intptr_t, int, int, int,
+                                                                                           mx8_int2);
+// 16-bit block of R rows x 16 columns: lane l gets column x + l of rows y .. y + R - 1 (zero past the height).
+extern "C" SYCL_EXTERNAL uint16_t __builtin_IB_subgroup_block_read_flat_u16_m1k16v1(intptr_t, int, int, int, mx8_int2);
+extern "C" SYCL_EXTERNAL mx8_us2 __builtin_IB_subgroup_block_read_flat_u16_m2k16v1(intptr_t, int, int, int, mx8_int2);
+extern "C" SYCL_EXTERNAL mx8_us4 __builtin_IB_subgroup_block_read_flat_u16_m4k16v1(intptr_t, int, int, int, mx8_int2);
+extern "C" SYCL_EXTERNAL mx8_us8 __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(intptr_t, int, int, int, mx8_int2);
+// DPAS 8 x M x 16 (bf16 x bf16 -> fp32): A lane l = column k = l of the M rows, B lane l = the 8 k
+// pairs of column n = l (VNNI), C / D lane l = column n = l of the M rows.
+SYCL_EXTERNAL float __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, short, mx8_int8, float, int32_t);
+SYCL_EXTERNAL mx8_f2 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, mx8_s2, mx8_int8, mx8_f2, int32_t);
+SYCL_EXTERNAL mx8_f4 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, mx8_s4, mx8_int8, mx8_f4, int32_t);
+SYCL_EXTERNAL mx8_f8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, mx8_s8, mx8_int8, mx8_f8, int32_t);
+#endif
+
 namespace b70 {
 namespace {
 
@@ -176,6 +207,209 @@ sycl::event dispatch(sycl::queue& q, const GemvMx8Params& kp, const GemvMx8Confi
   return launch<M, 1, 4>(q, kp);
 }
 
+
+// ---- XMX path ---------------------------------------------------------------------------------
+// A sub-group owns NB blocks of 16 rows of W (n0 .. n0 + 16 NB) and the K range [kbeg, kbeg + K / sgs),
+// walked in steps of KT inputs. Per step it issues every load first: per 16-row block and 32 inputs
+// one transposed 2D load of W viewed as dwords [N][K / 4] (lane l: row n0 + l, 8 dwords = 32 e4m3 =
+// one scale block), the row's KT / 32 scale bytes, and the x rows as DPAS A operands (16-bit 2D
+// loads of MP rows; rows >= M read as zero). Decode, exact: the fp16 with bits
+// (c & 0x80) << 8 | (c & 0x7F) << 7 is c * 2^-8, the top half of its fp32 the bf16 (e4m3 has 3
+// mantissa bits). The k pairs of a lane form the VNNI B operand of DPAS 8 x MP x 16; a block's 32
+// products sum in fp32 and add to the accumulator times 2^(S - 127 + 8) (exact, a power of two:
+// the products are those of the SIMT path, only the fp32 summation order differs). The sgs
+// sub-groups of a work-group sum through SLM in sub-group order, then the SIMT path's epilogue.
+struct Mx8XmxParams {
+  const B70_GLOBAL uint8_t* w;
+  const B70_GLOBAL uint8_t* s;
+  const B70_GLOBAL uint16_t* x;
+  B70_GLOBAL float* yf;
+  B70_GLOBAL uint16_t* yb;
+  const B70_GLOBAL float* add;
+  int ldx, ldy, K, N, M, round, sgs;
+  float clamp;
+};
+
+template <int MP>
+struct Mx8Vec;
+#ifdef __SYCL_DEVICE_ONLY__
+template <>
+struct Mx8Vec<1> {
+  using f = float;
+  using a = short;
+  static a ldx(intptr_t b, int w, int h, int pt, mx8_int2 c) {
+    return static_cast<short>(__builtin_IB_subgroup_block_read_flat_u16_m1k16v1(b, w, h, pt, c));
+  }
+};
+template <>
+struct Mx8Vec<2> {
+  using f = mx8_f2;
+  using a = mx8_s2;
+  static a ldx(intptr_t b, int w, int h, int pt, mx8_int2 c) {
+    return __builtin_bit_cast(a, __builtin_IB_subgroup_block_read_flat_u16_m2k16v1(b, w, h, pt, c));
+  }
+};
+template <>
+struct Mx8Vec<4> {
+  using f = mx8_f4;
+  using a = mx8_s4;
+  static a ldx(intptr_t b, int w, int h, int pt, mx8_int2 c) {
+    return __builtin_bit_cast(a, __builtin_IB_subgroup_block_read_flat_u16_m4k16v1(b, w, h, pt, c));
+  }
+};
+template <>
+struct Mx8Vec<8> {
+  using f = mx8_f8;
+  using a = mx8_s8;
+  static a ldx(intptr_t b, int w, int h, int pt, mx8_int2 c) {
+    return __builtin_bit_cast(a, __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(b, w, h, pt, c));
+  }
+};
+#endif
+
+// Four e4m3 (dword d, bytes b0 .. b3) -> the bf16 pairs (b0, b1) and (b2, b3), unscaled times 2^-8.
+// Two bytes per 32-bit op: t = byte << 7 puts e4m3's exponent and mantissa where fp16 has them and
+// its sign at bit 14; t + (t & bit 14) moves the sign to bit 15. The fp16 is c * 2^-8 exactly
+// (subnormals included: fp16 conversion normalises them), its fp32 top half the bf16 (exact).
+inline void mx8_dec4(uint32_t d, uint32_t& lo, uint32_t& hi) {
+  uint32_t te = (d << 7) & 0x7F807F80u, to = (d >> 1) & 0x7F807F80u;  // (b0 | b2 << 16), (b1 | b3 << 16)
+  te += te & 0x40004000u;
+  to += to & 0x40004000u;
+  const auto he = sycl::bit_cast<sycl::vec<sycl::half, 2>>(te), ho = sycl::bit_cast<sycl::vec<sycl::half, 2>>(to);
+  const uint32_t f0 = sycl::bit_cast<uint32_t>(static_cast<float>(he[0])), f2 = sycl::bit_cast<uint32_t>(static_cast<float>(he[1]));
+  const uint32_t f1 = sycl::bit_cast<uint32_t>(static_cast<float>(ho[0])), f3 = sycl::bit_cast<uint32_t>(static_cast<float>(ho[1]));
+  lo = (f0 >> 16) | (f1 & 0xFFFF0000u);
+  hi = (f2 >> 16) | (f3 & 0xFFFF0000u);
+}
+
+// 256 registers when a step's loads (W dwords, x operands) and accumulators need more than ~72
+constexpr int mx8_xmx_grf(int MP, int NB, int KT) { return NB * KT / 4 + MP * KT / 32 + NB * MP > 72 ? 256 : 128; }
+
+template <int MP, int NB, int KT>
+struct Mx8XmxKernel {
+  Mx8XmxParams p;
+  sycl::local_accessor<float, 1> red;  // [sgs][NB][MP][16]
+  static constexpr int NC = 16 * NB, NL = KT / 32, OUT = NB * MP * 16;
+
+  auto get(syclex::properties_tag) const {
+    return syclex::properties{syclex::sub_group_size<16>,
+                              sycl::ext::intel::experimental::grf_size<mx8_xmx_grf(MP, NB, KT)>};
+  }
+
+  void epilogue(int n0, int o, float v) const {
+    const int b = o / (MP * 16), m = (o / 16) % MP, n = n0 + 16 * b + o % 16;
+    if (m >= p.M || n >= p.N) return;
+    const size_t o2 = static_cast<size_t>(m) * p.ldy + n;
+    if (p.add) v += p.add[o2];
+    if (p.clamp > 0.f) {
+      const float a = rbf(v);
+      const float c = sycl::fmax(rbf(p.clamp * sycl::tanh(a / p.clamp)), 0.f);
+      v = rbf(c * c);
+    }
+    if (p.yb) p.yb[o2] = float_to_bf16(v);
+    else p.yf[o2] = p.round ? rbf(v) : v;
+  }
+
+  void operator()(sycl::nd_item<1> it) const {
+#ifdef __SYCL_DEVICE_ONLY__
+    using V = Mx8Vec<MP>;
+    const auto sg = it.get_sub_group();
+    const int ln = static_cast<int>(sg.get_local_linear_id()), sgi = static_cast<int>(sg.get_group_linear_id());
+    const int n0 = static_cast<int>(it.get_group(0)) * NC;
+    const int kr = p.K / p.sgs, kbeg = sgi * kr, kend = kbeg + kr;
+    const intptr_t wb = reinterpret_cast<intptr_t>(p.w), xb = reinterpret_cast<intptr_t>(p.x);
+    const B70_GLOBAL uint8_t* srow[NB];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) srow[b] = p.s + static_cast<size_t>(sycl::min(n0 + 16 * b + ln, p.N - 1)) * (p.K / 32);
+    typename V::f acc[NB];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) acc[b] = 0.f;
+    for (int k0 = kbeg; k0 < kend; k0 += KT) {
+      mx8_uint8 raw[NL][NB];
+      uint32_t sraw[NB];  // the step's scale bytes (block l in byte l)
+      typename V::a xa[2 * NL];
+#pragma unroll
+      for (int l = 0; l < NL; ++l)
+#pragma unroll
+        for (int b = 0; b < NB; ++b)
+          raw[l][b] = __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(wb, p.K - 1, p.N - 1, p.K - 1,
+                                                                             mx8_int2{(k0 + 32 * l) >> 2, n0 + 16 * b});
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        if constexpr (NL == 4) sraw[b] = *reinterpret_cast<const B70_GLOBAL uint32_t*>(srow[b] + (k0 >> 5));
+        else if constexpr (NL == 2) sraw[b] = *reinterpret_cast<const B70_GLOBAL uint16_t*>(srow[b] + (k0 >> 5));
+        else sraw[b] = srow[b][k0 >> 5];
+      }
+#pragma unroll
+      for (int i = 0; i < 2 * NL; ++i) xa[i] = V::ldx(xb, 2 * p.K - 1, p.M - 1, 2 * p.ldx - 1, mx8_int2{k0 + 16 * i, 0});
+#pragma unroll
+      for (int l = 0; l < NL; ++l)
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+          // the block's 32 products in DPAS (unscaled weights), then acc += part * 2^(S - 127 + 8)
+          typename V::f part = 0.f;
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            mx8_int8 B;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              uint32_t lo, hi;
+              mx8_dec4(raw[l][b][4 * h + j], lo, hi);
+              B[2 * j] = static_cast<int>(lo);
+              B[2 * j + 1] = static_cast<int>(hi);
+            }
+            part = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, xa[2 * l + h], B, part, 0x3000);
+          }
+          acc[b] += part * e8m0_x256((sraw[b] >> (8 * l)) & 0xFFu);
+        }
+    }
+    auto accm = [&](int b, int m) -> float {
+      if constexpr (MP == 1) return acc[b];
+      else return acc[b][m];
+    };
+    if (p.sgs == 1) {
+#pragma unroll
+      for (int b = 0; b < NB; ++b)
+#pragma unroll
+        for (int m = 0; m < MP; ++m) epilogue(n0, (b * MP + m) * 16 + ln, accm(b, m));
+      return;
+    }
+    B70_LOCAL float* sm = (B70_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
+#pragma unroll
+    for (int b = 0; b < NB; ++b)
+#pragma unroll
+      for (int m = 0; m < MP; ++m) sm[sgi * OUT + (b * MP + m) * 16 + ln] = accm(b, m);
+    slm_barrier(it);
+    for (int o = static_cast<int>(it.get_local_id(0)); o < OUT; o += p.sgs * 16) {
+      float v = 0.f;
+      for (int q = 0; q < p.sgs; ++q) v += sm[q * OUT + o];
+      epilogue(n0, o, v);
+    }
+#endif
+  }
+};
+
+template <int MP, int NB, int KT>
+sycl::event launch_xmx(sycl::queue& q, const Mx8XmxParams& kp) {
+  const int nwg = (kp.N + 16 * NB - 1) / (16 * NB);
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(kp.sgs > 1 ? kp.sgs * NB * MP * 16 : 1), cg);
+    cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nwg) * kp.sgs * 16, kp.sgs * 16), Mx8XmxKernel<MP, NB, KT>{kp, red});
+  });
+}
+
+template <int MP>
+sycl::event dispatch_xmx(sycl::queue& q, const Mx8XmxParams& kp, const GemvMx8Config& c) {
+  if (c.nb == 2) {
+    if (c.kt == 32) return launch_xmx<MP, 2, 32>(q, kp);
+    if (c.kt == 64) return launch_xmx<MP, 2, 64>(q, kp);
+    return launch_xmx<MP, 2, 128>(q, kp);
+  }
+  if (c.kt == 32) return launch_xmx<MP, 1, 32>(q, kp);
+  if (c.kt == 64) return launch_xmx<MP, 1, 64>(q, kp);
+  return launch_xmx<MP, 1, 128>(q, kp);
+}
+
 // mx8_to_kn_bf16: a work-group of 256 lanes transposes a 64 (n) x 64 (k) tile through SLM: lane l
 // reads 16 bytes (k chunk l % 4) of row n0 + l / 4 and writes 16 output columns (n chunk l % 4) of
 // row k0 + l / 4.
@@ -278,12 +512,40 @@ sycl::event kn_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int ldi, int K, i
   return q.parallel_for(sycl::range<2>(K / 32, N), KnToMx8Kernel{kp});
 }
 
+namespace {
+bool xmx_cfg_ok(const GemvMx8& d, const GemvMx8Config& c) {
+  const auto al = [](const void* ptr, uintptr_t a) { return reinterpret_cast<uintptr_t>(ptr) % a == 0; };
+  return (c.nb == 1 || c.nb == 2) && (c.kt == 32 || c.kt == 64 || c.kt == 128) && c.sgs >= 1 && c.sgs <= 32 &&
+         d.K >= 64 && d.K % (c.kt * c.sgs) == 0 && d.ldx >= d.K && d.ldx % 8 == 0 && al(d.w, 64) && al(d.x, 64) &&
+         al(d.s, 4) && d.N >= 1;
+}
+}  // namespace
+
 GemvMx8Config gemv_mx8_choose(const GemvMx8& d) {
+  if (d.M >= 2) {
+    // XMX, 16 rows x 128 inputs per sub-group step (nb = 2 never won); split K over the sub-groups
+    // of a work-group until ~640 sub-groups are in flight: longer K walks per sub-group beat more
+    // parallelism (tuned on N 512 .. 9216, K 2048 .. 6144; within ~3% of the best of a sweep).
+    GemvMx8Config c;
+    c.xmx = true;
+    c.nb = 1;
+    c.kt = d.K % 128 == 0 ? 128 : d.K % 64 == 0 ? 64 : 32;
+    c.sgs = 1;
+    const long nwg = (d.N + 15) / 16;
+    for (int t = 1; t <= 32; ++t) {
+      if (d.K % (c.kt * t)) continue;
+      c.sgs = t;
+      if (nwg * t >= 640) break;
+    }
+    if (xmx_cfg_ok(d, c)) return c;
+  }
+  // M = 1: the SIMT kernel is at bandwidth (the XMX path is slower there)
   if (d.K % 512 == 0 && static_cast<long>(d.N) * d.K < (8l << 20)) return {2, 2};
   return {2, 1};
 }
 
 bool gemv_mx8_supported(const GemvMx8& d, const GemvMx8Config& c) {
+  if (c.xmx) return d.M >= 1 && d.M <= 8 && xmx_cfg_ok(d, c);
   const bool cfg = (c.rs == 4 && c.ksw == 1) || (c.rs == 2 && c.ksw == 1) || (c.rs == 1 && c.ksw == 1) ||
                    (c.rs == 2 && c.ksw == 2) || (c.rs == 1 && c.ksw == 2) || (c.rs == 1 && c.ksw == 4);
   return cfg && d.M >= 1 && d.M <= 8 && d.N >= 1 && d.K % (256 * c.ksw) == 0 && d.ldx % 8 == 0 &&
@@ -298,6 +560,16 @@ sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d, const GemvMx8Config& c) {
   kp.add = G(d.add);
   kp.clamp = d.act_clamp;
   kp.ldx = d.ldx, kp.ldy = d.ldy, kp.K = d.K, kp.N = d.N, kp.round = d.round_bf16 ? 1 : 0;
+  if (c.xmx) {
+    Mx8XmxParams xp{};
+    xp.w = kp.w, xp.s = kp.s, xp.x = kp.x, xp.yf = kp.yf, xp.yb = kp.yb, xp.add = kp.add;
+    xp.ldx = d.ldx, xp.ldy = d.ldy, xp.K = d.K, xp.N = d.N, xp.M = d.M, xp.round = kp.round, xp.sgs = c.sgs;
+    xp.clamp = d.act_clamp;
+    if (d.M == 1) return dispatch_xmx<1>(q, xp, c);
+    if (d.M == 2) return dispatch_xmx<2>(q, xp, c);
+    if (d.M <= 4) return dispatch_xmx<4>(q, xp, c);
+    return dispatch_xmx<8>(q, xp, c);
+  }
   switch (d.M) {
     case 1: return dispatch<1>(q, kp, c);
     case 2: return dispatch<2>(q, kp, c);

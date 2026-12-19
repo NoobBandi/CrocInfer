@@ -7,7 +7,17 @@
 // Same work split as gemv_nk (BF16): a work-group of 128 lanes covers RS * 8 / KSW rows; lane l of a
 // sub-group reads the 16-byte chunks l, l + 16, ... of its K slice (a sub-group reads 256 contiguous
 // bytes per load) with the scale byte of each chunk's block; lanes keep fp32 sums for their RS rows x
-// M tokens, reduced through SLM in a fixed order (deterministic).
+// M tokens, reduced through SLM in a fixed order (deterministic). At bandwidth for M = 1, compute
+// bound beyond.
+//
+// XMX path (GemvMx8Config::xmx, chosen for M >= 2): DPAS bf16 8 x M x 16 per 32 inputs and 16 rows.
+// W arrives through transposed 2D block loads (lane = row, 32 e4m3 = one scale block), each byte
+// decodes exactly to bf16 (e4m3 * 2^-8 via fp16), a block's 32 products sum in fp32 and add to the
+// accumulator times 2^(S - 127 + 8). Same products as the SIMT path; only the fp32 summation order
+// differs (the epilogue rounding points are the same). A work-group of sgs sub-groups splits K, summed
+// through SLM in sub-group order: deterministic, no scratch, no atomics. Needs w and x 64-byte
+// aligned, s 4-byte aligned, ldx % 8 == 0, K % (kt * sgs) == 0, and the link option
+// -spirv-ext=+SPV_INTEL_subgroup_matrix_multiply_accumulate (set on b70_sycl in CMakeLists.txt).
 //
 // Core-layer contract: raw device pointers, shapes and a sycl::queue; no allocation inside.
 #pragma once
@@ -19,7 +29,7 @@
 namespace b70 {
 
 struct GemvMx8 {
-  int M = 1, K = 0, N = 0;          // K % (256 * KSW) == 0
+  int M = 1, K = 0, N = 0;          // SIMT path: K % (256 * KSW) == 0; XMX path: K % (kt * sgs) == 0
   const uint16_t* x = nullptr;      // [M][ldx] bf16
   int ldx = 0;
   const uint8_t* w = nullptr;       // [N][K] e4m3
@@ -35,8 +45,14 @@ struct GemvMx8 {
 };
 
 struct GemvMx8Config {
+  // SIMT path (xmx == false)
   int rs = 2;   // rows per sub-group: 1, 2 or 4
   int ksw = 1;  // sub-groups splitting K: 1, 2 or 4
+  // XMX path (xmx == true)
+  bool xmx = false;
+  int nb = 1;   // 16-row blocks of W per sub-group: 1 or 2
+  int kt = 128; // inputs per sub-group step: 32, 64 or 128
+  int sgs = 4;  // sub-groups per work-group, splitting K: K % (kt * sgs) == 0, 1 .. 32
 };
 
 GemvMx8Config gemv_mx8_choose(const GemvMx8& d);
