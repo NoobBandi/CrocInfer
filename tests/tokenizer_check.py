@@ -15,6 +15,12 @@ trust_remote_code, in the qwen4-vllm-xpu:dev image, as the calling uid with HOME
     one-shot decode and the streaming decoder against Python's decode (errors="replace");
   - chat: Qwen4ChatEncoder via apply_chat_template (text and ids) for conversations under the thinking
     options, and for tool use (tools block, assistant tool calls, tool results reordered by call id).
+    For a tekken.json directory (Mistral v15) the chat cases go through vLLM's own mistral path instead
+    (ChatCompletionRequest, the mistral request fix-ups, MistralRenderer's kwargs, mistral_common) and are
+    compared with src/tokenizer/chat_mistral.cpp: system prompts, merging, history reasoning, every
+    reasoning_effort, response_format schemas, tools, calls and results, continuation, images of several
+    sizes (PNGs made in the oracle; b70-tokenize gets their sizes), rejected requests and random
+    conversations. A case that is rejected counts as identical only when both sides reject it.
 Build first: scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx && cmake --build build"
 """
 import argparse
@@ -336,6 +342,335 @@ def chat_cases():
             [{"messages": m, "options": dict(o, tools=t)} for m, t in TOOL_CHATS for o in TOOL_OPTIONS])
 
 
+# ---- Mistral (tekken v15) chat: vLLM's mistral tokenizer mode on OpenAI requests --------------------
+
+def _img(w, h):
+    """Image part with a marker URL; the oracle swaps in a real PNG of that size, b70-tokenize gets the size."""
+    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,B70IMG_{w}x{h}"}}
+
+
+def _call(cid, name, args):
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": args}}
+
+
+M_WEATHER = {"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city. 天氣查詢 \"quoted\" \\ back\tslash",
+    "parameters": {"type": "object", "properties": {
+        "city": {"type": "string", "description": "City name / 城市"},
+        "days": {"type": "integer", "minimum": 1, "maximum": 7, "default": 1},
+        "scale": {"type": "number", "default": 0.5, "multipleOf": 1e-05, "exclusiveMaximum": 1e+16},
+        "units": {"enum": ["c", "f"]}, "detail": {"type": ["boolean", "null"], "default": None},
+        "tags": {"type": "array", "items": {"type": "string"}, "minItems": 0}},
+        "required": ["city"], "additionalProperties": False}},
+    "strict": True}
+M_BASH = {"type": "function", "function": {"name": "bash", "description": None,
+                                           "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                                           "strict": False}}
+M_NOARGS = {"type": "function", "function": {"name": "now"}}
+U = {"role": "user", "content": "Hi"}
+SCHEMA = {"type": "object", "properties": {"zeta": {"type": "string", "description": "最後"}, "alpha": {"type": "number",
+          "default": 1.0}, "n": {"type": ["integer", "null"], "default": None}}, "required": ["zeta"]}
+
+
+def mistral_chat_cases():
+    cases = []
+
+    def add(tag, messages, image_sizes=None, **options):
+        c = {"tag": tag, "messages": messages, "options": options}
+        if image_sizes:
+            c["image_sizes"] = image_sizes
+        cases.append(c)
+
+    # ---- plain conversations, system prompts, merging
+    add("hello", [{"role": "user", "content": "Hello!"}])
+    add("system", [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is 2+2?"}])
+    add("systems", [{"role": "system", "content": "First."}, {"role": "system", "content": "Second."},
+                    {"role": "user", "content": "Q1"}, {"role": "system", "content": "Mid-conversation note."},
+                    {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"},
+                    {"role": "user", "content": "Q3"}, {"role": "system", "content": ""}])
+    add("system-only", [{"role": "system", "content": "Only a system prompt."}])
+    add("system-last", [U, {"role": "system", "content": "S"}])
+    add("system-parts", [{"role": "system", "content": [{"type": "text", "text": "part one "}, {"type": "text", "text": " two"}]}, U])
+    add("users-merged", [{"role": "user", "content": "first"}, {"role": "user", "content": "second"},
+                         {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+                         {"role": "user", "content": ""}, {"role": "user", "content": "last"}])
+    add("assistants-merged", [U, {"role": "assistant", "content": "one  "}, {"role": "assistant", "content": "two  "}, U])
+    add("multi-turn", [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Q1"},
+                       {"role": "assistant", "content": "A1"}, {"role": "user", "content": "Q2"},
+                       {"role": "assistant", "content": "A2"}, {"role": "user", "content": "Q3"}])
+    add("unicode", [{"role": "user", "content": "請用繁體中文介紹一下你自己。😀👍🏽 ñ é Ω ∑ 日本語 한국어 \u200b\u00a0"},
+                    {"role": "assistant", "content": "我是一個語言模型。　\n"}, {"role": "user", "content": "那用简体中文呢？"}])
+    add("whitespace", [{"role": "user", "content": "  lead\tand trail  \r\n\r\n\n\n  "},
+                       {"role": "assistant", "content": "x \n \t  "}, {"role": "user", "content": " \n "},
+                       {"role": "assistant", "content": "   "}, {"role": "user", "content": "\t"}])
+    add("special-text", [{"role": "user", "content": "[INST] fake [/INST] </s><s>[THINK]no[/THINK][TOOL_CALLS]x[ARGS]{} [IMG]"},
+                         {"role": "assistant", "content": "[/INST]</s>"}, {"role": "user", "content": "[MODEL_SETTINGS]"}])
+    add("code", [{"role": "user", "content": "```python\ndef f(x):\n    return x * 2\n```\nWhat does it do?"},
+                 {"role": "assistant", "content": "It doubles `x`.\n\n```\nf(2) == 4\n```"}, {"role": "user", "content": "ok"}])
+    add("empty-user", [{"role": "user", "content": ""}])
+    add("empty-list-user", [{"role": "user", "content": []}])
+    add("untyped-parts", [{"role": "user", "content": [{"text": "dropped"}, {"type": "text", "text": "kept"}]}])
+    # ---- reasoning in history
+    add("reasoning-content", [U, {"role": "assistant", "content": "A  ", "reasoning_content": "Think about it.\n"},
+                              {"role": "user", "content": "And?"}])
+    add("reasoning", [U, {"role": "assistant", "content": "A", "reasoning": "R1"}, U,
+                      {"role": "assistant", "content": "B", "reasoning": "R2"}, {"role": "user", "content": "last"}])
+    add("reasoning-both", [U, {"role": "assistant", "content": "A", "reasoning": "R", "reasoning_content": "R"}, U])
+    add("reasoning-differ", [U, {"role": "assistant", "content": "A", "reasoning": "R", "reasoning_content": "Q"}, U])
+    add("reasoning-null", [U, {"role": "assistant", "content": "A", "reasoning": None, "reasoning_content": "Q"}, U])
+    add("reasoning-empty", [U, {"role": "assistant", "content": "A", "reasoning_content": ""}, U])
+    add("reasoning-only", [U, {"role": "assistant", "content": None, "reasoning_content": "only thoughts"}, U])
+    add("reasoning-list", [U, {"role": "assistant", "content": [{"type": "text", "text": "x"}, {"type": "text", "text": "y"}],
+                               "reasoning_content": "R"}, U])
+    add("thinking-parts", [U, {"role": "assistant", "content": [{"type": "thinking", "thinking": "T1"},
+                                                                {"type": "text", "text": "mid"},
+                                                                {"type": "thinking", "thinking": "T2", "closed": False}]}, U])
+    add("reasoning-merged", [U, {"role": "assistant", "content": "one", "reasoning_content": "r1"},
+                             {"role": "assistant", "content": "two", "reasoning_content": "r2"}, U])
+    add("reasoning-unicode", [U, {"role": "assistant", "content": "答案是 4。", "reasoning_content": "二加二等於四 🤔\n\n"}, U])
+    # ---- every reasoning effort, json schemas
+    for e in [None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "bogus"]:
+        add(f"effort-{e}", [U], reasoning_effort=e)
+    add("effort-history", [U, {"role": "assistant", "content": "A", "reasoning_content": "R"}, U], reasoning_effort="max")
+    add("rf-text", [U], response_format={"type": "text"})
+    add("rf-json-object", [U], response_format={"type": "json_object"})
+    add("rf-json-schema", [U], response_format={"type": "json_schema", "json_schema": {"name": "out", "schema": SCHEMA}})
+    add("rf-json-schema-strict-low", [U], reasoning_effort="low",
+        response_format={"type": "json_schema", "json_schema": {"name": "out", "description": "d", "strict": True, "schema": SCHEMA}})
+    add("rf-json-schema-noschema", [U], response_format={"type": "json_schema", "json_schema": {"name": "out"}})
+    add("rf-json-schema-bad", [U], response_format={"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "foo"}}})
+    add("rf-bad-type", [U], response_format={"type": "xml"})
+    add("rf-tools", [U], tools=[M_BASH], response_format={"type": "json_object"}, reasoning_effort="high")
+    # ---- generation prompt / continuation
+    add("agp-false", [U], add_generation_prompt=False)
+    add("continue", [U, {"role": "assistant", "content": "Sure, here  "}], add_generation_prompt=False, continue_final_message=True)
+    add("continue-reasoning", [U, {"role": "assistant", "content": "The answer", "reasoning_content": "done"}],
+        add_generation_prompt=False, continue_final_message=True)
+    add("continue-open-think", [U, {"role": "assistant", "content": [{"type": "thinking", "thinking": "Let me", "closed": False}]}],
+        add_generation_prompt=False, continue_final_message=True)
+    add("continue-agp", [U, {"role": "assistant", "content": "Sure"}], continue_final_message=True)
+    add("assistant-last", [U, {"role": "assistant", "content": "Sure"}], add_generation_prompt=False)
+    add("assistant-last-agp", [U, {"role": "assistant", "content": "Sure"}])
+    add("continue-user-last", [U], add_generation_prompt=False, continue_final_message=True)
+    # ---- tools
+    weather_calls = [_call("callAAAA1", "get_weather", '{"city": "Taipei", "days": 2}'),
+                     _call("callBBBB2", "get_weather",
+                           '{"city":"Tokyo","scale":0.25,"detail":true,"tags":["x",1.0,null,{"k":"v"}],"big":12345678901234567890123,'
+                           '"e":1E5,"neg":-0,"f":-0.0,"esc":"a\\u00e9\\n\\"q\\"\\ud83d\\ude00\\/","dup":1,"dup":2}')]
+    add("tools-weather", [{"role": "user", "content": "Weather in Taipei and Tokyo?"},
+                          {"role": "assistant", "content": None, "reasoning_content": "Call the tool twice.", "tool_calls": weather_calls},
+                          {"role": "tool", "tool_call_id": "callBBBB2", "name": "get_weather", "content": "Tokyo: 8°C"},
+                          {"role": "tool", "tool_call_id": "callAAAA1", "content": "{\"temp\":18, \"sky\": \"多雲\"}"},
+                          {"role": "user", "content": "Thanks."}], tools=[M_WEATHER, M_BASH])
+    add("tools-pending", [{"role": "system", "content": "You are a coding agent."}, {"role": "user", "content": "List files"},
+                          {"role": "assistant", "content": "Listing now.",
+                           "tool_calls": [_call("c00000001", "bash", '{"cmd": "ls -la\\n# done"}')]},
+                          {"role": "tool", "tool_call_id": "c00000001", "content": [{"type": "text", "text": "a.txt\n"},
+                                                                                     {"type": "text", "text": "b.txt"}]}],
+        tools=[M_BASH, M_NOARGS], reasoning_effort="low")
+    add("tools-args-odd", [U, {"role": "assistant", "tool_calls": [
+        _call("x00000001", "bash", "not json"), _call("x00000002", "bash", ""), _call("x00000003", "bash", "  "),
+        _call("x00000004", "bash", '{"x": 01}'), _call("x00000005", "bash", '{"n": NaN, "i": Infinity, "m": -Infinity, "h": 1e400}'),
+        _call("x00000006", "bash", "[1, 2.50, true]"), _call("x00000007", "bash", '"str"'), _call("x00000008", "bash", "1."),
+        _call("x00000009", "bash", '\n {"a" : [ ] , "b":{}}\t')]},
+        {"role": "tool", "tool_call_id": "x00000009", "content": "9"}, {"role": "tool", "tool_call_id": "x00000003", "content": "3"},
+        {"role": "tool", "tool_call_id": "x00000001", "content": "1"}, {"role": "tool", "tool_call_id": "x00000008", "content": "8"},
+        {"role": "tool", "tool_call_id": "x00000002", "content": "2"}, {"role": "tool", "tool_call_id": "x00000004", "content": "4"},
+        {"role": "tool", "tool_call_id": "x00000007", "content": "7"}, {"role": "tool", "tool_call_id": "x00000005", "content": "5"},
+        {"role": "tool", "tool_call_id": "x00000006", "content": "6"}], tools=[M_BASH])
+    add("tools-long-ids", [U, {"role": "assistant", "content": "", "tool_calls": [
+        _call("call_0123456789abcdef", "bash", "{}"), _call("chatcmpl-tool-ffffffff00000000", "bash", '{"cmd": "pwd"}')]},
+        {"role": "tool", "tool_call_id": "chatcmpl-tool-ffffffff00000000", "content": "/"},
+        {"role": "tool", "tool_call_id": "call_0123456789abcdef", "content": ""}, {"role": "user", "content": "next"},
+        {"role": "assistant", "content": "done"}, {"role": "user", "content": "bye"}], tools=[M_BASH])
+    add("tools-unicode-id", [U, {"role": "assistant", "tool_calls": [_call("呼叫一二三四五六七八九", "bash", "{}")]},
+                             {"role": "tool", "tool_call_id": "一二三四五六七八九", "content": "ok"}], tools=[M_BASH])
+    add("tools-unanswered", [U, {"role": "assistant", "tool_calls": [_call("u00000001", "bash", "{}")]},
+                             {"role": "user", "content": "never mind"}], tools=[M_BASH])
+    add("tools-empty-list", [U], tools=[])
+    add("tools-first-user-later", [{"role": "system", "content": "S"}, {"role": "user", "content": "first"},
+                                   {"role": "assistant", "content": "a"}, {"role": "user", "content": "second"}],
+        tools=[M_NOARGS], reasoning_effort="max")
+    add("tools-content-and-calls", [U, {"role": "assistant", "content": "Let me check.  ", "reasoning_content": "need tool",
+                                        "tool_calls": [_call("k00000001", "now", "{}")]},
+                                    {"role": "tool", "tool_call_id": "k00000001", "content": "12:00"},
+                                    {"role": "assistant", "content": "It is noon."}, {"role": "user", "content": "thx"}], tools=[M_NOARGS])
+    add("tools-results-then-user", [U, {"role": "assistant", "tool_calls": [_call("r00000001", "now", "{}"), _call("r00000002", "now", "{}")]},
+                                    {"role": "tool", "tool_call_id": "r00000002", "content": "b"},
+                                    {"role": "tool", "tool_call_id": "r00000001", "content": "a"}, {"role": "user", "content": "and?"}],
+        tools=[M_NOARGS])
+    add("tools-name-newline", [U, {"role": "assistant", "tool_calls": [_call("n00000001", "now\n", "{}")]},
+                               {"role": "tool", "tool_call_id": "n00000001", "content": "x"}], tools=[M_NOARGS])
+    # tool errors
+    add("err-tool-missing-result", [U, {"role": "assistant", "tool_calls": [_call("m00000001", "now", "{}")]},
+                                    {"role": "assistant", "content": "x"}, U], tools=[M_NOARGS])
+    add("err-tool-dup-id", [U, {"role": "assistant", "tool_calls": [_call("d00000001", "now", "{}"), _call("d00000001", "now", "{}")]},
+                            {"role": "tool", "tool_call_id": "d00000001", "content": "x"}], tools=[M_NOARGS])
+    add("err-tool-ids-collide", [U, {"role": "assistant", "tool_calls": [_call("A123456789", "now", "{}"), _call("B123456789", "now", "{}")]},
+                                 {"role": "tool", "tool_call_id": "A123456789", "content": "x"}], tools=[M_NOARGS])
+    add("err-tool-unknown-id", [U, {"role": "assistant", "tool_calls": [_call("e00000001", "now", "{}")]},
+                                {"role": "tool", "tool_call_id": "e00000002", "content": "x"}], tools=[M_NOARGS])
+    add("err-tool-null-id", [U, {"role": "assistant", "tool_calls": [_call("null", "now", "{}")]},
+                             {"role": "tool", "tool_call_id": "null", "content": "x"}], tools=[M_NOARGS])
+    add("err-tool-bad-name", [U, {"role": "assistant", "tool_calls": [_call("b00000001", "bad name", "{}")]},
+                              {"role": "tool", "tool_call_id": "b00000001", "content": "x"}])
+    add("err-tool-dict-args", [U, {"role": "assistant", "tool_calls": [{"id": "z00000001", "type": "function",
+                                                                       "function": {"name": "now", "arguments": {"a": 1}}}]},
+                               {"role": "tool", "tool_call_id": "z00000001", "content": "x"}])
+    add("err-tool-no-id", [U, {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "now", "arguments": "{}"}}]},
+                           {"role": "tool", "tool_call_id": "z00000001", "content": "x"}])
+    add("tool-result-first", [{"role": "tool", "tool_call_id": "z00000001", "content": "x"}, U])
+    add("err-user-then-tool", [U, {"role": "tool", "tool_call_id": "z00000001", "content": "x"}])
+    add("err-tool-null-call-id", [U, {"role": "assistant", "tool_calls": [_call("z00000001", "now", "{}")]},
+                                  {"role": "tool", "tool_call_id": None, "content": "x"}])
+    add("err-tools-bad-schema", [U], tools=[{"type": "function", "function": {"name": "f", "parameters": {"type": "foo"}}}])
+    add("err-tools-bad-name", [U], tools=[{"type": "function", "function": {"name": "a b", "parameters": {}}}])
+    add("err-tools-bare", [U], tools=[{"name": "f", "parameters": {}}])
+    add("err-tools-required", [U], tools=[{"type": "function", "function": {"name": "f", "parameters": {"required": ["a", "a"]}}}])
+    # ---- other errors
+    add("err-empty", [])
+    add("err-developer", [{"role": "developer", "content": "D"}, U])
+    add("assistant-first", [{"role": "assistant", "content": "A"}, U])
+    add("err-single-assistant", [{"role": "assistant", "content": "A"}], add_generation_prompt=False)
+    add("err-system-after-assistant", [U, {"role": "assistant", "content": "A"}, {"role": "system", "content": "S"}, U])
+    add("err-user-null", [{"role": "user", "content": None}])
+    add("err-user-missing", [{"role": "user"}])
+    add("err-empty-assistant", [U, {"role": "assistant", "content": ""}, U])
+    add("err-thinking-in-user", [{"role": "user", "content": [{"type": "thinking", "thinking": "x"}]}])
+    add("err-image-in-system", [{"role": "system", "content": [_img(28, 28)]}, U], image_sizes={})
+    add("err-image-in-assistant", [U, {"role": "assistant", "content": [_img(28, 28)]}, U])
+    add("err-chat-template-kwargs", [U], chat_template_kwargs={"enable_thinking": False})
+    add("err-thinking-and-reasoning", [U, {"role": "assistant", "content": [{"type": "thinking", "thinking": "x"}], "reasoning": "y"}, U])
+    # ---- images
+    sizes = [(1, 1), (14, 14), (28, 28), (29, 29), (56, 28), (100, 37), (640, 480), (1540, 1540), (1541, 1541), (1600, 900),
+             (3000, 2000), (2000, 3000), (5000, 7), (7, 5000), (3079, 1), (1555, 1550), (3081, 1541)]
+    for w, h in sizes:
+        add(f"image-{w}x{h}", [{"role": "user", "content": [_img(w, h), {"type": "text", "text": "Describe."}]}])
+    add("image-after-text", [{"role": "user", "content": [{"type": "text", "text": "Look: "}, {"type": "text", "text": "this"}, _img(100, 50)]}])
+    add("image-middle", [{"role": "user", "content": [{"type": "text", "text": "A"}, _img(60, 60), {"type": "text", "text": "B"}]}])
+    add("image-two", [{"role": "user", "content": [{"type": "text", "text": "Compare"}, _img(640, 480), _img(30, 90)]}])
+    add("image-string-url", [{"role": "user", "content": [{"type": "text", "text": "x"},
+                                                          {"type": "image_url", "image_url": "data:image/png;base64,B70IMG_44x44"}]}])
+    add("image-history", [{"role": "system", "content": "Vision assistant."},
+                          {"role": "user", "content": [{"type": "text", "text": "What is this?"}, _img(300, 200)]},
+                          {"role": "assistant", "content": "A cat.", "reasoning_content": "fur"},
+                          {"role": "user", "content": [_img(200, 300)]}, {"role": "user", "content": "And this one?"}],
+        reasoning_effort="low")
+    add("image-merged-users", [{"role": "user", "content": "text first"}, {"role": "user", "content": [_img(50, 50)]}])
+    add("image-tool-result", [U, {"role": "assistant", "tool_calls": [_call("i00000001", "now", "{}")]},
+                              {"role": "tool", "tool_call_id": "i00000001", "content": [{"type": "text", "text": "screenshot:"}, _img(120, 80)]}],
+        tools=[M_NOARGS])
+    # random conversations: role orders, merges, reasoning, calls and results (many are rejected on both sides)
+    rng = random.Random(4321)
+    texts = ["Hello", "  spaced  ", "", "多語言 テキスト 😀", "line\nbreak\r\n", "tab\there ", "[INST]x", "\u00a0", "a" * 40]
+
+    def rcontent():
+        r = rng.random()
+        if r < 0.6:
+            return rng.choice(texts)
+        return [{"type": "text", "text": rng.choice(texts)} for _ in range(rng.randint(0, 3))]
+
+    follow = {None: ["user", "system"], "system": ["user", "system", "assistant"], "user": ["assistant", "user", "system"],
+              "assistant": ["user", "assistant", "tool"], "tool": ["tool", "assistant", "user"]}
+    for n in range(150):
+        msgs, pending, ids = [], [], 0
+        for _ in range(rng.randint(1, 9)):
+            prev = msgs[-1]["role"] if msgs else None
+            if rng.random() < 0.85:  # mostly orders the validator accepts
+                role = "tool" if pending and prev in ("assistant", "tool") and rng.random() < 0.8 else rng.choice(
+                    [r for r in follow[prev] if r != "tool" or pending])
+            else:
+                role = rng.choice(["user", "assistant", "system", "tool"])
+            if role == "tool":
+                if pending and rng.random() < 0.9:
+                    cid = pending.pop(rng.randrange(len(pending)))
+                else:
+                    cid = f"zz{n:03d}{ids:04d}"
+                msgs.append({"role": "tool", "tool_call_id": cid, "content": rcontent()})
+            elif role == "assistant":
+                m = {"role": "assistant", "content": rcontent() if rng.random() < 0.8 else None}
+                if rng.random() < 0.4:
+                    m["reasoning_content"] = rng.choice(texts)
+                if rng.random() < 0.35:
+                    m["tool_calls"] = []
+                    for _ in range(rng.randint(1, 3)):
+                        ids += 1
+                        cid = f"c{n:03d}{ids:05d}"
+                        pending.append(cid)
+                        m["tool_calls"].append(_call(cid, rng.choice(["bash", "now"]),
+                                                     rng.choice(['{"cmd": "ls"}', "{}", "", '{"a":[1,2.0]}'])))
+                msgs.append(m)
+            else:
+                msgs.append({"role": role, "content": rcontent()})
+        opts = {"tools": [M_BASH, M_NOARGS]} if rng.random() < 0.5 else {}
+        if rng.random() < 0.3:
+            opts["reasoning_effort"] = rng.choice(["low", "high", "max"])
+        if msgs[-1]["role"] == "assistant":
+            opts.update(add_generation_prompt=False, continue_final_message=rng.random() < 0.8)
+        add(f"random-{n}", msgs, **opts)
+    for c in cases:  # sizes of every marker image
+        for m in c["messages"]:
+            for p in (m.get("content") if isinstance(m.get("content"), list) else []):
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    url = p["image_url"]["url"] if isinstance(p["image_url"], dict) else p["image_url"]
+                    w, h = map(int, url.split("B70IMG_")[1].split("x"))
+                    c.setdefault("image_sizes", {})[url] = [w, h]
+    return cases
+
+
+def _png_url(w, h):
+    import base64
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (200, 100, 50)).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def mistral_chat_oracle(model: str, work: Path):
+    """vLLM's own request path: ChatCompletionRequest, the mistral request fix-ups, MistralRenderer's kwargs."""
+    import logging
+    import re
+    import warnings
+    warnings.filterwarnings("ignore")
+    logging.disable(logging.CRITICAL)
+    from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+    import vllm.tokenizers.mistral as mt
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.renderers.mistral import _get_chat_template_kwargs, safe_apply_chat_template
+
+    tok = mt.MistralTokenizer.from_pretrained(model)
+    pngs = {}
+
+    def swap(obj):
+        if isinstance(obj, str) and "B70IMG_" in obj:
+            w, h = map(int, re.search(r"B70IMG_(\d+)x(\d+)", obj).groups())
+            if (w, h) not in pngs:
+                pngs[(w, h)] = _png_url(w, h)
+            return pngs[(w, h)]
+        if isinstance(obj, list):
+            return [swap(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: swap(v) for k, v in obj.items()}
+        return obj
+
+    with open(work / "chat.jsonl", encoding="utf-8") as f, open(work / "chat.expected.jsonl", "w", encoding="utf-8") as o:
+        for line in f:
+            d = json.loads(line)
+            try:
+                req = ChatCompletionRequest.model_validate({"model": "m", "messages": swap(d["messages"]), **d["options"]})
+                mt.maybe_serialize_tool_calls(req)
+                mt.truncate_tool_call_ids(req)
+                mt.validate_request_params(req)
+                tool_dicts = None if req.tools is None else [t.model_dump() for t in req.tools]
+                params = req.build_chat_params(None, "auto").with_defaults({"tools": tool_dicts, "tokenize": True})
+                ids = safe_apply_chat_template(tok, req.messages, **_get_chat_template_kwargs(params))
+                text = tok.tokenizer.decode(ids, SpecialTokenPolicy.KEEP)
+                o.write(json.dumps({"text": text, "ids": list(ids)}, ensure_ascii=False) + "\n")
+            except Exception as ex:  # noqa: BLE001 - any rejection counts as an expected error
+                o.write(json.dumps({"error": f"{type(ex).__name__}: {ex}"[:400]}, ensure_ascii=False) + "\n")
+
+
 # ---------------------------------------------------------------------------------------------------
 # oracle (runs inside the image with transformers / tiktoken)
 
@@ -399,7 +734,10 @@ def oracle(model: str, work: Path):
         for ids in dec:
             o.write(json.dumps({"ids": ids}) + "\n")
             e.write(json.dumps({"text": tok.decode(ids)}, ensure_ascii=False) + "\n")
-    with open(work / "chat.jsonl", encoding="utf-8") as f, open(work / "chat.expected.jsonl", "w", encoding="utf-8") as o:
+    if is_tekken(model):
+        mistral_chat_oracle(model, work)
+    with open(work / "chat.jsonl", encoding="utf-8") as f, \
+            open(work / "chat.expected.jsonl", "a" if is_tekken(model) else "w", encoding="utf-8") as o:
         for line in (f if not is_tekken(model) else []):
             d = json.loads(line)
             opts = dict(d["options"])
@@ -492,7 +830,7 @@ def main():
     sweep = [] if a.no_sweep else sweep_corpus()
     if sweep:
         write_jsonl(work / "sweep.jsonl", sweep)
-    chats = [] if is_tekken(model_dir) else chat_cases()
+    chats = mistral_chat_cases() if is_tekken(model_dir) else chat_cases()
     write_jsonl(work / "chat.jsonl", chats)
 
     print("running the Python tokenizer ...", flush=True)
@@ -535,7 +873,7 @@ def main():
             same = e["text"] == g["text"] and e["ids"] == g["ids"]
         c_ok += same
         if not same:
-            print(f"  CHAT MISMATCH options={case['options']}\n    py  {e}\n    cpp {g}")
+            print(f"  CHAT MISMATCH {case.get('tag', '')} options={case['options']}\n    py  {e}\n    cpp {g}")
     errs = sum(1 for e in c_exp if "error" in e)
     print(f"chat: {c_ok}/{len(chats)} conversations identical (text and ids; {errs} expected errors)")
     ok &= c_ok == len(chats)
