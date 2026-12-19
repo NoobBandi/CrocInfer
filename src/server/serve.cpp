@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-serve: an OpenAI-compatible HTTP server for Qwen4-35B-A3B on the engine (one sequence at a time;
-// requests queue for the engine).
+// b70-serve: an OpenAI-compatible HTTP server for the engine's models (one sequence at a time;
+// requests queue for the engine). The model type comes from the model directory: config.json is
+// Qwen4-35B-A3B, params.json + tekken.json (no config.json) is NemoChonk-Nano-95B-A7B (Mistral 5 Nano).
 //
 //   b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
 //             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
 //
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
-// Chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the reasoning
-// comes back as reasoning_content (and reasoning), tool calls as OpenAI tool_calls. Sampling defaults
-// are the checkpoint's generation_config.json (temperature 1, top_k 20, top_p 0.95). Every request
-// decodes speculatively with the MTP layer (sampled ones by exact speculative sampling: --spec 0 turns
-// speculation off). Prompts run through Qwen4::prefill() (16 tokens or more after a reused prefix).
+// The generate loop drives an Engine (below): reset / prefill / step, plus optional prefix snapshots,
+// speculative decoding and image input that a runner may or may not have.
+//
+// Qwen4: chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the
+// reasoning comes back as reasoning_content (and reasoning), tool calls as OpenAI tool_calls. Sampling
+// defaults are the checkpoint's generation_config.json (temperature 1, top_k 20, top_p 0.95). Every
+// request decodes speculatively with the MTP layer (sampled ones by exact speculative sampling: --spec 0
+// turns speculation off). Prompts run through Qwen4::prefill() (16 tokens or more after a reused prefix).
+//
+// Nano (packs DIR/nano-95b-a7b.{rank0,rank1,host}.b70pack): chat renders through mistral_common's
+// tekken v15 format (tokenizer/chat_mistral.h; reasoning_effort low / high / max, default high) and the
+// output is parsed as vLLM's --reasoning-parser mistral --tool-call-parser mistral does
+// (server/mistral_parser.h): [THINK]..[/THINK] -> reasoning_content (and reasoning), [TOOL_CALLS]name
+// [ARGS]{json} -> tool_calls with streamed argument deltas, </s> ends the turn. Sampling defaults are
+// the model card's (temperature 1, top_p 1, top_k off, min_p 0.005). The runner has no prefix
+// snapshot, speculation or vision yet: every prompt runs from the start, decoding is one token per
+// step, and image parts are rejected.
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -25,18 +39,22 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "io/json.h"
+#include "model/nano.h"
 #include "model/qwen4.h"
 #include "model/qwen4_vision.h"
 #include "runtime/cluster.h"
 #include "server/http.h"
+#include "server/mistral_parser.h"
 #include "server/text_stream.h"
 #include "server/tool_parser.h"
+#include "tokenizer/chat_mistral.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/tokenizer.h"
 #include "vision/image_preprocess.h"
@@ -94,13 +112,117 @@ bool flag(const json::Value& o, const char* k, bool def) {
   return v->as_bool();
 }
 
+// ---- engines ----------------------------------------------------------------------------------
+// What the generate loop needs from a model runner. Prefix snapshots, speculative decoding and image
+// input are capabilities a runner reports; without them the loop runs every prompt from the start and
+// decodes one token per step.
+struct ImageSpan {
+  int slot = 0, gh = 0, gw = 0;  // prompt slot of the first pad, merged grid
+};
+struct ImageFeatures {
+  int slot = 0, count = 0, row = 0;  // slots [slot, slot + count) take feature rows [row, row + count)
+};
+
+class Engine {
+ public:
+  virtual ~Engine() = default;
+  virtual void reset() = 0;
+  virtual int position() const = 0;
+  // Runs n prompt tokens (n >= Server::kPrefillMin) at position() without sampling; `next` is the
+  // token that follows them.
+  virtual void prefill(const int32_t* tokens, int n, int32_t next) = 0;
+  // Runs M = 1..8 tokens; out[0..M) gets the next token after every row, sampled with sp.
+  virtual void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) = 0;
+
+  // Prefix snapshot: save the state at the current position, restore it later (false: none usable).
+  virtual bool has_snapshot() const { return false; }
+  virtual void save_prefix() {}
+  virtual bool restore_prefix() { return false; }
+
+  // Speculative decoding: spec_begin(on) before the prompt runs (on: keep what drafting needs); after
+  // the first sampled token spec_start(first, sp), then every spec_cycle() appends the next accepted
+  // tokens (1 .. drafts + 1; sp outlives the cycles).
+  virtual bool has_spec() const { return false; }
+  virtual void spec_begin(bool /*on*/) {}
+  virtual void spec_start(int32_t /*first*/, const LmSampleParams& /*sp*/) {}
+  virtual void spec_cycle(std::vector<int32_t>& /*out*/) {}
+
+  // Image input: the image slots of the prompt (rotary layout), then the feature rows that replace
+  // the pad embeddings during the prompt pass.
+  virtual bool has_images() const { return false; }
+  virtual void set_image_layout(const std::vector<ImageSpan>& /*spans*/) {}
+  virtual void set_image_features(const std::vector<ImageFeatures>& /*f*/) {}
+};
+
+class Qwen4Engine final : public Engine {
+ public:
+  explicit Qwen4Engine(model::Qwen4& m) : m_(m) {}
+  model::Qwen4::SpecConfig spec_cfg;
+  model::Qwen4& model() { return m_; }
+
+  void reset() override { m_.reset(); }
+  int position() const override { return m_.position(); }
+  void prefill(const int32_t* tokens, int n, int32_t next) override { m_.prefill(tokens, n, next); }
+  void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) override { m_.step(tokens, M, sp, out); }
+  bool has_snapshot() const override { return true; }
+  void save_prefix() override { m_.save_prefix(); }
+  bool restore_prefix() override { return m_.restore_prefix(); }
+  bool has_spec() const override { return true; }
+  void spec_begin(bool on) override { m_.set_mtp(on); }
+  void spec_start(int32_t first, const LmSampleParams& sp) override { m_.spec_start(first, spec_cfg, &sp); }
+  void spec_cycle(std::vector<int32_t>& out) override { m_.spec_cycle(out); }
+  bool has_images() const override { return true; }
+  void set_image_layout(const std::vector<ImageSpan>& spans) override {
+    std::vector<model::Qwen4::ImageSpan> v;
+    for (const auto& s : spans) v.push_back({s.slot, s.gh, s.gw});
+    m_.set_image_layout(v);
+  }
+  void set_image_features(const std::vector<ImageFeatures>& f) override {
+    std::vector<model::Qwen4::ImageFeatures> v;
+    for (const auto& x : f) v.push_back({x.slot, x.count, x.row});
+    m_.set_image_features(std::move(v));
+  }
+
+ private:
+  model::Qwen4& m_;
+};
+
+// NemoChonk Nano: no prefix snapshot, speculation or images yet (model::Nano has an MTP head and the
+// runner will gain both; they plug in through the capabilities above).
+class NanoEngine final : public Engine {
+ public:
+  explicit NanoEngine(model::Nano& m) : m_(m) {}
+  void reset() override { m_.reset(); }
+  int position() const override { return m_.position(); }
+  void prefill(const int32_t* tokens, int n, int32_t /*next*/) override { m_.prefill(tokens, n); }
+  void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) override {
+    m_.step(tokens, M, out, nullptr, &sp);
+  }
+
+ private:
+  model::Nano& m_;
+};
+
+enum class Arch { Qwen4, Nano };
+
+// Request sampling defaults of a model (fields the request leaves out).
+struct SamplingDefaults {
+  float temperature = 1.0f, top_p = 0.95f, min_p = 0.0f;
+  int top_k = 20;
+};
+
 struct Server {
-  model::Qwen4& eng;
+  Server(Engine& e, Arch a, const tok::Tokenizer& t, std::string n, int cap)
+      : eng(e), arch(a), tk(t), name(std::move(n)), capacity(cap) {}
+  Engine& eng;
+  Arch arch;
   const tok::Tokenizer& tk;
   std::string name;
   int capacity;
   bool spec = true;
-  model::Qwen4::SpecConfig spec_cfg;
+  SamplingDefaults defaults;
+  std::vector<int32_t> end_ids;               // tokens that end a turn
+  std::unique_ptr<tok::MistralChat> mchat;    // Nano: the tekken chat renderer
   std::mutex mu;  // one sequence at a time
   std::atomic<long> served{0};
   // Prefix reuse: the engine keeps a snapshot of the last prompt minus its last token. A prompt that
@@ -170,10 +292,12 @@ struct Server {
 
   Params sampling(const json::Value& b) {
     Params p;
-    p.sp.temperature = static_cast<float>(num(b, "temperature", 1.0));
-    p.sp.top_p = static_cast<float>(num(b, "top_p", 0.95));
-    p.sp.top_k = static_cast<int>(num(b, "top_k", 20));
+    p.sp.temperature = static_cast<float>(num(b, "temperature", defaults.temperature));
+    p.sp.top_p = static_cast<float>(num(b, "top_p", defaults.top_p));
+    p.sp.top_k = static_cast<int>(num(b, "top_k", defaults.top_k));
+    p.sp.min_p = static_cast<float>(num(b, "min_p", defaults.min_p));
     if (p.sp.temperature < 0 || !(p.sp.top_p > 0) || p.sp.top_p > 1) throw BadRequest("temperature >= 0 and 0 < top_p <= 1");
+    if (!(p.sp.min_p >= 0) || p.sp.min_p > 1) throw BadRequest("0 <= min_p <= 1");
     if (p.sp.temperature < 1e-5f) p.sp.temperature = 0;
     if (p.sp.top_k < 0) p.sp.top_k = 0;  // -1 (vLLM) = disabled
     const json::Value* seed = field(b, "seed");
@@ -196,8 +320,11 @@ struct Server {
     return p;
   }
 
-  // Runs the prompt and generates; on_token(id) gets every generated token (the stop token too) and
-  // returns false to end. Returns "stop" (end of turn), "length" or "abort". The caller holds mu.
+  bool is_end_id(int32_t t) const { return std::find(end_ids.begin(), end_ids.end(), t) != end_ids.end(); }
+
+  // Runs the prompt and generates; on_token(id, last) gets every generated token (the stop token too;
+  // last: generation ends after it, by end of turn or length) and returns false to end. Returns
+  // "stop" (end of turn), "length" or "abort". The caller holds mu.
   template <class F>
   std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token,
                        const std::vector<Image>& images = {}) {
@@ -207,13 +334,13 @@ struct Server {
                        std::to_string(capacity));
     const int room = capacity - static_cast<int>(prompt.size());
     const int max_new = p.max_tokens > 0 ? std::min(p.max_tokens, room) : room;
-    const bool use_spec = spec;
-    eng.set_mtp(use_spec);
+    const bool use_spec = spec && eng.has_spec();
+    eng.spec_begin(use_spec);
     // Run everything but the last prompt token, snapshot, then the last token (its step samples the
     // first output). With a usable snapshot only the tokens after it run.
     const size_t body = prompt.size() - 1;
     std::vector<std::pair<int, uint64_t>> img_keys;
-    std::vector<model::Qwen4::ImageSpan> spans;
+    std::vector<ImageSpan> spans;
     for (const auto& im : images) {
       if (im.slot + im.gh * im.gw > static_cast<int>(body)) throw BadRequest("an image must not end the prompt");
       img_keys.emplace_back(im.slot, im.hash);
@@ -225,15 +352,16 @@ struct Server {
       while (k < img_keys.size() && img_keys[k].first < static_cast<int>(snap_tokens.size())) ++k;
       return std::equal(img_keys.begin(), img_keys.begin() + static_cast<long>(k), snap_images.begin(), snap_images.end());
     };
-    if (reuse && snap_ok && snap_tokens.size() <= body &&
+    if (reuse && eng.has_snapshot() && snap_ok && snap_tokens.size() <= body &&
         std::equal(snap_tokens.begin(), snap_tokens.end(), prompt.begin()) && snap_images_match() && eng.restore_prefix()) {
       from = snap_tokens.size();
     } else {
       eng.reset();
     }
+    if (!images.empty() && !eng.has_images()) throw BadRequest("this model runs without image input");
     // rotary positions of every slot, then the features of the images that still have to run
-    eng.set_image_layout(spans);
-    std::vector<model::Qwen4::ImageFeatures> feats;
+    if (eng.has_images()) eng.set_image_layout(spans);
+    std::vector<ImageFeatures> feats;
     const auto te = std::chrono::steady_clock::now();
     for (const auto& im : images) {
       if (im.slot < static_cast<int>(from)) continue;
@@ -243,7 +371,7 @@ struct Server {
       feats.push_back({im.slot, im.gh * im.gw, row});
     }
     encode_s = feats.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
-    eng.set_image_features(feats);
+    if (eng.has_images()) eng.set_image_features(feats);
     if (!feats.empty() && body - from < kPrefillMin) throw BadRequest("internal: image rows below the prefill size");
     reused = static_cast<long>(from);
     snap_ok = false;  // until the new snapshot is taken
@@ -257,8 +385,8 @@ struct Server {
         eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
     }
     prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
-    eng.set_image_features({});
-    if (reuse) {
+    if (eng.has_images()) eng.set_image_features({});
+    if (reuse && eng.has_snapshot()) {
       eng.save_prefix();
       snap_tokens.assign(prompt.begin(), prompt.begin() + static_cast<long>(body));
       snap_images = img_keys;
@@ -267,14 +395,14 @@ struct Server {
     eng.step(prompt.data() + body, 1, p.sp, out);
     int32_t tok = out[0];
     int n = 0;
-    auto is_end = [&](int32_t t) { return !p.ignore_eos && (t == tk.eos_id() || t == tk.pad_id()); };
+    auto is_end = [&](int32_t t) { return !p.ignore_eos && is_end_id(t); };
     if (use_spec) {
-      eng.spec_start(tok, spec_cfg, &p.sp);
+      eng.spec_start(tok, p.sp);
       std::vector<int32_t> got{tok};
       for (;;) {
         for (int32_t t : got) {
           ++n;
-          if (!on_token(t)) return "abort";
+          if (!on_token(t, is_end(t) || n >= max_new)) return "abort";
           if (is_end(t)) return "stop";
           if (n >= max_new) return "length";
         }
@@ -286,7 +414,7 @@ struct Server {
     }
     for (;;) {
       ++n;
-      if (!on_token(tok)) return "abort";
+      if (!on_token(tok, is_end(tok) || n >= max_new)) return "abort";
       if (is_end(tok)) return "stop";
       if (n >= max_new) return "length";
       eng.step(&tok, 1, p.sp, out);
@@ -305,7 +433,8 @@ struct Server {
                     ",\"object\":\"model\",\"created\":0,\"owned_by\":\"b70-engine\",\"max_model_len\":" +
                     std::to_string(capacity) + "}]}");
       } else if (rq.method == "POST" && rq.path == "/v1/chat/completions") {
-        chat(rq, rs);
+        if (arch == Arch::Nano) chat_nano(rq, rs);
+        else chat(rq, rs);
       } else if (rq.method == "POST" && rq.path == "/v1/completions") {
         completion(rq, rs);
       } else {
@@ -463,7 +592,7 @@ struct Server {
       event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
     }
     const auto t0 = std::chrono::steady_clock::now();
-    std::string finish = generate(prompt, p, [&](int32_t t) {
+    std::string finish = generate(prompt, p, [&](int32_t t, bool) {
       ++usage.completion;
       if (!emit(op.push(t), false)) return false;
       if (stop.stopped()) {
@@ -515,13 +644,167 @@ struct Server {
                 ",\"logprobs\":null,\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage.json() + "}");
   }
 
+  // ---- Nano chat: tekken rendering, vLLM's Mistral reasoning / tool-call parsing ----------------
+  static std::string nano_delta_json(const serve::MistralDelta& d, const std::string& content) {
+    std::string o = "{";
+    auto add = [&](const std::string& kv) { o += (o.size() > 1 ? "," : "") + kv; };
+    if (!content.empty()) add("\"content\":" + json::quote(content));
+    if (d.reasoning) {
+      const std::string q = json::quote(*d.reasoning);
+      add("\"reasoning_content\":" + q + ",\"reasoning\":" + q);
+    }
+    if (!d.tool_calls.empty()) {
+      std::string a;
+      for (const auto& t : d.tool_calls) {
+        std::string e = "{\"index\":" + std::to_string(t.index);
+        if (!t.id.empty()) e += ",\"id\":" + json::quote(t.id);
+        if (t.has_type) e += ",\"type\":\"function\"";
+        std::string f;
+        if (t.name) f = "\"name\":" + json::quote(*t.name);
+        if (t.arguments) f += (f.empty() ? "" : ",") + std::string("\"arguments\":") + json::quote(*t.arguments);
+        a += (a.empty() ? "" : ",") + e + ",\"function\":{" + f + "}}";
+      }
+      add("\"tool_calls\":[" + a + "]");
+    }
+    return o + "}";
+  }
+
+  void chat_nano(const http::Request& rq, http::Response& rs) {
+    const json::Value b = parse_body(rq);
+    const json::Value* msgs = field(b, "messages");
+    if (!msgs || !msgs->is_array() || msgs->size() == 0) throw BadRequest("messages must be a non-empty array");
+    // the request checks and rendering throw std::invalid_argument (400) where vLLM rejects
+    const tok::MistralChatOptions mo = tok::mistral_options_from_request(b);
+    const tok::MistralPrompt mp = mchat->render(*msgs, mo);
+    if (!mp.image_urls.empty()) throw BadRequest("this server does not take images for this model yet");
+    const std::vector<int32_t> prompt = mchat->tokens(mp, {});
+    const serve::MistralToolOptions topt = serve::MistralToolOptions::from_request(b);
+    const Params p = sampling(b);
+    const bool stream = flag(b, "stream", false);
+    bool include_usage = false, usage_every = false;
+    if (const json::Value* so = field(b, "stream_options")) {
+      include_usage = flag(*so, "include_usage", false);
+      usage_every = flag(*so, "continuous_usage_stats", false);
+    }
+
+    const std::string id = random_id("chatcmpl-");
+    const long created = static_cast<long>(std::time(nullptr));
+    const std::string head = "{\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                             std::to_string(created) + ",\"model\":" + json::quote(name) + ",\"choices\":[";
+    Usage usage;
+    usage.prompt = static_cast<long>(prompt.size());
+    // Deltas (the stream, and stop strings for both modes); the complete message when not streaming.
+    serve::MistralOutput deltas(tk, topt, true);
+    deltas.set_prompt(prompt);
+    std::unique_ptr<serve::MistralOutput> full;
+    if (!stream) {
+      full = std::make_unique<serve::MistralOutput>(tk, topt, false);
+      full->set_prompt(prompt);
+    }
+    serve::StopFilter stop(p.stop);
+    bool stopped_by_string = false;
+    std::string final_delta;  // the last token's delta, sent with the finish reason
+
+    auto event = [&](const std::string& delta, const char* finish) {
+      std::string e = "data: " + head + "{\"index\":0,\"delta\":" + delta + ",\"logprobs\":null,\"finish_reason\":" +
+                      (finish ? std::string("\"") + finish + "\"" : std::string("null")) + "}]";
+      if (usage_every) e += ",\"usage\":" + usage.json();
+      e += "}\n\n";
+      return rs.chunk(e);
+    };
+    // A parsed delta: content through the stop filter; streamed now, or held when it is the last.
+    auto emit = [&](const std::optional<serve::MistralDelta>& d, bool last) -> bool {
+      std::string content;
+      if (d && d->content) content = stop.push(*d->content);
+      if (last) content += stop.flush();
+      if (!stream) return true;
+      if (!d && content.empty()) return true;
+      const std::string j = nano_delta_json(d ? *d : serve::MistralDelta{}, content);
+      if (last) {
+        final_delta = j;
+        return true;
+      }
+      return j == "{}" || event(j, nullptr);
+    };
+
+    std::unique_lock<std::mutex> lk(mu);
+    if (stream) {
+      rs.begin_stream(200, "text/event-stream");
+      event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ended = false;
+    std::string finish = generate(prompt, p, [&](int32_t t, bool last) {
+      ++usage.completion;
+      if (full) full->push(t, last);
+      if (!emit(deltas.push(t, last), last)) return false;
+      ended = last;
+      if (stop.stopped()) {
+        stopped_by_string = true;
+        return false;
+      }
+      if (!stream && (usage.completion & 31) == 0 && peer_gone(rs.fd())) return false;
+      return true;
+    });
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    lk.unlock();
+    if (stopped_by_string) finish = "stop";
+    if (finish == "abort") {
+      log(rq, usage, secs, "client gone");
+      return;
+    }
+    if (!ended) {  // a stop string (or nothing generated): flush the parsers
+      if (full) full->finish();
+      emit(deltas.finish(), true);
+    }
+
+    if (stream) {
+      const std::string fr = deltas.finish_reason(finish);
+      log(rq, usage, secs, fr.c_str());
+      event(final_delta.empty() ? "{}" : final_delta, fr.c_str());
+      if (include_usage)
+        rs.chunk("data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                 ",\"model\":" + json::quote(name) + ",\"choices\":[],\"usage\":" + usage.json() + "}\n\n");
+      rs.chunk("data: [DONE]\n\n");
+      rs.finish();
+      return;
+    }
+    const serve::MistralMessage m = full->message();
+    const std::string fr = full->finish_reason(finish);
+    log(rq, usage, secs, fr.c_str());
+    std::optional<std::string> content = m.content;
+    if (content && !p.stop.empty()) {  // cut at the first stop string, as the stream was
+      serve::StopFilter f(p.stop);
+      content = f.push(*content) + f.flush();
+    }
+    const std::string rq_json = m.reasoning ? json::quote(*m.reasoning) : "null";
+    std::string msg = "{\"role\":\"assistant\",\"content\":" + (content ? json::quote(*content) : std::string("null")) +
+                      ",\"reasoning_content\":" + rq_json + ",\"reasoning\":" + rq_json + ",\"tool_calls\":[";
+    for (size_t i = 0; i < m.tool_calls.size(); ++i)
+      msg += (i ? ",{" : "{") + std::string("\"id\":") + json::quote(m.tool_calls[i].id) +
+             ",\"type\":\"function\",\"function\":{\"name\":" + json::quote(m.tool_calls[i].name) +
+             ",\"arguments\":" + json::quote(m.tool_calls[i].arguments) + "}}";
+    msg += "]}";
+    rs.send(200, "application/json",
+            "{\"id\":\"" + id + "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
+                ",\"model\":" + json::quote(name) + ",\"choices\":[{\"index\":0,\"message\":" + msg +
+                ",\"logprobs\":null,\"finish_reason\":\"" + fr + "\"}],\"usage\":" + usage.json() + "}");
+  }
+
   void completion(const http::Request& rq, http::Response& rs) {
     const json::Value b = parse_body(rq);
     const json::Value* pv = field(b, "prompt");
     if (!pv) throw BadRequest("prompt is required");
     std::vector<int32_t> prompt;
+    // Nano: mistral_common's encode(text, bos=True) (text never yields control tokens); Qwen4 as before
+    auto encode = [&](const std::string& text) {
+      if (arch != Arch::Nano) return tk.encode(text, true);
+      std::vector<int32_t> ids{mchat->bos};
+      tk.encode(text, false, ids);
+      return ids;
+    };
     if (pv->is_string()) {
-      prompt = tk.encode(pv->as_string(), true);
+      prompt = encode(pv->as_string());
     } else if (pv->is_array() && pv->size() > 0 && (*pv)[0].is_int()) {
       for (const auto& x : pv->as_array()) {
         const int64_t t = x.as_int();
@@ -529,7 +812,7 @@ struct Server {
         prompt.push_back(static_cast<int32_t>(t));
       }
     } else if (pv->is_array() && pv->size() == 1 && (*pv)[0].is_string()) {
-      prompt = tk.encode((*pv)[0].as_string(), true);
+      prompt = encode((*pv)[0].as_string());
     } else {
       throw BadRequest("prompt must be a string, a list of one string, or a list of token ids");
     }
@@ -556,10 +839,12 @@ struct Server {
     std::unique_lock<std::mutex> lk(mu);
     if (stream) rs.begin_stream(200, "text/event-stream");
     const auto t0 = std::chrono::steady_clock::now();
-    std::string finish = generate(prompt, p, [&](int32_t t) {
+    std::string finish = generate(prompt, p, [&](int32_t t, bool) {
       ++usage.completion;
-      const bool end = !p.ignore_eos && (t == tk.eos_id() || t == tk.pad_id());
-      if (!end && !send_text(stop.push(dec.push(t)))) return false;
+      const bool end = !p.ignore_eos && is_end_id(t);
+      // Nano: control tokens are not text (vLLM's skip_special_tokens default)
+      const bool skip = end || (arch == Arch::Nano && tk.is_special(t));
+      if (!skip && !send_text(stop.push(dec.push(t)))) return false;
       if (stop.stopped()) {
         stopped_by_string = true;
         return false;
@@ -605,6 +890,49 @@ void on_signal(int) {
   if (g_server) g_server->stop();
 }
 
+// config.json: Qwen4; params.json + tekken.json without config.json: NemoChonk Nano.
+Arch detect_arch(const std::string& dir) {
+  auto exists = [&](const char* f) { return std::ifstream(dir + "/" + f).good(); };
+  if (exists("config.json")) return Arch::Qwen4;
+  if (exists("params.json") && exists("tekken.json")) return Arch::Nano;
+  throw std::runtime_error("cannot tell the model type of " + dir +
+                           " (config.json: Qwen4-35B-A3B; params.json + tekken.json: NemoChonk Nano)");
+}
+
+int run_server(Server& s, const std::string& host, int port, const std::function<void()>& cleanup = {}) {
+  http::Server http(host, port, [&](const http::Request& rq, http::Response& rs) { s.handle(rq, rs); });
+  g_server = &http;
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+  std::fprintf(stderr, "listening on %s:%d (model %s, context %d)\n", host.c_str(), port, s.name.c_str(), s.capacity);
+  http.run();
+  std::fprintf(stderr, "stopping\n");
+  std::lock_guard<std::mutex> lk(s.mu);  // let a running generation end
+  if (cleanup) cleanup();
+  return 0;
+}
+
+int run_nano(int argc, char** argv, const std::string& packs, const std::string& model_dir, const std::string& host,
+             int port) {
+  const auto tk = tok::Tokenizer::from_dir(model_dir);
+  rt::Cluster cl(2, false);
+  model::NanoOptions opt;
+  opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
+  opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
+  model::Nano nano(cl, packs, opt);
+  std::fprintf(stderr, "loaded in %.1f s\n", nano.load_seconds());
+  NanoEngine eng(nano);
+  Server s(eng, Arch::Nano, tk, arg(argc, argv, "--served-model-name", "nemochonk-nano"), opt.capacity);
+  s.mchat = std::make_unique<tok::MistralChat>(tok::MistralChat::from_dir(tk, model_dir));
+  s.end_ids = {tk.eos_id()};  // </s>
+  s.defaults.temperature = 1.0f, s.defaults.top_p = 1.0f, s.defaults.top_k = 0, s.defaults.min_p = 0.005f;
+  s.spec = arg(argc, argv, "--spec", "1") != "0";
+  s.reuse = arg(argc, argv, "--reuse", "1") != "0";
+  if (!eng.has_spec()) std::fprintf(stderr, "speculative decoding: not available for this model yet\n");
+  if (!eng.has_snapshot()) std::fprintf(stderr, "prefix reuse: not available for this model yet\n");
+  return run_server(s, host, port);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -619,13 +947,15 @@ int main(int argc, char** argv) {
   try {
     const std::string host = arg(argc, argv, "--host", "127.0.0.1");
     const int port = std::stoi(arg(argc, argv, "--port", "8000"));
+    if (detect_arch(model_dir) == Arch::Nano) return run_nano(argc, argv, packs, model_dir, host, port);
     const auto tk = tok::Tokenizer::from_dir(model_dir);
     rt::Cluster cl(2, false);
     model::Qwen4Options opt;
     opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
     opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
-    model::Qwen4 eng(cl, packs, opt);
-    std::fprintf(stderr, "loaded in %.1f s\n", eng.load_seconds());
+    model::Qwen4 qwen(cl, packs, opt);
+    std::fprintf(stderr, "loaded in %.1f s\n", qwen.load_seconds());
+    Qwen4Engine eng(qwen);
     // Vision tower on both cards: each encodes into its own feature buffer (a few ms per image beats
     // a peer copy of the features). One image at a time, up to --image-max-pixels.
     const bool images = arg(argc, argv, "--images", "1") != "0";
@@ -642,10 +972,11 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "vision tower loaded in %.1f s (up to %d patches per image)\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count(), max_patches);
     }
-    Server s{eng, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity};
+    Server s(eng, Arch::Qwen4, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity);
+    s.end_ids = {tk.eos_id(), tk.pad_id()};  // <|im_end|>, <|endoftext|>
     s.spec = arg(argc, argv, "--spec", "1") != "0";
     s.reuse = arg(argc, argv, "--reuse", "1") != "0";
-    s.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(s.spec_cfg.max_draft)));
+    eng.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(eng.spec_cfg.max_draft)));
     s.image_tokens = opt.image_tokens;
     if (images)
       s.encode_image = [&](const Server::Image& im, int row) {
@@ -655,7 +986,7 @@ int main(int argc, char** argv) {
         std::vector<sycl::event> ev;
         for (int r = 0; r < cl.world(); ++r) {
           cl.q[r].memcpy(patch_dev[r], im.patches.data(), im.patches.size() * 2);
-          ev.push_back(vis[r]->encode(cl.q[r], patch_dev[r], grid, eng.image_buffer(r) + static_cast<size_t>(row) * 2048));
+          ev.push_back(vis[r]->encode(cl.q[r], patch_dev[r], grid, qwen.image_buffer(r) + static_cast<size_t>(row) * 2048));
         }
         for (auto& e : ev) e.wait();
       };
@@ -666,16 +997,9 @@ int main(int argc, char** argv) {
       if (f) s.pre = vision::config_from_json(json::parse(ss.str()));
       s.pre.max_pixels = std::min<int64_t>(s.pre.max_pixels, static_cast<int64_t>(max_patches) * 256);
     }
-    http::Server http(host, port, [&](const http::Request& rq, http::Response& rs) { s.handle(rq, rs); });
-    g_server = &http;
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "listening on %s:%d (model %s, context %d)\n", host.c_str(), port, s.name.c_str(), s.capacity);
-    http.run();
-    std::fprintf(stderr, "stopping\n");
-    std::lock_guard<std::mutex> lk(s.mu);  // let a running generation end
-    for (int r = 0; r < static_cast<int>(patch_dev.size()); ++r) sycl::free(patch_dev[r], cl.q[r]);
-    return 0;
+    return run_server(s, host, port, [&] {
+      for (int r = 0; r < static_cast<int>(patch_dev.size()); ++r) sycl::free(patch_dev[r], cl.q[r]);
+    });
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;
