@@ -22,7 +22,7 @@
 namespace b70 {
 
 struct MoeMxfp4Shape {
-  int M;     // tokens (1..8)
+  int M;     // tokens (decode: 1..8, prefill: any >= 1)
   int K;     // latent size (input of W1, output of W2)
   int I;     // expert hidden size on this card
   int E;     // experts
@@ -39,7 +39,7 @@ struct MoeMxfp4Args {
   const uint8_t* s2;       // [E, K, I/32] E8M0
   const float* topk_w;     // [M, topk]
   const int32_t* topk_ids; // [M, topk]
-  float* workspace;        // moe_mxfp4_workspace_bytes()
+  float* workspace;        // moe_mxfp4_workspace_bytes() / moe_mxfp4_prefill_workspace_bytes()
 };
 
 size_t moe_mxfp4_workspace_bytes(const MoeMxfp4Shape& s);
@@ -58,9 +58,12 @@ sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMx
 // result does not depend on the other rows (M, chunking and routing of other tokens do not change it).
 //
 // Tokens are processed in passes of at most `chunk` tokens (0: kMoeMxfp4PrefillChunk); every pass
-// reads the touched experts' weights once. The workspace scales with min(M, chunk) (about 7 KB per
-// (token, slot) row: grouped x, h and the per-slot outputs). Pass the same chunk to both calls.
-// Shape: K % 128 == 0, I % 128 == 0, topk >= 1. Pointers: weights, x, out and workspace 64-byte aligned.
+// reads the touched experts' weights once. The workspace scales with min(M, chunk): 7 KB per
+// (token, slot) row (h, and the per-slot outputs sharing memory with the grouped x), 147 MB at the
+// default chunk, 294 MB at chunk 4096 (one pass up to M = 4096: 4.0 instead of 5.4 ms there). Pass the
+// same chunk to both calls; a workspace sized for some M serves every smaller M.
+// Shape: K and I multiples of 256, E <= 4096, 1 <= topk <= E. Pointers: weights, x, out and workspace
+// 64-byte aligned.
 constexpr int kMoeMxfp4PrefillChunk = 2048;
 bool moe_mxfp4_prefill_supported(const MoeMxfp4Shape& s);
 size_t moe_mxfp4_prefill_workspace_bytes(const MoeMxfp4Shape& s, int chunk = 0);

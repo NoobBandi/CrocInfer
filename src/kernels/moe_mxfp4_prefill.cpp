@@ -38,7 +38,6 @@ namespace {
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
-using kc::G;
 
 constexpr int kRB = 6;        // 8-row DPAS blocks per tile
 constexpr int kTM = 8 * kRB;  // rows per tile
@@ -88,9 +87,11 @@ MoeMx4PfWs mx4pf_layout(const MoeMxfp4Shape& s, int mc, void* base) {
   w.tile_e = reinterpret_cast<int32_t*>(take(T * 4));
   w.tile_r0 = reinterpret_cast<int32_t*>(take(T * 4));
   w.tile_n = reinterpret_cast<int32_t*>(take(T * 4));
-  w.xg = reinterpret_cast<uint16_t*>(take(R * s.K * 2));
+  // y shares its memory with xg: xg is dead once up has run, and down (which writes y) runs after it
+  char* xy = take(R * s.K * 4);
+  w.xg = reinterpret_cast<uint16_t*>(xy);
+  w.y = reinterpret_cast<float*>(xy);
   w.h = reinterpret_cast<uint16_t*>(take(R * s.I * 2));
-  w.y = reinterpret_cast<float*>(take(R * s.K * 4));
   w.bytes = o;
   return w;
 }
@@ -421,8 +422,9 @@ struct MoeMx4PfGemmKernel {
 }  // namespace
 
 bool moe_mxfp4_prefill_supported(const MoeMxfp4Shape& s) {
-  return s.M >= 1 && s.E >= 1 && s.topk >= 1 && s.topk <= s.E && s.E <= 4 * kScanWg && s.K % 128 == 0 && s.I % 128 == 0 &&
-         (s.K / 16) % kGemmWg == 0 && (s.I / 16) % kGemmWg == 0;
+  // K, I: whole 64-K weight loads and 16-column blocks in work-groups of kGemmWg
+  return s.M >= 1 && s.E >= 1 && s.topk >= 1 && s.topk <= s.E && s.E <= 4 * kScanWg && s.K % (16 * kGemmWg) == 0 &&
+         s.I % (16 * kGemmWg) == 0;
 }
 
 size_t moe_mxfp4_prefill_workspace_bytes(const MoeMxfp4Shape& s, int chunk) {

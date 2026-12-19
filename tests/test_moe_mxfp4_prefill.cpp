@@ -331,8 +331,8 @@ int main(int argc, char** argv) {
   // 3. timing
   if (iters > 0) {
     const double wbytes = 2.0 * E * (static_cast<double>(I) * K / 2 + static_cast<double>(I) * K / 32);
-    for (int M : {64, 256, 1024, 4096}) {
-      for (int skew = 0; skew <= 1; ++skew) {
+    for (int M : {64, 256, 1024, 4096, 8192}) {
+      for (int skew = 0; skew <= (M <= 4096 ? 1 : 0); ++skew) {
         const Routing r = make_routing(M, false, skew, g);
         std::vector<int> cnt(E, 0);
         for (int v : r.ids) cnt[v]++;
@@ -343,8 +343,10 @@ int main(int argc, char** argv) {
         const double flop = 2.0 * 2.0 * M * T * static_cast<double>(I) * K;
         std::printf("  M=%d %s: %.0f us, %.0f GB/s of touched weights, %.1f TFLOP/s\n", M, skew ? "skewed" : "uniform", t.us,
                     wbytes * touched / E / t.us / 1e3, flop / t.us / 1e6);
-        if (M == 4096 && !skew) {
-          std::printf("  M=4096 chunk 4096:\n");
+        if (M >= 4096 && !skew) {
+          std::printf("  M=%d chunk 4096 (workspace %.0f MB vs %.0f MB):\n", M,
+                      b70::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}, 4096) / 1e6,
+                      b70::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}) / 1e6);
           run_prefill(d, r, M, false, 4096, iters);
         }
       }
