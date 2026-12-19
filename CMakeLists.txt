@@ -70,6 +70,16 @@ add_library(b70_tokenizer STATIC src/tokenizer/pretokenize.cpp src/tokenizer/tok
             src/tokenizer/chat_template.cpp)
 target_link_libraries(b70_tokenizer PUBLIC b70_io)
 
+# Image preprocessing for the vision tower (decode, smart_resize, antialiased bicubic, patchify): CPU only.
+# Precise FP so the resize weights and the normalization round exactly as torch does.
+add_library(b70_vision STATIC src/vision/image_preprocess.cpp src/vision/stb_image_impl.cpp)
+target_include_directories(b70_vision PUBLIC src PRIVATE third_party)
+target_link_libraries(b70_vision PUBLIC b70_io)
+target_compile_options(b70_vision PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
+add_executable(test_image_preprocess tests/test_image_preprocess.cpp)
+target_link_libraries(test_image_preprocess b70_vision)
+target_compile_options(test_image_preprocess PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
+
 add_executable(b70-tokenize src/tools/tokenize.cpp)
 target_link_libraries(b70-tokenize b70_tokenizer)
 
