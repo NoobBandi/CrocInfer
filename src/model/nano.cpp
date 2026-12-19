@@ -90,7 +90,7 @@ struct Nano::Rank {
   template <typename T>
   T* dev(size_t n) {
     T* p = sycl::malloc_device<T>(n, *q);
-    if (!p) throw std::runtime_error("Nano: device allocation failed");
+    if (!p) throw std::runtime_error(rt::device_alloc_error("Nano", r, n * sizeof(T)));
     owned.push_back(p);
     return p;
   }
@@ -322,7 +322,7 @@ struct Nano::Rank {
     constexpr size_t tail = static_cast<size_t>(D::kD) * (kGdpProj - kGdpProjQ) * 2;
     if (!qtmp) {
       qtmp = static_cast<uint8_t*>(sycl::aligned_alloc_device(256, wb + sb + tail, *q));
-      if (!qtmp) throw std::runtime_error("Nano: device allocation failed");
+      if (!qtmp) throw std::runtime_error(rt::device_alloc_error("Nano", r, wb + sb + tail, false));
     }
     kn_bf16_to_mx8(*q, g.in_proj.w, kGdpProj, D::kD, kGdpProjQ, qtmp, qtmp + wb);
     q->ext_oneapi_memcpy2d(qtmp + wb + sb, (kGdpProj - kGdpProjQ) * 2, g.in_proj.w + kGdpProjQ, kGdpProj * 2,
@@ -401,7 +401,7 @@ struct Nano::Rank {
   }
   void* adev(size_t bytes) {  // 64-byte aligned device memory
     void* p = sycl::aligned_alloc_device(64, std::max<size_t>(bytes, 64), *q);
-    if (!p) throw std::runtime_error("Nano: device allocation failed");
+    if (!p) throw std::runtime_error(rt::device_alloc_error("Nano", r, bytes));
     owned.push_back(p);
     return p;
   }
@@ -443,11 +443,13 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   if (cl_.world() != 2) throw std::runtime_error("Nano: needs two ranks");
   const auto t0 = std::chrono::steady_clock::now();
   const std::string prefix = pack_dir + "/nano-95b-a7b.";
-  host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   if (opt_.capacity < 64 || opt_.capacity % 64 || opt_.capacity > kNanoMaxCapacity)
-    throw std::runtime_error("Nano: capacity must be a multiple of 64, at most " + std::to_string(kNanoMaxCapacity));
+    throw std::runtime_error("Nano: capacity " + std::to_string(opt_.capacity) + " must be a multiple of 64 in 64.." +
+                             std::to_string(kNanoMaxCapacity));
   if (opt_.prefill_chunk < 16 || opt_.prefill_chunk > 4096 || opt_.prefill_chunk % 8)
     throw std::runtime_error("Nano: prefill_chunk must be 16..4096, a multiple of 8");
+  io::require_pack_set(pack_dir, "nano-95b-a7b");
+  host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, kMtpSite + 4);
   par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * kPartW, kPfSites);
   for (int r = 0; r < 2; ++r) rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);

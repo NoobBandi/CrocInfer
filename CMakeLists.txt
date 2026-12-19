@@ -7,6 +7,13 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 add_compile_options(-Wall)
+include(GNUInstallDirs)
+# Relocatable binaries: b70-serve finds libb70_vision_attn.so through $ORIGIN, next to itself in the
+# build tree and in ../lib of an install prefix (cmake --install build --prefix DIR), so either
+# directory works wherever it is mounted. The oneAPI runtime comes from the image's LD_LIBRARY_PATH.
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+file(RELATIVE_PATH B70_BIN_TO_LIB "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
+set(CMAKE_INSTALL_RPATH "$ORIGIN/${B70_BIN_TO_LIB}")
 # SYCL targets link b70_sycl: ahead-of-time compile for Battlemage G31 (Arc Pro B70) only. Host-only
 # code (loader, packer, tokenizer) is built without -fsycl.
 add_library(b70_sycl INTERFACE)
@@ -130,7 +137,7 @@ target_include_directories(b70_model PUBLIC src)
 target_link_libraries(b70_model PUBLIC b70_rt b70_kernels b70_layers)
 # Vision attention: 256 registers per thread. The AOT build ignores the per-kernel grf_size property
 # (every kernel compiles with 128), so this one kernel is a shared library of its own whose device code
-# is compiled with the large register file (libb70_vision_attn.so, found through the build RPATH).
+# is compiled with the large register file (libb70_vision_attn.so, found through the $ORIGIN RPATH).
 add_library(b70_vision_attn SHARED src/kernels/vision_attn.cpp)
 target_include_directories(b70_vision_attn PUBLIC include)
 target_compile_options(b70_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen)
@@ -162,3 +169,7 @@ target_link_libraries(test_mistral_parser b70_server)
 add_executable(probe_graph2 tests/probe_graph2.cpp)
 target_include_directories(probe_graph2 PRIVATE src)
 target_link_libraries(probe_graph2 b70_rt)
+
+# ---- install: the user-facing tools and the shared library they load ----------------------------------
+install(TARGETS b70-serve b70-pack b70-run b70-tokenize b70-nano-check RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS b70_vision_attn LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
