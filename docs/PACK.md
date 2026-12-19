@@ -116,7 +116,7 @@ multiplies by 256 internally. BF16 stays BF16 unless the pack is written with `-
 The runtime picks the kernel per projection from the entry's dtype: BF16 `kn` -> gemv_kn, F8_E4M3 `kn`
 (+ `<name>_scale`, `kn_col_scale`) -> gemv_small; metadata `dense_fp8` records the options used.
 
-### Why KN for BF16 too (gemv_kn vs row_gemv, measured 2026-12-16)
+### Why KN for BF16 too (gemv_kn vs row_gemv)
 
 Every BF16 projection is stored KN. The alternative, the source orientation [N, K] read by `row_gemv`
 (include/b70/gemv_bf16.h, used by the HC and PLE layer kernels on checkpoint tensors), was measured
@@ -158,11 +158,11 @@ skinny shapes (2048x16, 8192x4, 2048x1: 180 calls) cost ~0.4 ms per token at any
 `b70-pack ... --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]` stores every BF16 KN
 projection that passes the filters as F8_E4M3 `kn` under its usual name plus `<name>_scale`, F32 [N],
 layout `kn_col_scale` (w[k, n] = fp8[k, n] * scale[n]), which is gemv_small's `scale_per_col` input.
-The conversion is the vLLM plugin's dense_fp8.py, bit for bit (checked against torch's float8_e4m3fn
-cast by `tests/pack_check.py --synthetic --dense-fp8`): scale[n] = max(amax_k |w[n, k]|, 1e-12) / 448
+The conversion is checked bit for bit against torch's float8_e4m3fn cast by
+`tests/pack_check.py --synthetic --dense-fp8`: scale[n] = max(amax_k |w[n, k]|, 1e-12) / 448
 over this rank's K slice (row-split tensors: each rank scales its own half), fp8 = round-to-nearest-even
-of clamp(w / scale, +-448). The plugin ran the same conversion in production with NLL on fixed text
-en/zh/code 1.926/1.266/0.881 (BF16) -> 1.934/1.261/0.877 (FP8).
+of clamp(w / scale, +-448). The same conversion on the vLLM XPU path moved the NLL on three fixed
+texts en/zh/code from 1.926/1.266/0.881 (BF16) to 1.934/1.261/0.877 (FP8).
 
 Filters (src/tools/pack_plan.h `PlanOptions`):
 - shape: gemv_small's per-column XMX rule (`gemv_small::check`, `choose`): N >= 64, N % 16 == 0,
@@ -170,9 +170,9 @@ Filters (src/tools/pack_plan.h `PlanOptions`):
   stay BF16 for gemv_kn.
 - `--dense-fp8-skip` (searched regex on the pack name), default
   `(^|\.)mlp\.gate\.weight$|shared_expert_gate\.weight$|^mtp\.`: the MoE router (routing precision,
-  the plugin's default skip) and MTP (the plugin kept it BF16 in the measurement above).
+  kept BF16 in the vLLM measurement above) and MTP (also BF16 there).
 - `--dense-fp8-min-numel` (per-rank K * N), default 0: everything else is converted, as in the
-  deployed plugin (QWEN4_XPU_GEMV_MIN_NUMEL=0).
+  vLLM measurement above.
 
 Real packs (`test_gemv_kn pack BF16PACK FP8PACK`, 17 tensors of layers 0, 1, 3 and lm_head): gemv_small
 on the FP8 pack matches the dequantised reference to ~1e-7 rel_l2 (the scale convention is right), and

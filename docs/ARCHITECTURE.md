@@ -1,0 +1,303 @@
+# Architecture
+
+This document describes how CrocInfer is put together: the process and card model, the runtime, the
+weight packs, the kernel layer, the per-step SYCL graphs, the two model runners, the server, and what
+it takes to add a model. File names are relative to the repository root. The model math itself is
+specified elsewhere: [NANO_ARCH.md](NANO_ARCH.md) for NemoChonk Nano, [../ref/oracle/README.md](../ref/oracle/README.md)
+for Qwen4-35B-A3B; the pack format is in [PACK.md](PACK.md).
+
+## Process and card model
+
+One process drives both B70s. `rt::Cluster` (src/runtime/cluster.h) takes the first two Level Zero
+GPUs that `ONEAPI_DEVICE_SELECTOR` leaves visible, builds **one SYCL context over both**, and one
+in-order queue per card. Card r is tensor-parallel rank r. There is no oneCCL, no MPI and no second
+process: both queues are fed from one host thread, and the cards meet only through host USM that both
+can read and write.
+
+Each model is split across the two cards by hand (tensor parallelism of degree 2). The split follows
+the model's own structure so that every dependency inside a mixer or an FFN stays on one rank and the
+ranks only exchange the summed outputs of row-parallel projections:
+
+| | Qwen4-35B-A3B | NemoChonk Nano |
+|---|---|---|
+| attention | 8 of 16 query heads per rank, KV head r (q head h reads KV head h / 8) | 8 of 16 query heads per rank; the single KV head and the DSA indexer replicated |
+| linear-attention mixer | Gated DeltaNet: key heads 8r..8r+7, value heads 16r..16r+15 | Gated DeltaProduct: 12 of 24 heads |
+| output projections | row split (input rows of the rank's heads); partials all-reduced | the same |
+| routed experts | every expert on both ranks, half of each expert's intermediate dimension | every expert on both ranks, half of each expert's hidden (4096 -> 2 x 2048) |
+| shared expert / dense FFN | intermediate halves | hidden halves |
+| router, norms, residual mixing | replicated | replicated (router, latent down-projection, wide-residual logits) |
+| lm_head | vocabulary halves (124160 rows each) | vocabulary halves (131072 rows each) |
+| host memory | the 20.5 GB PLE n-gram table | the token embedding table |
+
+Replicated work is computed on both ranks with deterministic kernels, so both ranks reach the same
+values (the same routing, the same sparse-attention selections, the same sampled token) without
+exchanging them. After every step the host checks that both ranks picked the same tokens.
+
+The split rules for Qwen4 are in [PACK.md](PACK.md); those for Nano are in the header comment of
+src/tools/nano_pack_plan.h.
+
+## Runtime (src/runtime)
+
+**`rt::Weights`** loads one pack file. A device pack is uploaded into the card's device memory in
+allocations of at most 512 MB, tensors in file order and never split (GEMVs that replayed on
+L2-resident weights ran 2-4x slower out of one 19 GB allocation, presumably from address-translation
+reach). The host pack is not copied: it stays a read-only file mapping, faulted in at load and
+`mlock`ed, and host code gathers the rows each step needs (so the container needs
+`--ulimit memlock=-1:-1`). It is deliberately not host USM: an allocation that size is bound into both
+cards' GPU address spaces, and when the kernel migrated or reclaimed any of its pages the driver
+rebound the whole range before the next submission, which stalled decode steps for seconds.
+
+**`rt::AllReduce`** sums fp32 (or bf16) partials of up to 8 rows across the two cards during decode.
+Each rank stores its partial into a host-USM slot, publishes per-work-group flags with system-scope
+fences, spins on the peer's flags and sums both partials in a fixed order (rank 0's first), so both
+ranks get the same bits. The boards have no PCIe atomics to the CPU, hence plain stores, fences and
+flags. Properties that matter for graphs:
+
+- every call site in a step has its own slot (`site`), and the step number comes from a per-rank
+  device counter that `end_step()` increments on the device, so kernel arguments never change between
+  steps and a recorded graph can be replayed as is;
+- `barrier()` is a rendezvous on the same flags; the ranks synchronise only this way, never through
+  cross-queue events, so neither card's graph waits on the other's events;
+- every spin is bounded (about 0.1-0.5 s, far below the `xe` driver's 5 s job timeout); a timeout
+  records an error that `check()` turns into an exception on the host.
+
+**`rt::CopyExchange`** all-reduces the large partials of prefill on a second in-order queue per card
+that carries only copies, so the transfer overlaps compute: `send()` copies the rank's partial into
+host USM (D2H), `post()` copies the peer's slot into this card (H2D) behind a cross-device event, and
+`reduce()` sums both on the compute queue in the same fixed order as `AllReduce`. Peer-to-peer copies
+were measured no faster than this host-USM path on the tested boards.
+
+## Weight packs
+
+`b70-pack` (src/tools/pack.cpp) converts the official checkpoint once into three files: one per card,
+holding the replicated tensors and that card's half of every split tensor, and one host file. It picks
+the model from the directory (`config.json`: Qwen4; `params.json` + `tekken.json`: Nano), takes the
+per-tensor rules from a pack plan (src/tools/pack_plan.cpp, src/tools/nano_pack_plan.cpp), refuses to
+write if any source tensor (except the vision tower) is left unconsumed, and stores every tensor in the
+layout and dtype its kernel reads (KN projections, stacked experts, block or per-column scales). Every
+tensor is 4 KiB aligned and CRC-32C checked; the metadata carries the source `config.json` or
+`params.json`, so the runtime needs no other file for the dimensions. The format is in
+[PACK.md](PACK.md).
+
+Loading does no format conversion of the pack data. The runners do build a few derived device tensors
+at load time: Qwen4 concatenates projections that read the same input into one weight (for example
+`in_proj_qkv | in_proj_z` of a Gated DeltaNet layer, the router next to `shared_expert_gate`), and Nano
+by default quantises the BF16 GDP input projection to MXFP8 and keeps an MXFP8 copy of `lm_head` for
+the MTP drafts (`NanoOptions::fp8_in_proj`, `fp8_draft_head`).
+
+## Kernel layer (include/b70, src/kernels)
+
+Every hot op is a kernel of its own: GEMVs for small M (FP8 with block or per-column scales, BF16 on
+DPAS, MXFP8), DPAS GEMMs for prefill, MoE for decode and grouped by expert for prefill (block-FP8 and
+MXFP4), Gated DeltaNet and Gated DeltaProduct in decode and chunked form, attention, the QSA and DSA
+indexers with on-device top-k, the hyper-connection and wide-residual glue, PLE, RMSNorm, and the
+split-vocabulary sampler. Each header in include/b70 states its math and its contract:
+
+- **Raw device pointers, shapes and a `sycl::queue`.** No framework types, and no allocation inside a
+  kernel call. Scratch memory and workspaces come from the caller, sized by `*_workspace_bytes()` /
+  `*_scratch_*()` functions for the largest shape; counters are zeroed once after allocation and every
+  call leaves them at zero again, so calls in sequence on an in-order queue can share them.
+- **Deterministic.** Reductions run in a fixed order: split-K partials are summed in slice order by
+  the last-arriving work-group or by a second kernel, and top-k selections break ties toward the lower
+  index. The same inputs give the same bits on every run and on both cards, which is what lets
+  replicated work stay replicated.
+- **Graph-safe.** A call only submits kernels: no wait, no host synchronisation, no host-side reading
+  of results. Values that change from step to step (positions, sequence lengths, the sampler's step
+  and seed) are read from device memory, and launch geometry is fixed (sized for the capacity), so a
+  recorded graph stays valid while the sequence grows.
+
+Every kernel has a test against a CPU reference in tests/ (`test_*`); most also time the kernel.
+`libb70_gemv` (src/capi/gemv_c.cpp) exposes the FP8 GEMV through a C ABI for use from another runtime.
+include/b70/persistent.h is an experimental persistent-kernel runtime; the model runners do not use it.
+
+## One SYCL graph per step
+
+A decode or verify step of M = 1..8 rows is recorded once per card as a SYCL graph and then replayed.
+Per step the host writes one small input block into host USM (tokens, positions, the step counter and
+the seed; for Qwen4 also the PLE embedding rows it gathered, for Nano the token-embedding rows), copies
+it to each card, replays both graphs, and reads back the sampled tokens.
+
+For a replay to be correct, everything that varies must be device-side:
+
+- tokens and positions come from the input block; attention, the indexers and the KV appends read the
+  positions on the device;
+- the sampler reads its step and seed from device words (`LmSampleParams::step_dev` / `seed_dev`), so
+  one graph serves every seed;
+- the all-reduce step counter advances on the device (`AllReduce::end_step()`);
+- the two cards meet only through host-USM flags (all-reduce sites and the sampling barrier), never
+  through events of the other queue;
+- in a speculative verify step, accepting drafts and rolling state back are device kernels (Qwen4).
+
+The graphs are keyed by what the recording fixes: for Qwen4 (M, step mode, temperature, top-k, top-p),
+at most 64 kept and the least recently used dropped; for Nano (M, verify, number of draft rows,
+temperature, top-p, top-k, min-p) and separate keys for MTP steps, at most 128 kept. Steps with check
+hooks, probes or profiling run eagerly. On Qwen4 decode, graphs alone were measured at about 1% (the
+step is kernel-bound, not launch-bound).
+
+## Model runners (src/model)
+
+Each model has a hand-written forward pass on both cards: `model::Qwen4` (src/model/qwen4.cpp) and
+`model::Nano` (src/model/nano.cpp). Both expose the same shape of interface:
+
+- `reset()`, `position()`;
+- `step(tokens, M, ...)`: M = 1..8 consecutive tokens of the one sequence, next token of every row;
+- `prefill(tokens, n, next)`: a prompt in chunks of hundreds of rows, no logits; `next` is the token
+  after the last one (the MTP layer pairs each row with its following token);
+- `save_prefix()` / `restore_prefix()`: one prefix snapshot;
+- `set_mtp()`, `spec_start()`, `spec_cycle()`: speculative decoding with the model's MTP layer.
+
+### Qwen4-35B-A3B
+
+40 layers on a hyper-connection residual of 4 streams (8192 wide): 30 Gated DeltaNet layers and 10
+full-attention layers (every fourth) with a QSA token indexer; every layer has a 256-expert top-8 MoE
+with a shared expert; layer 1 also has the PLE n-gram embedding. Per layer and rank in a decode step:
+
+```
+[layer 1] PLE (host-gathered n-gram rows, uploaded with the tokens)
+attn hyper-connection mix (replicated)
+GDN: GEMVs for qkv | z and a | b -> gdn_decode (conv, delta rule, gated norm) -> out_proj partial
+  or attention: one GEMV for q+gate | k | v | indexer qk -> QSA select -> attention -> o_proj partial
+all-reduce (fp32 partials -> bf16), combine fused with the next norm
+mlp hyper-connection mix, router + shared expert, routed experts (moe_decode) -> bf16 partial
+all-reduce, combine fused with the next layer's norm
+final mixer -> lm_head (vocabulary half) -> candidates -> rendezvous -> sample
+```
+
+**Prefill** runs passes of up to 2 x `prefill_chunk` rows (default 1024) as two micro-batches that take
+turns per layer (mixer A, mixer B, MoE A, MoE B), so one micro-batch computes while the other's partial
+crosses on the copy queues. Projections run on the DPAS GEMM, the routed experts grouped by expert
+(`moe_prefill`), the GDN in 64-token chunks, attention over the whole micro-batch with batched QSA
+selection, and the PLE batched. `B70_PF_COPY=0` falls back to kernel all-reduces on the compute queues.
+
+### NemoChonk-Nano-95B-A7B
+
+40 blocks on 3 wide-residual streams: 32 Gated DeltaProduct mixers and 8 sparse-MQA mixers with a DSA
+indexer (top 2048 positions); 28 blocks have a latent MoE (512 MXFP4 experts, top 10), 4 a dense FFN
+and 8 no FFN. The MoE is a "shortcut" MoE: its router and routed experts read the streams before the
+block's mixer. The runner uses that to put the routed experts before the mixer's exchange, so a block
+needs at most two all-reduces:
+
+```
+phase A: residual reads (mixer input; shortcut input for MoE blocks)
+         MoE: router + latent down-projection, top-10, this rank's half of the experts -> latent partial
+         mixer: GDP (12 heads) or sparse MQA (8 query heads) -> wo partial
+         one all-reduce of [mixer partial | latent partial]
+phase B: write the mixer output, read the FFN input
+         MoE: norm of the latent sum -> this rank's half of up_proj, + shared expert (MXFP8)
+         or dense FFN (MXFP8, clamped ReLU^2)
+         all-reduce
+phase C: write the FFN output, fused with the next block's reads (or the final readout)
+readout -> lm_head (vocabulary half) -> candidates -> rendezvous -> sample
+```
+
+**Prefill** runs chunks of `prefill_chunk` rows through all 40 blocks: BF16 projections on the DPAS
+GEMM, MXFP8 projections dequantised (exactly) to a BF16 buffer for the same GEMM, the chunked GDP
+kernel, the MXFP4 experts grouped by expert on DPAS, sparse-MQA scoring in passes of 128 rows, and
+kernel all-reduces on a ring of sites. With MTP on, the MTP layer then runs teacher-forced over the
+chunk to fill its own caches.
+
+### Speculative decoding and roll-back
+
+Both models carry their own MTP layer, with KV and indexer caches of its own. A verify step runs
+[last token | drafts] as one step of M = 1 + k rows; the longest prefix of drafts the model agrees with
+is kept, plus the model's own next token. Attention KV, indexer keys and pooled blocks are positional
+(row t = position t), so rejected rows are simply overwritten later. Only the recurrent states need
+roll-back: during a verify step the GDN / GDP kernels also write the state after every row, and the
+state after the last accepted row is copied back.
+
+- **Qwen4**: acceptance and roll-back are device kernels inside the verify graph (GDN recurrent and conv
+  states, and the PLE conv window), followed by the MTP layer on every row, which yields the first
+  draft for the next cycle. Further drafts are one-row MTP steps (their own graph); the host reads
+  each draft's probability and keeps drafting while the product of the MTP probabilities is at least
+  0.95, and keeps a draft while it is at least 0.4 (at most 7 drafts, `--max-draft`).
+- **Nano**: a fixed number of drafts per cycle (`--drafts`, 0..3, default 2; the checkpoint's MTP
+  depth is 3, one layer applied repeatedly). Depths 2 and up run one-row MTP steps from the previous
+  depth's output hidden; all drafts come from the MXFP8 copy of `lm_head`. The host compares the verify step's tokens with
+  the drafts, copies the GDP states of the accepted row back, then rewrites the MTP cache rows of the
+  accepted positions teacher-forced with the target's hidden states, which also gives the next first
+  draft. Single-row MXFP8 projections use the same XMX kernel as multi-row ones, so a row's sums have
+  the same bits in a plain step and in a verify step: greedy output with speculation is bit-identical
+  to plain decoding.
+
+With sampling, each verify row keeps its draft d with probability p(d) under the request's sampling
+distribution and otherwise samples that distribution without d (exact speculative sampling for a
+point-mass draft), so the output is distributed as plain sampling.
+
+### Prefix snapshot
+
+`save_prefix()` copies the recurrent state at the current position into device memory: for Qwen4 the
+GDN recurrent and conv states of the 30 GDN layers plus the PLE conv window and token context (about
+31 MB per card), for Nano the GDP recurrent and conv states (about 14 MB per card) and the last final
+hidden. Because the caches are positional, restoring the snapshot is all it takes to continue from that
+position. There is one snapshot.
+
+### Images (Qwen4 only)
+
+src/vision decodes and preprocesses images on the CPU (`data:` URLs; PNG, JPEG, GIF, BMP). The vision
+tower (src/model/qwen4_vision.cpp) runs on both cards, each into its own feature buffer; the features
+replace the image-pad embeddings during prefill, and `set_image_layout()` writes the M-RoPE positions of
+the image slots. The Nano vision tower is not packed.
+
+## Server (src/server)
+
+`b70-serve` (src/server/serve.cpp) is an OpenAI-compatible HTTP/1.1 server: one thread per
+connection, one request per connection, complete responses or server-sent events over chunked
+encoding. It binds `127.0.0.1` by default and has no authentication.
+
+The generate loop talks to an `Engine` interface: `reset`, `position`, `prefill`, `step`, plus
+capabilities a runner may report: prefix snapshots, speculative decoding (`spec_begin`, `spec_start`,
+`spec_cycle`) and image input. `Qwen4Engine` and `NanoEngine` adapt the two runners. One mutex admits
+one sequence at a time; other requests wait. Per request:
+
+1. Render the chat (src/tokenizer: the Qwen4 template, or tekken v15 for Nano) and tokenize.
+2. If the prompt starts with the snapshot's tokens (and images), restore the snapshot; otherwise
+   `reset()`.
+3. Run the rest of the prompt except its last token: `prefill()` for 16 tokens or more, else 8-row
+   steps. Save a new snapshot there.
+4. Step the last prompt token, which samples the first output token; then speculative cycles (or one
+   token per step with `--spec 0`) until end of turn, `max_tokens`, the capacity or a client
+   disconnect.
+
+Generated tokens go through output parsers that follow vLLM's: for Qwen4 the reasoning split at
+`</think>` and the XML tool-call parser ported from the checkpoint's `qwen4_detector.py`
+(src/server/text_stream.h, tool_parser.h); for Nano the `[THINK]` / `[TOOL_CALLS]` parser of vLLM's
+Mistral parsers (src/server/mistral_parser.h). Stop strings are held back until they can no longer
+match. The parsers are checked against the reference implementations by tests/*_check.py.
+
+## Adding a model
+
+There is no generic graph executor: a model is a hand-written forward pass. What a new model costs:
+
+1. **A pack plan** that names, splits and lays out every source tensor for the kernels that will read
+   it (src/tools/pack_plan.cpp and nano_pack_plan.cpp are the examples; about 400-600 lines each), and
+   the model detection in src/tools/pack.cpp.
+2. **Kernels** for every op the existing ones do not cover, each with a CPU-reference test. For Nano
+   this was most of the work: GDP (decode and chunked), sparse MQA with the DSA indexer, the MXFP4
+   latent MoE (decode and prefill), the MXFP8 GEMV and the wide-residual glue, about 7,000 lines with
+   their pack plan, check tool, chat renderer and output parser.
+3. **A runner** in src/model (qwen4.cpp is about 1,800 lines, nano.cpp about 1,100): weight binding,
+   caches, states and scratch for the chosen capacity; a `step()` for M <= 8 that records into a graph
+   (everything step-dependent read on the device, both ranks meeting only at all-reduce sites); a
+   chunked `prefill()`; snapshots; and, if the model has draft layers, the speculative loop with its
+   roll-back.
+4. **A reference** to check against layer by layer: a CPU exporter in ref/ that dumps activations,
+   and a check tool (`b70-run --oracle`, `b70-nano-check`).
+5. **Serving**: tokenizer and chat rendering in src/tokenizer, an `Engine` adapter, and the reasoning
+   and tool-call parsers for the model's output format.
+
+The split must also fit the model into 2 x 32 GB with room for its caches at the wanted context.
+
+## Design limits
+
+- **Batch 1.** One sequence at a time; further requests queue. One prefix snapshot, so a different
+  conversation in between starts over. A step runs at most 8 rows (Qwen4 at most 7 drafts, Nano 3).
+- **Two B70s only.** The world size is 2 throughout (`rt::kWorld`, the split rules, the exchanges);
+  the runners refuse any other count.
+- **AOT for bmg-g31 only.** Kernels are compiled ahead of time for `bmg-g31` (CMakeLists.txt); other
+  Xe2 parts are untested and other GPUs are not supported.
+- **Hand-written per-model forward passes.** Only Qwen4-35B-A3B-FP8 and NemoChonk-Nano-95B-A7B are
+  supported, each from its official checkpoint through its own pack plan, kernels and runner.
+- **Context:** up to 262144 tokens for Qwen4 and 262144 + 1024 for Nano (`--capacity`, a multiple of
+  64); the caches are allocated for the capacity at load.
+- **API:** no `logprobs`, no `n > 1`, no structured output; images only for Qwen4 and only as `data:`
+  URLs.

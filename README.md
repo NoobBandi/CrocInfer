@@ -39,6 +39,17 @@ XPU would need four B70s (estimated, not measured here).
 - **An OpenAI-compatible server** (`b70-serve`). It has reasoning and tool-call parsing that matches
   vLLM's parsers, prefix reuse across conversation turns, streaming, and image input for Qwen4.
 
+## Scope and limits
+
+- The models need exactly two B70 cards: not one, not more than two.
+- Batch 1: the server runs one sequence at a time, and further requests queue.
+- NemoChonk Nano has no image input (its vision tower is not packed); images work for Qwen4 only.
+- Kernels are compiled ahead of time for `bmg-g31` only.
+- The supported models are exactly the two listed above, each with its own hand-written forward pass.
+- Packs are made from the official checkpoints listed under Requirements.
+
+How the engine is built, and what these limits come from: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Requirements
 
 - Two Intel Arc Pro B70 cards (32 GB each). Kernels are compiled ahead of time for `bmg-g31` only;
@@ -185,7 +196,7 @@ src/tools/       b70-pack, b70-run, b70-nano-check, b70-tokenize
 tests/           kernel and model tests, parser and tokenizer checkers
 ref/             reference exporters (Hugging Face / mistral_common, CPU)
 docker/          pinned build image
-docs/            ROADMAP.md, PACK.md, NANO_ARCH.md, NANO_PLAN.md
+docs/            ARCHITECTURE.md, PACK.md, NANO_ARCH.md; history/ holds the development logs
 probes/, sim/, bench/   hardware probes, speculation simulator, baseline notes
 third_party/stb/ stb_image.h v2.30 (public domain / MIT)
 ```
