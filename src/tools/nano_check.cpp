@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
     rt::Cluster cl(2);
     model::NanoOptions nopt;
     nopt.fp8_in_proj = !std::getenv("NANO_BF16_IN_PROJ");  // env: keep the checkpoint's bf16 in_proj
+    nopt.fp8_draft_head = !std::getenv("NANO_BF16_DRAFT_HEAD");
     model::Nano nano(cl, packs, nopt);
     std::printf("loaded in %.1f s\n", nano.load_seconds());
 
@@ -228,6 +229,22 @@ int main(int argc, char** argv) {
         for (int i = 0; i < spec; ++i)
           std::printf("  depth %d: %d/%d accepted\n", i + 1, st.depth_ok[i], st.depth_tried[i]);
         bench = static_cast<int>(out.size());
+      }
+      if (spec >= 0) {  // the engine's own plain greedy decode of the same prompt
+        nano.reset();
+        nano.set_mtp(false);
+        int32_t c = static_cast<int32_t>(seq[prompt - 1]), t = 0;
+        nano.prefill(tok.data(), prompt - 1);
+        nano.step(&c, 1, &t);
+        std::vector<int32_t> plain{t};
+        while (plain.size() < out.size()) {
+          c = plain.back();
+          nano.step(&c, 1, &t);
+          plain.push_back(t);
+        }
+        int eq = 0;
+        while (eq < static_cast<int>(out.size()) && out[eq] == plain[eq]) ++eq;
+        std::printf("spec vs plain greedy: first %d of %zu tokens equal\n", eq, out.size());
       }
       int same = 0;
       while (same < static_cast<int>(out.size()) && prompt + same < static_cast<int>(seq.size()) && out[same] == seq[prompt + same]) ++same;

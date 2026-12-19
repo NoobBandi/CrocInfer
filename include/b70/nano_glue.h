@@ -86,5 +86,8 @@ sycl::event nano_rmsnorm(sycl::queue& q, const NanoNorm& d);
 //   nano_add_f32   : out = a + b
 sycl::event nano_relu2_bf16(sycl::queue& q, size_t n, uint16_t* x, float clamp = 16.0f);
 sycl::event nano_add_f32(sycl::queue& q, size_t n, const float* a, const float* b, float* out);
+// Load time: bf16 [N][K] row major -> MXFP8 (e4m3 [N][K], E8M0 [N][K/32]; per 32 inputs the scale
+// 2^ceil(log2(amax / 448)), RNE), the layout of gemv_mx8.
+sycl::event nano_nk_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int N, int K, uint8_t* w, uint8_t* s);
 
 }  // namespace b70

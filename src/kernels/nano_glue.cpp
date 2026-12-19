@@ -244,7 +244,48 @@ struct NanoAddKernel {
   }
 };
 
+// One work-item per (row n, block of 32 inputs): bf16 [N][K] -> e4m3 [N][K] + E8M0 [N][K/32].
+struct NanoNkToMx8Kernel {
+  const uint16_t* in;
+  uint8_t *w, *s;
+  int K;
+  void operator()(sycl::id<2> id) const {
+    const int n = static_cast<int>(id[0]), kb = static_cast<int>(id[1]);
+    const uint16_t* src = in + static_cast<size_t>(n) * K + kb * 32;
+    float v[32], amax = 0.f;
+    for (int i = 0; i < 32; ++i) {
+      v[i] = sycl::bit_cast<float>(static_cast<uint32_t>(src[i]) << 16);
+      amax = sycl::fmax(amax, sycl::fabs(v[i]));
+    }
+    int e = -127;
+    if (amax > 0.f) {
+      int x;
+      const float m = sycl::frexp(amax / 448.0f, &x);
+      e = sycl::clamp(m == 0.5f ? x - 1 : x, -127, 127);  // ceil(log2(amax / 448))
+    }
+    s[static_cast<size_t>(n) * (K / 32) + kb] = static_cast<uint8_t>(e + 127);
+    const float inv = sycl::ldexp(1.0f, -e);
+    uint8_t* o = w + static_cast<size_t>(n) * K + kb * 32;
+    for (int i = 0; i < 32; ++i) {
+      const float y = sycl::fmin(sycl::fabs(v[i] * inv), 448.0f);
+      uint32_t u = sycl::bit_cast<uint32_t>(y), code;
+      if (u < 0x3C800000u) {
+        code = static_cast<uint32_t>(sycl::rint(y * 512.0f));
+      } else {
+        u += 0x7FFFFu + ((u >> 20) & 1u);
+        code = (u >> 20) - (120u << 3);
+      }
+      o[i] = static_cast<uint8_t>((v[i] < 0.f && code ? 0x80u : 0u) | code);
+    }
+  }
+};
+
 }  // namespace
+
+sycl::event nano_nk_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int N, int K, uint8_t* w, uint8_t* s) {
+  if (K % 32 || N < 1) throw std::invalid_argument("nano_nk_bf16_to_mx8: bad shape");
+  return q.parallel_for(sycl::range<2>(N, K / 32), NanoNkToMx8Kernel{in, w, s, K});
+}
 
 sycl::event nano_relu2_bf16(sycl::queue& q, size_t n, uint16_t* x, float clamp) {
   if (n % 8) throw std::invalid_argument("nano_relu2_bf16: n % 8");

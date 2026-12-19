@@ -189,6 +189,7 @@ struct Nano::Rank {
   };
   std::vector<Blk> blk;
   const uint16_t *readout = nullptr, *norm = nullptr, *lm_head = nullptr;
+  Mx8 lm_head_q;  // NanoOptions::fp8_draft_head: MXFP8 copy of lm_head for the MTP drafts
   struct Mtp {
     const uint16_t *norm_e, *norm_h, *attn_norm, *ffn_norm, *out_norm;
     Mx8 linear;
@@ -492,6 +493,12 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     }
     R->readout = R->bf("readout"), R->norm = R->bf("norm");
     R->lm_head = W.get("output", Layout::RowMajor, DType::BF16).as<uint16_t>();
+    if (opt_.fp8_draft_head) {
+      const size_t n = static_cast<size_t>(D::kVocabRank) * D::kD;
+      uint8_t* w8 = static_cast<uint8_t*>(R->adev(n + n / 32));
+      nano_nk_bf16_to_mx8(*R->q, R->lm_head, D::kVocabRank, D::kD, w8, w8 + n);
+      R->lm_head_q = {w8, w8 + n, D::kVocabRank, D::kD};
+    }
     auto& mt = R->mtp;
     mt.norm_e = R->bf("mtp.norm_e"), mt.norm_h = R->bf("mtp.norm_h"), mt.attn_norm = R->bf("mtp.attn_norm");
     mt.ffn_norm = R->bf("mtp.ffn_norm"), mt.out_norm = R->bf("mtp.out_norm");
@@ -907,8 +914,17 @@ void Nano::head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float
   finish(M, out_tokens);
 }
 
-void Nano::submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp_in) {
-  if (hidden)
+void Nano::submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp_in, bool draft) {
+  if (hidden && draft && ranks_[0]->lm_head_q.w) {
+    for (auto& R : ranks_) {
+      GemvMx8 g;
+      g.M = M, g.K = D::kD, g.N = D::kVocabRank, g.x = hidden[R->r], g.ldx = D::kD, g.w = R->lm_head_q.w;
+      g.s = R->lm_head_q.s, g.y = R->logits, g.ldy = D::kVocabRank;
+      const auto c = gemv_mx8_choose(g);
+      if (!gemv_mx8_supported(g, c)) throw std::runtime_error("Nano: draft head gemv_mx8");
+      gemv_mx8(*R->q, g, c);
+    }
+  } else if (hidden)
     for (auto& R : ranks_) {
       GemvBf16 g;
       g.M = M, g.K = D::kD, g.N = D::kVocabRank, g.x = hidden[R->r], g.ldx = D::kD, g.w = R->lm_head;
@@ -1011,7 +1027,7 @@ void Nano::mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_ro
               submit_mtp(M, in, src_row, pos0, head_on);
               if (head_on) {
                 const uint16_t* hid[2] = {ranks_[0]->m_out, ranks_[1]->m_out};
-                submit_head(M, hid, greedy);
+                submit_head(M, hid, greedy, true);
               } else if (M <= D::kMaxM) {  // close the decode all-reduce step the head would have closed
                 ar_->end_step(0);
                 ar_->end_step(1);

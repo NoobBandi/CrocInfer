@@ -55,7 +55,10 @@ struct NanoOptions {
   int prefill_chunk = 1024;
   // Quantise the GDP in_proj (bf16 in the checkpoint, 57 MB per block and rank, a third of a decode
   // step's bytes) to MXFP8 at load time, all but its decay / beta columns.
-  bool fp8_in_proj = true;  // rows per prefill pass (activation buffers scale with it)
+  bool fp8_in_proj = true;
+  // MTP drafts read an MXFP8 copy of lm_head (+415 MB per card; the drafts are only proposals, the
+  // verify step's head stays bf16, so the output is unchanged).
+  bool fp8_draft_head = true;  // rows per prefill pass (activation buffers scale with it)
 };
 
 // Probe: rank 0's tensor `name` (the reference dump names: mixer_in, shortcut_in, mixer_out,
@@ -150,7 +153,7 @@ class Nano {
   // decode-sized calls: tokens, positions, the sampler's step and seed, embeddings, in one upload
   void upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp);
   void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
-  void submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp);
+  void submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp, bool draft = false);
   void finish(int M, int32_t* out_tokens);  // waits; the sampled tokens of the last head
   void submit_trunk(int M, const LmSampleParams& sp);
   void submit_mtp(int M, MtpIn in, int src_row, int pos0, bool head_on);
