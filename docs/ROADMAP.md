@@ -162,8 +162,12 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   11.4 D2H and 14.4 H2D). Left in prefill: the MoE at ~1.29 ms per 1024 rows against ~0.69 ms of
   weight reads (its fp32 slot outputs cost a 64 MB round trip), the FP8 GEMMs' pre-pass of x, the
   HC up projection and mix as two passes.
-  Open before G4, in order: image input (vision encoder); a 256K context (the llama-swap entry serves
-  262144).
+  256K context (2026-12-19, `b70-serve --capacity 262144`): 23.6 GB per card. Passphrase retrieval
+  from llama.cpp source code (greedy, reasoning effort low) passes at 32K (depth 0.5), 140K (0.25, 0.75)
+  and 256K tokens (0.1, 0.5, 0.9). Prefill 5103 / 3870 / 3285 tok/s at 32K / 140K / 256K (78 s for
+  256K tokens); decode after a 256K prompt 184 tok/s (1000 tokens, MTP). Prompts over the capacity get
+  HTTP 400.
+  Open before G4: image input (vision encoder).
 
 ## Oracle
 
