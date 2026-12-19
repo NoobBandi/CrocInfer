@@ -182,11 +182,10 @@ struct NanoHistKernel {
     const int lid = static_cast<int>(it.get_local_id(0));
     auto grp = it.get_group();
     uint32_t prefix = 0;
-    int pbits = 0, krem = kNanoTopK;
+    int pbits = 0;
     if (pass > 0) {
       prefix = static_cast<uint32_t>(*G(state + m * 4 + 0));
       pbits = *G(state + m * 4 + 1);
-      krem = *G(state + m * 4 + 2);
     }
     for (int i = lid; i < kBins * kHistCopies; i += kHistWg) h[i] = 0u;
     sycl::group_barrier(grp);
