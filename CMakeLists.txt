@@ -14,7 +14,7 @@ target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-
 
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
-            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp)
+            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -100,6 +100,21 @@ target_link_libraries(test_gemv_kn b70_kernels b70_layers b70_io)
 add_library(b70_model STATIC src/model/qwen4.cpp src/model/hc_kn.cpp)
 target_include_directories(b70_model PUBLIC src)
 target_link_libraries(b70_model PUBLIC b70_rt b70_kernels b70_layers)
+# Vision attention: 256 registers per thread. The AOT build ignores the per-kernel grf_size property
+# (every kernel compiles with 128), so this one kernel is a shared library of its own whose device code
+# is compiled with the large register file (libb70_vision_attn.so, found through the build RPATH).
+add_library(b70_vision_attn SHARED src/kernels/vision_attn.cpp)
+target_include_directories(b70_vision_attn PUBLIC include)
+target_compile_options(b70_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(b70_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen
+                    "SHELL:-Xs \"-device bmg-g31 -options -ze-opt-large-register-file\"")
+set_target_properties(b70_vision_attn PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(b70_vision STATIC src/model/qwen4_vision.cpp)
+target_include_directories(b70_vision PUBLIC src)
+target_link_libraries(b70_vision PUBLIC b70_kernels b70_io b70_vision_attn)
+add_executable(test_vision tests/test_vision.cpp)
+target_include_directories(test_vision PRIVATE tests)
+target_link_libraries(test_vision b70_vision)
 add_executable(b70-run src/tools/run.cpp)
 target_include_directories(b70-run PRIVATE tests)
 target_link_libraries(b70-run b70_model b70_tokenizer)
