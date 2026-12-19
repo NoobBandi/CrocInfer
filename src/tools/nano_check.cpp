@@ -2,7 +2,7 @@
 // Block-by-block check of the Nano forward against the reference dumps (ref/nano).
 //
 //   b70-nano-check --packs DIR --dump ref/dumps/nano/en [--rows 8] [--core-from-dump] [--mtp]
-//                  [--full [--prefill] [--gen N]]
+//                  [--full [--prefill] [--gen N]] [--bench N [--spec D]]
 //
 // --core-from-dump: every mixer's core output (the wo input: GDP gdp.norm_out, MQA attn.out, this
 // rank's columns) comes from the dump's prefill rows, so the residual, wo, router, experts, dense /
@@ -16,8 +16,12 @@
 // and the logits at the reference's top-20 ids (greedy_top20_*). With --core-from-dump only the MQA
 // cores come from the dump (GDP runs in the engine) and the decode phase is skipped. --prefill: the
 // prompt but its last token through prefill() (GEMM path), then step() on the last token.
+// --bench N: prefill the prompt, then N free-running greedy tokens on the device sampler: tok/s and
+// how many leading tokens equal the reference generation. --spec D: the same with MTP speculative
+// decoding of D drafts per cycle (greedy), and the acceptance.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -63,7 +67,7 @@ int main(int argc, char** argv) {
   std::string packs, dump;
   int rows = 8;
   bool core_dump = false, mtp = false, full = false, use_prefill = false;
-  int gen = 32;
+  int gen = 32, bench = 0, spec = -1;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--packs" && i + 1 < argc) packs = argv[++i];
@@ -73,9 +77,11 @@ int main(int argc, char** argv) {
     else if (a == "--mtp") mtp = true;
     else if (a == "--full") full = true;
     else if (a == "--prefill") use_prefill = true;
+    else if (a == "--bench" && i + 1 < argc) bench = std::atoi(argv[++i]);
+    else if (a == "--spec" && i + 1 < argc) spec = std::atoi(argv[++i]);
     else if (a == "--gen" && i + 1 < argc) gen = std::atoi(argv[++i]);
     else {
-      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--prefill] [--gen N]]\n");
+      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--prefill] [--gen N]] [--bench N [--spec D]]\n");
       return 2;
     }
   }
@@ -170,7 +176,43 @@ int main(int argc, char** argv) {
       route_rows = route_same = 0;
     };
 
-    if (full) {
+    if (bench > 0) {
+      probing = false;
+      std::vector<int32_t> tok(seq.begin(), seq.begin() + prompt - 1);
+      nano.set_mtp(spec >= 0);
+      auto t0 = std::chrono::steady_clock::now();
+      int32_t cur = static_cast<int32_t>(seq[prompt - 1]), nx = 0;
+      nano.prefill(tok.data(), prompt - 1, cur);
+      nano.step(&cur, 1, &nx);
+      const double ttft = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::vector<int32_t> out{nx};
+      t0 = std::chrono::steady_clock::now();
+      if (spec >= 0) {
+        model::Nano::SpecConfig sc;
+        sc.drafts = spec;
+        nano.spec_start(nx, sc);
+        while (static_cast<int>(out.size()) < bench) nano.spec_cycle(out);
+      } else {
+        for (int i = 1; i < bench; ++i) {
+          cur = out.back();
+          nano.step(&cur, 1, &nx);
+          out.push_back(nx);
+        }
+      }
+      const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (spec >= 0) {
+        const auto& st = nano.spec_stats();
+        std::printf("spec %d: %d cycles, %.2f tokens per cycle, draft acceptance %.1f%%\n", spec, st.cycles,
+                    static_cast<double>(out.size() - 1) / std::max(1, st.cycles), 100.0 * st.accepted / std::max(1, st.drafted));
+        for (int i = 0; i < spec; ++i)
+          std::printf("  depth %d: %d/%d accepted\n", i + 1, st.depth_ok[i], st.depth_tried[i]);
+        bench = static_cast<int>(out.size());
+      }
+      int same = 0;
+      while (same < static_cast<int>(out.size()) && prompt + same < static_cast<int>(seq.size()) && out[same] == seq[prompt + same]) ++same;
+      std::printf("prompt %d tokens: %.3f s to the first token; decode %d tokens in %.2f s = %.1f tok/s; "
+                  "first %d tokens equal the reference generation\n", prompt, ttft, bench - 1, dt, (bench - 1) / dt, same);
+    } else if (full) {
       const auto t20i = oracle::to_i64(oracle::load_npy(dump + "/greedy_top20_ids.npy"));
       const auto t20l = oracle::to_float(oracle::load_npy(dump + "/greedy_top20_logits.npy"));
       const int ngen = static_cast<int>(t20l.size() / 20);

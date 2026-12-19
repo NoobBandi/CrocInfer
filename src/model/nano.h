@@ -93,7 +93,27 @@ class Nano {
   // Runs tokens[0..n) at positions position() .. through every block in chunks of
   // NanoOptions::prefill_chunk rows (GEMMs, the chunked GDP kernel), leaving the states and caches as
   // step() would, and advances position(). No logits: step() the next token for its distribution.
-  void prefill(const int32_t* tokens, int n);
+  // With set_mtp(true) the MTP layer's cache rows of these positions are written too (teacher-forced:
+  // row i pairs the final hidden of i with token i + 1; `next` is the token after tokens[n - 1]).
+  void prefill(const int32_t* tokens, int n, int32_t next = -1);
+
+  // Speculative decoding with the MTP layer (depth up to 3, the checkpoint's mtp.depth). The prompt
+  // must have gone through prefill() with set_mtp(true) and its last token through step(); `first`
+  // is the token that step returned. spec_cycle() appends the cycle's tokens (1 .. drafts + 1) to
+  // out: drafts from the MTP chain, one verify step of the target over [pending, drafts], the
+  // longest agreeing prefix plus the target's own next token. Sampling (sp non-null, temperature > 0)
+  // is exact speculative sampling (lm_sample's draft rows); greedy otherwise.
+  void set_mtp(bool on) { mtp_ = on; }
+  struct SpecConfig {
+    int drafts = 2;  // 0..3 (2 is the fastest eager setting)
+  };
+  struct SpecStats {
+    int cycles = 0, drafted = 0, accepted = 0;
+    int depth_tried[3] = {}, depth_ok[3] = {};  // per draft depth: cycles that reached it, accepted
+  };
+  void spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp = nullptr);
+  void spec_cycle(std::vector<int32_t>& out);
+  const SpecStats& spec_stats() const { return spec_stats_; }
 
   // One MTP application to M rows at MTP positions pos0 .. pos0 + M - 1 (its own attention cache):
   // tokens[m] with the hidden of row src_row + m of `in`:
@@ -134,6 +154,16 @@ class Nano {
   int pos_ = 0;
   int snap_pos_ = -1;
   int mtp_pos0_ = 0;                 // MTP position of row 0 of the running mtp_step
+  bool mtp_ = false;
+  // speculative state
+  int32_t pend_ = 0, d1_ = 0;        // the pending token (not yet run) and the first draft after it
+  int m_row_ = 0;                    // row of the MTP output hidden that d1_ came from
+  int verify_rows_ = 0;              // > 0 during a verify step: rows with a draft
+  int last_rows_ = 1;                // rows of the last step()
+  SpecConfig spec_cfg_;
+  LmSampleParams spec_sp_;
+  bool spec_sample_ = false;
+  SpecStats spec_stats_;
   uint64_t steps_ = 0;               // sampler step counter
   uint32_t* rec_[2] = {};            // host USM candidate records [8][kLmRecordWords] per rank
   int32_t* tok_host_ = nullptr;      // host USM [8] sampled tokens

@@ -162,6 +162,8 @@ struct Nano::Rank {
     uint16_t* conv_state = nullptr;  // [3][8448] bf16
     float* snap_state = nullptr;     // prefix snapshot of both
     uint16_t* snap_conv = nullptr;
+    float* state_all = nullptr;      // [7][12][64][128]: after each verify row but the last
+    uint16_t* conv_all = nullptr;    // [7][3][8448]
   };
   Gdp load_gdp(const std::string& p) const {
     Gdp g;
@@ -203,6 +205,7 @@ struct Nano::Rank {
   uint16_t* qi = nullptr;      // [8][512] indexer queries
   uint16_t* kiw = nullptr;     // [8][144] indexer key (pre-norm) | weights
   int32_t* pos_dev = nullptr;      // [8] positions of the step's rows
+  int32_t* tok_dev = nullptr;      // [8] the step's tokens (verify: rows 1.. are the drafts)
   int32_t* mtp_pos_dev = nullptr;  // [8] MTP positions
   void* mqa_dec_ws = nullptr;
   void* mqa_pf_ws = nullptr;
@@ -297,6 +300,7 @@ struct Nano::Rank {
   }
 
   // GDP core of this rank's 12 heads: in_proj (bf16) -> conv, delta rule, gated norm -> core [M][768].
+  bool verify = false;  // keep the per-row GDP states (speculative verify step)
   void gdp_core(const Gdp& g, int M, const uint16_t* x) {
     gemv_kn(g.in_proj, M, x, D::kD, proj, kGdpProj, false);
     GdpArgs a{};
@@ -311,6 +315,7 @@ struct Nano::Rank {
       a.workspace = gdp_ws;
       gdp_prefill(*q, GdpShape{M, kGdpHeads}, a);
     } else {
+      if (verify && M > 1) a.state_all = g.state_all, a.conv_state_all = g.conv_all;
       gdp_decode(*q, GdpShape{M, kGdpHeads}, a);
     }
   }
@@ -428,6 +433,8 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
         k.gdp.conv_state = R->dev<uint16_t>(3 * kGdpC);
         k.gdp.snap_state = R->dev<float>(kGdpState);
         k.gdp.snap_conv = R->dev<uint16_t>(3 * kGdpC);
+        k.gdp.state_all = R->dev<float>((D::kMaxM - 1) * kGdpState);
+        k.gdp.conv_all = R->dev<uint16_t>((D::kMaxM - 1) * 3 * kGdpC);
       }
       else {
         k.mqa = R->load_mqa(p);
@@ -468,6 +475,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->qi = R->dev<uint16_t>(M * 512);
     R->kiw = R->dev<uint16_t>(M * kIdxKw);
     R->pos_dev = R->dev<int32_t>(D::kMaxM);
+    R->tok_dev = R->dev<int32_t>(D::kMaxM);
     R->mtp_pos_dev = R->dev<int32_t>(D::kMaxM);
     R->capacity = opt_.capacity;
     {
@@ -594,17 +602,87 @@ void Nano::allreduce(int r, int site, int M, const float* in, float* out, int n)
   par_->end_step(r);
 }
 
-void Nano::prefill(const int32_t* tokens, int n) {
+void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
   if (n < 1) return;
   if (pos_ + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  if (mtp_ && next < 0) throw std::runtime_error("Nano: prefill with the MTP layer needs the next token");
   for (int c = 0; c < n; c += opt_.prefill_chunk) {
     const int T = std::min(opt_.prefill_chunk, n - c);
     upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + c, T, {ranks_[0]->q, ranks_[1]->q},
                       {ranks_[0]->emb, ranks_[1]->emb});
+    if (T <= D::kMaxM) upload_positions(pos_, T, false);  // decode kernels read device positions
     for (int b = 0; b < D::kBlocks; ++b) run_block(b, T);
+    if (T <= D::kMaxM) {  // the decode all-reduce sites: close the step (no head)
+      ar_->end_step(0);
+      ar_->end_step(1);
+    }
+    if (mtp_) {
+      std::vector<int32_t> nx(tokens + c + 1, tokens + c + T);
+      nx.push_back(c + T < n ? tokens[c + T] : next);
+      mtp_step(nx.data(), T, pos_, MtpIn::Target, 0, nullptr);
+    }
     for (auto& R : ranks_) R->q->wait();
     par_->check();
+    ar_->check();
     pos_ += T;
+  }
+}
+
+void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {
+  if (!mtp_) throw std::runtime_error("Nano: spec_start needs set_mtp(true) before the prompt");
+  if (pos_ < 1) throw std::runtime_error("Nano: spec_start needs a prompt");
+  spec_cfg_ = cfg;
+  spec_cfg_.drafts = std::clamp(cfg.drafts, 0, 3);
+  spec_sample_ = sp && !sp->greedy();
+  if (sp) spec_sp_ = *sp;
+  spec_stats_ = {};
+  pend_ = first;
+  // MTP row pos - 1: (first, the last step's final hidden) -> the first draft
+  mtp_step(&first, 1, pos_ - 1, MtpIn::Target, last_rows_ - 1, &d1_);
+  m_row_ = 0;
+}
+
+void Nano::spec_cycle(std::vector<int32_t>& out) {
+  const int P = pos_;
+  const int k = std::min(spec_cfg_.drafts, opt_.capacity - P - 1);
+  int32_t toks[D::kMaxM];
+  toks[0] = pend_;
+  if (k >= 1) toks[1] = d1_;
+  for (int i = 2; i <= k; ++i)  // MTP depth i at position P + i - 2, from the previous depth's hidden
+    mtp_step(&toks[i - 1], 1, P + i - 2, MtpIn::Draft, i == 2 ? m_row_ : 0, &toks[i]);
+  const int M = k + 1;
+  int32_t o[D::kMaxM];
+  verify_rows_ = k;
+  for (auto& R : ranks_) R->verify = true;
+  step(toks, M, o, nullptr, spec_sample_ ? &spec_sp_ : nullptr);
+  for (auto& R : ranks_) R->verify = false;
+  verify_rows_ = 0;
+  int j = 0;
+  while (j < k && o[j] == toks[j + 1]) ++j;
+  if (j < k) {  // roll the GDP states back to after row j
+    for (auto& R : ranks_)
+      for (int b = 0; b < D::kBlocks; ++b)
+        if (blocks_[b].gdp) {
+          const auto& g = R->blk[b].gdp;
+          R->q->memcpy(g.state, g.state_all + static_cast<size_t>(j) * kGdpState, kGdpState * 4);
+          R->q->memcpy(g.conv_state, g.conv_all + static_cast<size_t>(j) * 3 * kGdpC, 3 * kGdpC * 2);
+        }
+  }
+  pos_ = P + j + 1;
+  for (int i = 0; i <= j; ++i) out.push_back(o[i]);
+  // MTP rows P .. P + j, teacher-forced: (o_i, the target's hidden of row i); the last row's draft
+  // starts the next cycle
+  int32_t dr[D::kMaxM];
+  mtp_step(o, j + 1, P, MtpIn::Target, 0, dr);
+  d1_ = dr[j];
+  m_row_ = j;
+  pend_ = o[j];
+  spec_stats_.cycles++;
+  spec_stats_.drafted += k;
+  spec_stats_.accepted += j;
+  for (int i = 0; i < k && i <= j; ++i) {
+    spec_stats_.depth_tried[i]++;
+    if (i < j) spec_stats_.depth_ok[i]++;
   }
 }
 
@@ -724,7 +802,9 @@ void Nano::head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float
     ar_->barrier(R->r, kMtpSite + 3);
   }
   for (auto& R : ranks_) {
-    lm_sample(*R->q, M, rec_[0], rec_[1], sp, R->sampled, R->sflags);
+    LmSampleParams spr = sp;
+    if (verify_rows_ > 0 && !sp.greedy()) spr.draft = R->tok_dev + 1, spr.n_draft = verify_rows_;  // row m's draft: token m + 1
+    lm_sample(*R->q, M, rec_[0], rec_[1], spr, R->sampled, R->sflags);
     ar_->end_step(R->r);
   }
   ranks_[0]->q->memcpy(tok_host_, ranks_[0]->sampled, M * 4);
@@ -740,6 +820,9 @@ void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits
   upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens, M, {ranks_[0]->q, ranks_[1]->q},
                     {ranks_[0]->emb, ranks_[1]->emb});
   upload_positions(pos_, M, false);
+  for (auto& R : ranks_) R->q->memcpy(R->tok_dev, tokens, M * 4);
+  for (auto& R : ranks_) R->q->wait();
+  last_rows_ = M;
   for (int b = 0; b < D::kBlocks; ++b) run_block(b, M);
   if (blocks_.back().ffn == '.') {
     for (auto& R : ranks_) {
