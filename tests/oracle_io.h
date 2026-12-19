@@ -93,8 +93,10 @@ inline std::vector<int64_t> to_i64(const Array& a) {
 // safetensors checkpoint directory
 class Checkpoint {
  public:
-  explicit Checkpoint(std::string dir) : dir_(std::move(dir)) {
-    const std::string idx = slurp(dir_ + "/model.safetensors.index.json");
+  // index: the shard index file ("consolidated.safetensors.index.json" for Mistral checkpoints)
+  explicit Checkpoint(std::string dir, const std::string& index = "model.safetensors.index.json")
+      : dir_(std::move(dir)) {
+    const std::string idx = slurp(dir_ + "/" + index);
     auto wm = idx.find("\"weight_map\"");
     size_t p = idx.find('{', wm);
     for (;;) {
