@@ -5,17 +5,20 @@
 //   append  one sub-group per (row, job): jobs K0 K1 V0 V1 (fp8 groups of 128, or the bf16 copy),
 //           the indexer key (LayerNorm, bf16, fp8) and the 4 indexer query heads (fp8, written as the
 //           fp16 DPAS B operand, scale folded into the head weight).
-//   score   nano_mqa_score.cpp (ESIMD, DPAS).
-//   hist x3 (row, chunk) work-groups: SLM histogram of the next radix digit (11 / 11 / 10 bits) of the
-//           score keys that match the prefix so far, merged with integer atomics; the last arriving
-//           work-group of the row picks the digit holding the 2048th largest key.
+//   score   nano_mqa_score.cpp (ESIMD, DPAS); also counts the first radix digit (top 11 bits of the
+//           score key) into the row's global histogram.
+//   hist x3 pass 0 picks that digit; passes 1, 2: (row, chunk) work-groups, SLM histogram of the next
+//           digit (11 / 10 bits) of the score keys that match the prefix so far, merged with integer
+//           atomics; the last arriving work-group of the row picks the digit holding the 2048th
+//           largest key.
 //   bits    (row, chunk): one lane per 32 positions, bitmaps of the keys above / equal to the
 //           threshold prefix.
-//   list    one 1024-lane work-group per row: the first `remaining` equal keys (lowest positions)
-//           join the keys above, written as an increasing position list (dense rows: 0..p).
-//   attn    split-K over the list in tiles of 64 keys (as b70::attention): scores against q in SLM,
-//           online softmax per head, P V from the tile's V rows in SLM (bf16: dequantized fp8 values
-//           are exact in bf16); the last work-group of a row merges the parts.
+//   list    one work-group per (row, bitmap chunk), offsets from the per-chunk counts of `bits`: the
+//           first `remaining` equal keys (lowest positions) join the keys above, written as an
+//           increasing position list (dense rows: 0..p).
+//   attn    split-K over the list in tiles of 32 keys (decode) or 64 (prefill, as b70::attention):
+//           scores against q in SLM, online softmax per head, P V from the tile's V rows in SLM
+//           (bf16: dequantized fp8 values are exact in bf16); a merge kernel combines the parts.
 #include "b70/nano_mqa.h"
 
 #include <algorithm>
@@ -39,7 +42,6 @@ constexpr int kBitsChunks = 32;
 constexpr int kBitsWg = 256;
 constexpr int kListWg = 256;
 constexpr int kAttnWg = 256;
-constexpr int kTile = 64;
 constexpr int kCtr = kc::kCtrStride;
 constexpr int kJobs = 9;  // K0 K1 V0 V1 IK QI0..QI3
 
@@ -424,8 +426,10 @@ struct NanoAttnParams {
   int ldo;
 };
 
-template <bool KV8>
+// TL keys per tile, LPK = 256 / TL work-items per key (each covers 256 / LPK dims of the key)
+template <bool KV8, int TL>
 struct NanoAttnKernel {
+  static constexpr int kTile = TL, LPK = kAttnWg / TL;
   NanoAttnParams p;
   sycl::local_accessor<float, 1> qs;        // [8][256]
   sycl::local_accessor<float, 1> scp;       // [64][8][4]
@@ -470,24 +474,25 @@ struct NanoAttnKernel {
       if (lid < kTile) toks[lid] = *G(lst + (lid < nt ? t0 + lid : t0));
       sycl::group_barrier(grp);
       {
-        const int t = lid / 4, qd = lid % 4;
+        const int t = lid / LPK, qd = lid % LPK;
         float s[kNanoQHeads];
         if constexpr (KV8) {
           const uint8_t* row = p.kv + static_cast<size_t>(toks[t]) * kNanoKvRowFp8;
-          sycl::uint4 kb[4], vb[4];
+          constexpr int C = 16 / LPK;  // 16-byte pieces per work-item, 16 LPK bytes apart
+          sycl::uint4 kb[C], vb[C];
 #pragma unroll
-          for (int c = 0; c < 4; ++c) kb[c] = ldg16(row + c * 64 + qd * 16);
+          for (int c = 0; c < C; ++c) kb[c] = ldg16(row + c * 16 * LPK + qd * 16);
 #pragma unroll
-          for (int c = 0; c < 4; ++c) vb[c] = ldg16(row + 256 + c * 64 + qd * 16);
+          for (int c = 0; c < C; ++c) vb[c] = ldg16(row + 256 + c * 16 * LPK + qd * 16);
           const sycl::float4 scl = *G(reinterpret_cast<const sycl::float4*>(row + 512));
           float slo[kNanoQHeads], shi[kNanoQHeads];
 #pragma unroll
           for (int hh = 0; hh < kNanoQHeads; ++hh) slo[hh] = shi[hh] = 0.f;
 #pragma unroll
-          for (int c = 0; c < 4; ++c) {
+          for (int c = 0; c < C; ++c) {
             float kf[16];
             dev::decode16_e4m3(kb[c], kf);
-            const int d = c * 64 + qd * 16;
+            const int d = c * 16 * LPK + qd * 16;
 #pragma unroll
             for (int hh = 0; hh < kNanoQHeads; ++hh) {
               const float* qh = &qs[hh * kNanoHeadDim + d];
@@ -497,7 +502,7 @@ struct NanoAttnKernel {
                 const sycl::float4 x = *reinterpret_cast<const sycl::float4*>(qh + u * 4);
                 a += kf[u * 4] * x[0] + kf[u * 4 + 1] * x[1] + kf[u * 4 + 2] * x[2] + kf[u * 4 + 3] * x[3];
               }
-              if (c < 2) slo[hh] += a;
+              if (c * 16 * LPK < 128) slo[hh] += a;
               else shi[hh] += a;
             }
           }
@@ -505,10 +510,10 @@ struct NanoAttnKernel {
 #pragma unroll
           for (int hh = 0; hh < kNanoQHeads; ++hh) s[hh] = slo[hh] * k0s + shi[hh] * k1s;
 #pragma unroll
-          for (int c = 0; c < 4; ++c) {
+          for (int c = 0; c < C; ++c) {
             float vf[16];
             dev::decode16_e4m3(vb[c], vf);
-            const float vs = scl[2 + c / 2] * 256.0f;
+            const float vs = scl[c * 16 * LPK < 128 ? 2 : 3] * 256.0f;
             sycl::uint4 w0, w1;
 #pragma unroll
             for (int u = 0; u < 4; ++u) {  // dequantized fp8 values are exact in bf16: truncate
@@ -517,23 +522,24 @@ struct NanoAttnKernel {
               w1[u] = (sycl::bit_cast<uint32_t>(vf[8 + 2 * u] * vs) >> 16) |
                       (sycl::bit_cast<uint32_t>(vf[8 + 2 * u + 1] * vs) & 0xFFFF0000u);
             }
-            vt[t * 32 + c * 8 + qd * 2] = w0;
-            vt[t * 32 + c * 8 + qd * 2 + 1] = w1;
+            vt[t * 32 + c * 2 * LPK + qd * 2] = w0;
+            vt[t * 32 + c * 2 * LPK + qd * 2 + 1] = w1;
           }
         } else {
           const uint16_t* row = reinterpret_cast<const uint16_t*>(p.kv + static_cast<size_t>(toks[t]) * kNanoKvRowBf16);
-          sycl::uint4 kb[8], vb[8];
+          constexpr int CB = 32 / LPK;  // 8-dim pieces per work-item, 8 LPK dims apart
+          sycl::uint4 kb[CB], vb[CB];
 #pragma unroll
-          for (int c = 0; c < 8; ++c) kb[c] = ldg16(row + c * 32 + qd * 8);
+          for (int c = 0; c < CB; ++c) kb[c] = ldg16(row + c * 8 * LPK + qd * 8);
 #pragma unroll
-          for (int c = 0; c < 8; ++c) vb[c] = ldg16(row + kNanoHeadDim + c * 32 + qd * 8);
+          for (int c = 0; c < CB; ++c) vb[c] = ldg16(row + kNanoHeadDim + c * 8 * LPK + qd * 8);
 #pragma unroll
           for (int hh = 0; hh < kNanoQHeads; ++hh) s[hh] = 0.f;
 #pragma unroll
-          for (int c = 0; c < 8; ++c) {
+          for (int c = 0; c < CB; ++c) {
             float kf[8];
             kc::unpack8(kb[c], kf);
-            const int d = c * 32 + qd * 8;
+            const int d = c * 8 * LPK + qd * 8;
 #pragma unroll
             for (int hh = 0; hh < kNanoQHeads; ++hh) {
               const sycl::float4 a = *reinterpret_cast<const sycl::float4*>(&qs[hh * kNanoHeadDim + d]);
@@ -543,23 +549,25 @@ struct NanoAttnKernel {
             }
           }
 #pragma unroll
-          for (int c = 0; c < 8; ++c) vt[t * 32 + c * 4 + qd] = vb[c];
+          for (int c = 0; c < CB; ++c) vt[t * 32 + c * LPK + qd] = vb[c];
         }
 #pragma unroll
-        for (int hh = 0; hh < kNanoQHeads; ++hh) scp[(t * kNanoQHeads + hh) * 4 + qd] = s[hh];
+        for (int hh = 0; hh < kNanoQHeads; ++hh) scp[(t * kNanoQHeads + hh) * LPK + qd] = s[hh];
       }
       sycl::group_barrier(grp);
-      // online softmax: sub-group h2 owns head h2, 4 keys per lane
+      // online softmax: sub-group h2 owns head h2, TL / 16 keys per lane
       if (lid < kNanoQHeads * 16) {
         const int h2 = lid / 16, l16 = lid % 16;
         auto sg = it.get_sub_group();
-        float sv[4];
+        float sv[TL / 16];
         float tmax = kNegInf;
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < TL / 16; ++u) {
           const int key = u * 16 + l16;
-          const float* a = &scp[(key * kNanoQHeads + h2) * 4];
-          sv[u] = key < nt ? ((a[0] + a[1]) + (a[2] + a[3])) * kScale : kNegInf;
+          const float* a = &scp[(key * kNanoQHeads + h2) * LPK];
+          float sum = (a[0] + a[1]) + (a[2] + a[3]);
+          if constexpr (LPK == 8) sum += (a[4] + a[5]) + (a[6] + a[7]);
+          sv[u] = key < nt ? sum * kScale : kNegInf;
           tmax = sycl::fmax(tmax, sv[u]);
         }
         tmax = sycl::reduce_over_group(sg, tmax, sycl::maximum<float>());
@@ -567,7 +575,7 @@ struct NanoAttnKernel {
         const float mnew = sycl::fmax(mold, tmax);
         float tsum = 0.f;
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < TL / 16; ++u) {
           const int key = u * 16 + l16;
           const float pv = key < nt ? sycl::exp(sv[u] - mnew) : 0.f;
           pr[h2 * kTile + key] = pv;
@@ -809,17 +817,23 @@ sycl::event submit_attn(sycl::queue& q, const NanoMqaInputs& in, const NanoMqaCa
       using K = decltype(tag);
       return K{p,
                sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads * kNanoHeadDim), cg),
-               sycl::local_accessor<float, 1>(sycl::range<1>(kTile * kNanoQHeads * 4), cg),
-               sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads * kTile), cg),
-               sycl::local_accessor<int32_t, 1>(sycl::range<1>(kTile), cg),
-               sycl::local_accessor<sycl::uint4, 1>(sycl::range<1>(kTile * kNanoHeadDim / 8), cg),
+               sycl::local_accessor<float, 1>(sycl::range<1>(kAttnWg * kNanoQHeads), cg),
+               sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads * K::kTile), cg),
+               sycl::local_accessor<int32_t, 1>(sycl::range<1>(K::kTile), cg),
+               sycl::local_accessor<sycl::uint4, 1>(sycl::range<1>(K::kTile * kNanoHeadDim / 8), cg),
                sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads), cg),
                sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads), cg),
                sycl::local_accessor<float, 1>(sycl::range<1>(kNanoQHeads), cg)};
     };
     const sycl::nd_range<1> nr(static_cast<size_t>(rows) * parts * kAttnWg, kAttnWg);
-    if (kv8) cg.parallel_for(nr, mk(NanoAttnKernel<true>{}));
-    else cg.parallel_for(nr, mk(NanoAttnKernel<false>{}));
+    // split-K decode: 32-key tiles (twice the work-groups at the same parts count); prefill: 64
+    if (parts > 1) {
+      if (kv8) cg.parallel_for(nr, mk(NanoAttnKernel<true, 32>{}));
+      else cg.parallel_for(nr, mk(NanoAttnKernel<false, 32>{}));
+    } else {
+      if (kv8) cg.parallel_for(nr, mk(NanoAttnKernel<true, 64>{}));
+      else cg.parallel_for(nr, mk(NanoAttnKernel<false, 64>{}));
+    }
   });
   if (parts == 1) return e;
   if (ev) ev->push_back(e);
