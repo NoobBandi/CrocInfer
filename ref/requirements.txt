@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# CPU-only Python environment for the reference exporters in ref/oracle (Qwen4-35B-A3B,
+# Hugging Face) and ref/nano (NemoChonk Nano, mistral_common tokenizer). ref/Dockerfile
+# installs exactly this; run.sh in each directory uses that image by default.
+#
+#   pip install -r ref/requirements.txt
+#
+# torch and torchvision come from the PyTorch CPU wheel index (no GPU runtime).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+# Qwen4 image processor (Qwen2VLImageProcessorFast) and the checkpoint's video processor
+torchvision==0.29.2+cpu
+# transformers.models.qwen4_exp (the HF port of Qwen4-35B-A3B)
+transformers==5.23.0
+tokenizers==0.23.3
+huggingface_hub==2.4.0
+# the checkpoint's own tokenizer code (tokenization_qwen4.py) loads tiktoken BPE
+tiktoken==0.14.0
+# imported by the checkpoint's tokenization_qwen4.py; transformers refuses to load remote code
+# whose imports are missing, although the oracle never calls it
+xgrammar==0.2.9
+safetensors==0.8.0
+numpy==2.3.5
+# Nano tokenizer and chat rendering (tekken.json, InstructTokenizerV15)
+mistral_common==1.13.0
+# image decoding for ref/oracle/run_vision_oracle.py
+pillow==13.0.0

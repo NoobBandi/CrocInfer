@@ -14,6 +14,10 @@ MODEL=... ref/nano/run.sh --mode check --check-variants none --emulate-fp8    # 
 MODEL=... ref/nano/run.sh --prompts long --gen 16                             # 3.7K-token needle prompt (top-2048 drops positions)
 ```
 
+`run.sh` runs the script in docker, on the CPU only, in the image built from `ref/Dockerfile`
+(public `python:3.14-slim` base, the packages pinned in `ref/requirements.txt`); it builds the image
+on first use. Without docker, `pip install -r ref/requirements.txt` gives the same environment.
+
 `check_modules.py` holds the unit cross-checks against the official plain-torch functions,
 which are copied into it. Run it with `SCRIPT=check_modules.py ref/nano/run.sh`.
 

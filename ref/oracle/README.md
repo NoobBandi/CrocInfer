@@ -2,7 +2,7 @@
 
 `run_oracle.py` runs the Hugging Face reference of the test model on the CPU in bf16 and dumps
 activations, router choices, indexer selections and logits for three prompts. Every engine kernel
-is checked against these dumps, and gate C (ROADMAP.md) compares the engine's greedy tokens with
+is checked against these dumps, and gate C (docs/history/ROADMAP.md) compares the engine's greedy tokens with
 `generated_ids.npy`.
 
 ```sh
@@ -11,8 +11,8 @@ MODEL=... ref/oracle/run.sh --prompts en --gen 4 --dump-steps 1,2   # smoke test
 MODEL=... ref/oracle/run.sh --facts-only                       # only config_facts.json
 ```
 
-`run.sh` starts the `qwen4-vllm-xpu:dev` image (torch 2.15.0+xpu, transformers 5.23.0 with
-`transformers.models.qwen4_exp`; a copy of that code is in `ref/hf_qwen4/`). It runs on the CPU only,
+`run.sh` starts the CPU reference image built from `ref/Dockerfile` (torch 2.15.0, transformers 5.23.0
+with `transformers.models.qwen4_exp`; pinned in `ref/requirements.txt`). It runs on the CPU only,
 mounts the checkpoint read-only and writes to `<main checkout>/ref/dumps` (gitignored, also when
 started from a git worktree) unless `DUMPS` is set. The container stays at a few GB of anonymous
 memory: the safetensors tensors are memory-mapped and come from the page cache (the 57 GB checkpoint
@@ -234,12 +234,12 @@ Things in the HF code that are easy to get wrong:
 11. **Conv caches** in HF keep the last 4 GDN inputs (3 are needed) and the last 9 PLE normed rows;
     the n-gram context keeps 2 token ids.
 
-## Reference run (2026-12-16)
+## Reference run
 
 CPU, 16 threads, sdpa; 38.6 min wall for the three prompts (about 13 s per prefill and 2.5-5 s per
 decode step on an idle host; the zh run shared the CPU with compile jobs and took 21 min). Dumps:
 579 MB. Rerunning `en` (prefill, decode 1, 2) gave bit-identical files for all 2371 tensors, so a run
-is reproducible on this host with the same thread count.
+is reproducible on the same host with the same thread count.
 
 | prompt | prompt tokens | first EOS (index in gen) | steps with top1-top2 margin < 0.125 |
 |---|---|---|---|

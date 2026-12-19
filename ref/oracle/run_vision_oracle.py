@@ -10,7 +10,7 @@ model on inputs_embeds, then decodes greedily. Dumps what the engine needs to ch
   pixel_values.f32   [patches][1536] float32 (processor output, HF patch order)
   image_embeds.bf16  [image tokens][2048] bf16 (vision tower + merger output)
 
-Usage (inside the qwen4-vllm-xpu image, see run_vision.sh):
+Usage (inside the CPU reference image, ref/Dockerfile; see run_vision.sh for the mounts):
   run_vision_oracle.py --model /model --image /in/shapes.png --text "..." --out /dumps/vision/shapes
 """
 

@@ -3,7 +3,7 @@
 (transformers.models.qwen4_exp) on the CPU in bf16 and dumps activations.
 
 Format and tensor meanings: ref/oracle/README.md. Normally started through
-ref/oracle/run.sh, which runs this inside the qwen4-vllm-xpu:dev image.
+ref/oracle/run.sh, which runs this inside the CPU reference image (ref/Dockerfile).
 
 What is reference code and what is ours:
   * Every forward op is the unmodified HF module code, with two storage-only
