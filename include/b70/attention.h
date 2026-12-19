@@ -31,6 +31,11 @@ constexpr int kQPerKv = 8;     // query heads per KV head (one rank)
 // Host-built table [positions][64] bf16: cos of the 32 frequencies, then their sin. Frequencies as HF:
 // inv_freq = 1 / theta^(2i/64) in fp32, freq = float(pos) * inv_freq in fp32, cos/sin rounded to bf16.
 std::vector<uint16_t> rope_table_bf16(int positions, double theta = 1e7);
+// Rows of the same table for multimodal positions (Qwen4's interleaved M-RoPE, mrope_section
+// [11, 11, 10]): row i takes frequency j from the h position when j % 3 == 1 (j < 33), from w when
+// j % 3 == 2 (j < 30), else from t. thw[i] = {t, h, w}; a text position p is {p, p, p} and gives the
+// row rope_table_bf16 has for p.
+std::vector<uint16_t> rope_rows_bf16(const int32_t (*thw)[3], int count, double theta = 1e7);
 
 struct AttnPrepDesc {
   int M = 1;

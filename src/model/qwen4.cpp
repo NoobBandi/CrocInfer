@@ -222,7 +222,8 @@ struct Qwen4::Rank {
   uint8_t* snap = nullptr;  // prefix snapshot (save_prefix), allocated on first use
   const uint16_t* embed = nullptr;
   Linear lm_head;
-  uint16_t* rope = nullptr;
+  uint16_t* rope = nullptr;  // [capacity][kRopeDim]: the rotary row of each slot (set_image_layout)
+  uint16_t* img = nullptr;   // image features [image_tokens][2048]
 
   // activations / scratch
   int32_t* in = nullptr;  // [tok 8 | pos 8 | step 1]: the step's inputs, one upload
@@ -301,6 +302,8 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
 
   const int cap = opt_.capacity;
   const auto rope_host = rope_table_bf16(cap);
+  rope_thw_.resize(static_cast<size_t>(cap) * 3);
+  for (int p = 0; p < cap; ++p) rope_thw_[3 * p] = rope_thw_[3 * p + 1] = rope_thw_[3 * p + 2] = p;
   for (int r = 0; r < 2; ++r) {
     auto R = std::make_unique<Rank>();
     R->r = r;
@@ -505,6 +508,7 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->cand_ws = R->dev<uint8_t>(lm_candidates_workspace_bytes(M8, D::kVocabRank));
     R->rope = R->dev<uint16_t>(rope_host.size());
     q.memcpy(R->rope, rope_host.data(), rope_host.size() * 2);
+    R->img = R->dev<uint16_t>(static_cast<size_t>(opt_.image_tokens) * D::kHidden);
     {
       const size_t C = opt_.prefill_chunk;
       auto& P = R->pf;
@@ -577,6 +581,48 @@ Qwen4::~Qwen4() {
     if (pf_in_host_[b]) sycl::free(pf_in_host_[b], cl_.ctx);
     if (pf_emb_host_[b]) sycl::free(pf_emb_host_[b], cl_.ctx);
   }
+}
+
+uint16_t* Qwen4::image_buffer(int r) { return ranks_.at(r)->img; }
+void Qwen4::image_buffer_upload(int r, const void* host, size_t bytes) {
+  if (bytes > static_cast<size_t>(opt_.image_tokens) * D::kHidden * 2) throw std::runtime_error("Qwen4: image features too large");
+  ranks_.at(r)->q->memcpy(ranks_[r]->img, host, bytes).wait();
+}
+
+void Qwen4::set_image_layout(const std::vector<ImageSpan>& spans) {
+  const int cap = opt_.capacity;
+  std::vector<int32_t> thw(static_cast<size_t>(cap) * 3);
+  int p = 0;
+  size_t k = 0;
+  for (int s = 0; s < cap;) {
+    if (k < spans.size() && spans[k].slot <= s) {
+      const ImageSpan& sp = spans[k++];
+      if (sp.slot != s || sp.gh < 1 || sp.gw < 1)
+        throw std::runtime_error("Qwen4::set_image_layout: spans must be sorted, disjoint and non-empty");
+      for (int i = 0; i < sp.gh; ++i)
+        for (int j = 0; j < sp.gw; ++j) {
+          const int o = s + i * sp.gw + j;
+          if (o >= cap) throw std::runtime_error("Qwen4::set_image_layout: image past the capacity");
+          thw[3 * o] = p, thw[3 * o + 1] = p + i, thw[3 * o + 2] = p + j;
+        }
+      s += sp.gh * sp.gw;
+      p += std::max(sp.gh, sp.gw);
+    } else {
+      thw[3 * s] = thw[3 * s + 1] = thw[3 * s + 2] = p;
+      ++s, ++p;
+    }
+  }
+  if (k < spans.size()) throw std::runtime_error("Qwen4::set_image_layout: spans must be sorted and disjoint");
+  int first = 0;
+  while (first < cap && thw[3 * first] == rope_thw_[3 * first] && thw[3 * first + 1] == rope_thw_[3 * first + 1] &&
+         thw[3 * first + 2] == rope_thw_[3 * first + 2])
+    ++first;
+  if (first == cap) return;
+  const auto rows = rope_rows_bf16(reinterpret_cast<const int32_t(*)[3]>(thw.data() + 3 * static_cast<size_t>(first)),
+                                   cap - first);
+  for (auto& R : ranks_) R->q->memcpy(R->rope + static_cast<size_t>(first) * kRopeDim, rows.data(), rows.size() * 2);
+  for (auto& R : ranks_) R->q->wait();
+  rope_thw_ = std::move(thw);
 }
 
 void Qwen4::reset() {
@@ -653,6 +699,9 @@ struct Qwen4::StepGraph {
 };
 
 void Qwen4::step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out_tokens) {
+  for (const auto& f : img_feat_)
+    if (f.slot < pos_ + M && pos_ < f.slot + f.count)
+      throw std::runtime_error("Qwen4::step: image slots go through prefill()");
   run_step(tokens, M, sp, mtp_ ? 1 : 0, out_tokens);
 }
 
@@ -1291,6 +1340,23 @@ void Qwen4::submit_step(int M, const LmSampleParams& sp_in, int mode) {
 
 // ---- prefill -------------------------------------------------------------------------------------
 
+void Qwen4::embed_images(Rank* R, uint16_t* dst, int ld, int s0, int n, int shift) {
+  constexpr int H = D::kHidden;
+  for (const auto& f : img_feat_) {
+    const int a = std::max(s0 + shift, f.slot), b = std::min(s0 + shift + n, f.slot + f.count);
+    if (a >= b) continue;
+    if (f.row < 0 || f.row + f.count > opt_.image_tokens)
+      throw std::runtime_error("Qwen4: image features past the feature buffer");
+    const uint16_t* src = R->img + static_cast<size_t>(f.row + a - f.slot) * H;
+    uint16_t* d = dst + static_cast<size_t>(a - s0 - shift) * ld;
+    MK("embed.image", R->q->parallel_for(sycl::range<2>(b - a, ld / 8), [=](sycl::id<2> i) {
+      const int m = i[0], c = i[1] * 8;
+      *reinterpret_cast<sycl::vec<uint16_t, 8>*>(d + static_cast<size_t>(m) * ld + c) =
+          *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(src + static_cast<size_t>(m) * H + c % H);
+    }));
+  }
+}
+
 void Qwen4::prefill(const int32_t* tokens, int n, int32_t next) {
   if (n < 1) return;
   if (pos_ + n > opt_.capacity) throw std::runtime_error("Qwen4::prefill: sequence exceeds capacity");
@@ -1536,6 +1602,7 @@ void Qwen4::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next) {
         *reinterpret_cast<sycl::vec<uint16_t, 8>*>(h + static_cast<size_t>(m) * S + c) =
             *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + src);
       }));
+      embed_images(R, h, S, p0, n, 0);
     }
   }
 
@@ -1586,6 +1653,7 @@ void Qwen4::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next) {
           *reinterpret_cast<sycl::vec<uint16_t, 8>*>(e + static_cast<size_t>(m) * H + c) =
               *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(emb + static_cast<size_t>(tok[m]) * H + c);
         }));
+        embed_images(R, e, H, B.pos0, n, 1);
         RmsNormDesc ne;
         ne.rows = n, ne.n = H, ne.group = H, ne.x = e, ne.ldx = H, ne.out = e, ne.ldo = H, ne.w = R->mtp_norm_emb,
         ne.w_len = H, ne.eps = 1e-6f;

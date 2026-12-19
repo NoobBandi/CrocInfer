@@ -273,6 +273,12 @@ struct AttnKernel {
 }  // namespace
 
 std::vector<uint16_t> rope_table_bf16(int positions, double theta) {
+  std::vector<int32_t> thw(static_cast<size_t>(positions) * 3);
+  for (int p = 0; p < positions; ++p) thw[3 * p] = thw[3 * p + 1] = thw[3 * p + 2] = p;
+  return rope_rows_bf16(reinterpret_cast<const int32_t(*)[3]>(thw.data()), positions, theta);
+}
+
+std::vector<uint16_t> rope_rows_bf16(const int32_t (*thw)[3], int count, double theta) {
   constexpr int kHalf = kRopeDim / 2;
   float inv[kHalf];
   for (int i = 0; i < kHalf; ++i) {
@@ -286,10 +292,11 @@ std::vector<uint16_t> rope_table_bf16(int positions, double theta) {
     u += 0x7FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>(u >> 16);
   };
-  std::vector<uint16_t> t(static_cast<size_t>(positions) * kRopeDim);
-  for (int p = 0; p < positions; ++p)
+  std::vector<uint16_t> t(static_cast<size_t>(count) * kRopeDim);
+  for (int p = 0; p < count; ++p)
     for (int i = 0; i < kHalf; ++i) {
-      const float f = static_cast<float>(p) * inv[i];  // fp32 product, as HF
+      const int axis = i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0;
+      const float f = static_cast<float>(thw[p][axis]) * inv[i];  // fp32 product, as HF
       t[static_cast<size_t>(p) * kRopeDim + i] = tobf(static_cast<float>(std::cos(static_cast<double>(f))));
       t[static_cast<size_t>(p) * kRopeDim + kHalf + i] = tobf(static_cast<float>(std::sin(static_cast<double>(f))));
     }

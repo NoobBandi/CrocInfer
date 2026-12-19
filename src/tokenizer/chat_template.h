@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Qwen4 chat rendering (encoding_qwen4.py, Qwen4ChatEncoder.encode, text only: media parts are
-// rejected): system / developer / user / assistant / tool turns, assistant reasoning and tool calls, the
+// Qwen4 chat rendering (encoding_qwen4.py, Qwen4ChatEncoder.encode; images as one
+// <|vision_start|><|image_pad|><|vision_end|> placeholder each, other media rejected): system / developer / user / assistant / tool turns, assistant reasoning and tool calls, the
 // tools block, tool results reordered to the calls' order, and the thinking controls
 // (enable_thinking, reasoning_effort, preserve_thinking).
 //
@@ -38,6 +38,7 @@ struct ToolCall {
 struct ChatMessage {
   std::string role;                        // system, developer, user, assistant, tool
   std::vector<std::string> content;        // text parts (a plain string content is one part)
+  std::vector<uint8_t> is_image;           // per content part, 1: an image (its text is empty); empty: none
   std::optional<std::string> reasoning;    // reasoning_content (assistant)
   std::vector<json::Value> tool_calls;     // assistant: the raw tool_calls entries (objects)
   json::Value tool_call_id;                // tool: tool_call_id (or id), null when absent
@@ -64,9 +65,11 @@ std::vector<int32_t> render_chat_tokens(const Tokenizer& tok, const std::vector<
                                         const ChatOptions& opt);
 
 // OpenAI-style messages: [{"role": ..., "content": str | null | [{"type": "text", "text": ...}],
-// "reasoning_content" | "reasoning": str | null, "tool_calls": [...], "tool_call_id": ...}]. Other
-// content part types are rejected.
-std::vector<ChatMessage> messages_from_json(const json::Value& v);
+// "reasoning_content" | "reasoning": str | null, "tool_calls": [...], "tool_call_id": ...}]. With
+// `images`, image parts ({"type": "image_url", "image_url": {"url": ...} | url} or {"type": "image",
+// "image" | "url": ...}) become image content parts and their URLs are appended to *images in prompt
+// order; without it, and for other part types, they are rejected.
+std::vector<ChatMessage> messages_from_json(const json::Value& v, std::vector<std::string>* images = nullptr);
 
 // Python json.dumps(v, ensure_ascii=False): ", " and ": " separators, floats as Python's repr.
 std::string py_json_dumps(const json::Value& v);

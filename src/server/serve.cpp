@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -105,6 +106,20 @@ struct Server {
   bool snap_ok = false;
   bool reuse = true;
 
+  // Images: each one fills gh x gw slots of the prompt with the image pad token. The snapshot also
+  // records the images inside it (slot and content hash): pads alone do not tell two images apart.
+  struct Image {
+    int slot = 0, gh = 0, gw = 0;
+    uint64_t hash = 0;
+    std::vector<uint16_t> patches;  // vision tower input [4 gh gw][1536] bf16
+  };
+  std::vector<std::pair<int, uint64_t>> snap_images;
+  // Encodes an image's patches into feature rows [row, row + gh gw) of the engine's image buffer on
+  // both cards; null when the server runs without the vision tower.
+  std::function<void(const Image&, int row)> encode_image;
+  int image_tokens = 0;  // feature buffer rows (Qwen4Options::image_tokens)
+  double encode_s = 0;   // time of the last generate()'s image encoding
+
   // ---- one generation ------------------------------------------------------------------------
   struct Params {
     LmSampleParams sp;
@@ -144,7 +159,8 @@ struct Server {
   // Runs the prompt and generates; on_token(id) gets every generated token (the stop token too) and
   // returns false to end. Returns "stop" (end of turn), "length" or "abort". The caller holds mu.
   template <class F>
-  std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token) {
+  std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token,
+                       const std::vector<Image>& images = {}) {
     if (prompt.empty()) throw BadRequest("empty prompt");
     if (static_cast<int>(prompt.size()) >= capacity)
       throw BadRequest("the prompt has " + std::to_string(prompt.size()) + " tokens; this server's context is " +
@@ -156,13 +172,39 @@ struct Server {
     // Run everything but the last prompt token, snapshot, then the last token (its step samples the
     // first output). With a usable snapshot only the tokens after it run.
     const size_t body = prompt.size() - 1;
+    std::vector<std::pair<int, uint64_t>> img_keys;
+    std::vector<model::Qwen4::ImageSpan> spans;
+    for (const auto& im : images) {
+      if (im.slot + im.gh * im.gw > static_cast<int>(body)) throw BadRequest("an image must not end the prompt");
+      img_keys.emplace_back(im.slot, im.hash);
+      spans.push_back({im.slot, im.gh, im.gw});
+    }
     size_t from = 0;
+    auto snap_images_match = [&] {  // the new prompt has exactly the snapshot's images inside the snapshot
+      size_t k = 0;
+      while (k < img_keys.size() && img_keys[k].first < static_cast<int>(snap_tokens.size())) ++k;
+      return std::equal(img_keys.begin(), img_keys.begin() + static_cast<long>(k), snap_images.begin(), snap_images.end());
+    };
     if (reuse && snap_ok && snap_tokens.size() <= body &&
-        std::equal(snap_tokens.begin(), snap_tokens.end(), prompt.begin()) && eng.restore_prefix()) {
+        std::equal(snap_tokens.begin(), snap_tokens.end(), prompt.begin()) && snap_images_match() && eng.restore_prefix()) {
       from = snap_tokens.size();
     } else {
       eng.reset();
     }
+    // rotary positions of every slot, then the features of the images that still have to run
+    eng.set_image_layout(spans);
+    std::vector<model::Qwen4::ImageFeatures> feats;
+    const auto te = std::chrono::steady_clock::now();
+    for (const auto& im : images) {
+      if (im.slot < static_cast<int>(from)) continue;
+      const int row = feats.empty() ? 0 : feats.back().row + feats.back().count;
+      if (row + im.gh * im.gw > image_tokens) throw BadRequest("too many image tokens in one request");
+      encode_image(im, row);
+      feats.push_back({im.slot, im.gh * im.gw, row});
+    }
+    encode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
+    eng.set_image_features(feats);
+    if (!feats.empty() && body - from < kPrefillMin) throw BadRequest("internal: image rows below the prefill size");
     reused = static_cast<long>(from);
     snap_ok = false;  // until the new snapshot is taken
     int32_t out[8];
@@ -175,9 +217,11 @@ struct Server {
         eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
     }
     prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+    eng.set_image_features({});
     if (reuse) {
       eng.save_prefix();
       snap_tokens.assign(prompt.begin(), prompt.begin() + static_cast<long>(body));
+      snap_images = img_keys;
       snap_ok = true;
     }
     eng.step(prompt.data() + body, 1, p.sp, out);

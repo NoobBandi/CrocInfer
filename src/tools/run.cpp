@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "model/qwen4.h"
+#include "io/json.h"
 #include "oracle_io.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/tokenizer.h"
@@ -713,6 +714,72 @@ int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::strin
 
 }  // namespace
 
+// Image prompt against ref/oracle/run_vision_oracle.py's dump: its expanded token ids and image features
+// (or this engine's own, later), M-RoPE layout, prefill(), then teacher-forced greedy steps along the
+// oracle's tokens, comparing the next token and the engine's logit of the oracle's top token.
+int run_image_check(model::Qwen4& eng, const std::string& dir) {
+  auto slurp = [](const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::string d;
+    char buf[1 << 16];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) d.append(buf, n);
+    std::fclose(f);
+    return d;
+  };
+  const json::Value meta = json::parse(slurp(dir + "/meta.json"));
+  std::vector<int32_t> ids;
+  for (const auto& v : meta.at("input_ids").as_array()) ids.push_back(static_cast<int32_t>(v.as_int()));
+  const int slot = static_cast<int>(meta.at("image_span")[0].as_int()), count = static_cast<int>(meta.at("image_span")[1].as_int());
+  const auto& g = meta.at("grid_thw")[0];
+  const int gh = static_cast<int>(g[1].as_int()) / 2, gw = static_cast<int>(g[2].as_int()) / 2;
+  if (gh * gw != count) throw std::runtime_error("image grid and span disagree");
+  const std::string feats = slurp(dir + "/image_embeds.bf16");
+  if (feats.size() != static_cast<size_t>(count) * 2048 * 2) throw std::runtime_error("image_embeds.bf16 has the wrong size");
+  std::vector<int32_t> gen;
+  for (const auto& v : meta.at("generated").as_array()) gen.push_back(static_cast<int32_t>(v.as_int()));
+  const auto& top20 = meta.at("top20");
+
+  eng.reset();
+  eng.set_image_layout({{slot, gh, gw}});
+  for (int r = 0; r < 2; ++r) eng.image_buffer_upload(r, feats.data(), feats.size());
+  eng.set_image_features({{slot, count, 0}});
+  LmSampleParams greedy;
+  int32_t out[8];
+  const int L = static_cast<int>(ids.size());
+  const auto t0 = std::chrono::steady_clock::now();
+  eng.prefill(ids.data(), L - 1, ids[L - 1]);
+  eng.step(&ids[L - 1], 1, greedy, out);
+  const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("image prompt: %d tokens (image %d..%d, grid %dx%d), prefill + step %.3f s\n", L, slot, slot + count - 1, gh, gw,
+              pre_s);
+  int bad = 0, bad_clear = 0;
+  double max_dl = 0;
+  std::vector<int32_t> eng_gen;
+  for (size_t s = 0; s < gen.size(); ++s) {
+    if (s > 0) eng.step(&gen[s - 1], 1, greedy, out);
+    eng_gen.push_back(out[0]);
+    const auto& t = top20[s];
+    const int32_t otop = static_cast<int32_t>(t.at("ids")[0].as_int());
+    const float l0 = static_cast<float>(t.at("logits")[0].as_double()), l1 = static_cast<float>(t.at("logits")[1].as_double());
+    float v;
+    RecView r0{eng.records(0)}, r1{eng.records(1)};
+    if (r0.find(otop, &v) || r1.find(otop, &v)) max_dl = std::max(max_dl, std::fabs(static_cast<double>(v - l0)));
+    if (out[0] != gen[s]) {
+      ++bad;
+      bad_clear += l0 - l1 > 0.25f;
+      std::printf("  step %2zu: engine %d, oracle %d (oracle margin %.3g)\n", s, out[0], gen[s], l0 - l1);
+    }
+  }
+  std::printf("teacher-forced: %d / %zu steps differ (%d with margin > 0.25), max |logit(oracle top) - oracle| = %.4g\n", bad,
+              gen.size(), bad_clear, max_dl);
+  std::printf("oracle text: %s\n", meta.at("generated_text").as_string().c_str());
+  eng.set_image_features({});
+  eng.set_image_layout({});
+  return bad_clear > 0 ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   const std::string packs = arg(argc, argv, "--packs");
   if (packs.empty()) {
@@ -736,6 +803,8 @@ int main(int argc, char** argv) {
       return f ? 1 : 0;
     }
     if (prof_n > 0) return run_profile(eng, prof_n);
+    const std::string img_dir = arg(argc, argv, "--image-check");
+    if (!img_dir.empty()) return run_image_check(eng, img_dir);
     const int pf_n = std::stoi(arg(argc, argv, "--prefill-check", "0"));
     if (pf_n > 0)
       return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "docs/ROADMAP.md"),

@@ -15,6 +15,8 @@ namespace {
 
 constexpr const char* kImStart = "<|im_start|>";
 constexpr const char* kImEnd = "<|im_end|>";
+constexpr const char* kImage = "<|vision_start|><|image_pad|><|vision_end|>";
+bool image_part(const ChatMessage& m, size_t i) { return i < m.is_image.size() && m.is_image[i]; }
 constexpr const char* kThinkO = "<think>";
 constexpr const char* kThinkC = "</think>";
 
@@ -320,7 +322,9 @@ std::vector<ChatSegment> render_chat(const std::vector<ChatMessage>& messages, c
     if (m.role == "system" || m.role == "user") {
       b.sp(std::string(kImStart) + m.role + "\n");
       bool any = false;
-      for (const auto& part : m.content) b.dt(part), any = any || !part.empty();
+      for (size_t i = 0; i < m.content.size(); ++i)
+        if (image_part(m, i)) b.sp(kImage), any = true;
+        else b.dt(m.content[i]), any = any || !m.content[i].empty();
       if (mi == 0 && !tools.empty()) {
         if (any) b.sp("\n\n");
         render_tools_block(b, tools);
@@ -328,28 +332,36 @@ std::vector<ChatSegment> render_chat(const std::vector<ChatMessage>& messages, c
       b.sp(std::string(kImEnd) + "\n");
     } else if (m.role == "tool") {
       b.sp(std::string(kImStart) + "tool\n");
-      for (const auto& part : m.content) b.dt(part);
+      for (size_t i = 0; i < m.content.size(); ++i)
+        if (image_part(m, i)) b.sp(kImage);
+        else b.dt(m.content[i]);
       b.sp("\n" + std::string(kImEnd) + "\n");
     } else {  // assistant
       b.sp(std::string(kImStart) + "assistant\n");
       // Content parts with the outer whitespace of the whole content removed (empty parts dropped first,
-      // as _dt does; a part emptied by stripping stays empty and renders nothing).
+      // as _dt does; a part emptied by stripping stays empty and renders nothing). Stripping stops at
+      // an image, a control segment.
       std::vector<std::string> parts;
-      for (const auto& p : m.content)
-        if (!p.empty()) parts.push_back(p);
-      for (auto& p : parts) {
-        p = py_lstrip(p);
-        if (!p.empty()) break;
+      std::vector<uint8_t> img;
+      for (size_t i = 0; i < m.content.size(); ++i)
+        if (image_part(m, i) || !m.content[i].empty()) parts.push_back(m.content[i]), img.push_back(image_part(m, i));
+      for (size_t i = 0; i < parts.size(); ++i) {
+        if (img[i]) break;
+        parts[i] = py_lstrip(parts[i]);
+        if (!parts[i].empty()) break;
       }
-      for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
-        if (it->empty()) continue;
-        *it = py_rstrip(*it);
-        if (!it->empty()) break;
+      for (size_t i = parts.size(); i-- > 0;) {
+        if (img[i]) break;
+        if (parts[i].empty()) continue;
+        parts[i] = py_rstrip(parts[i]);
+        if (!parts[i].empty()) break;
       }
       b.sp(kThinkO);
       b.dt(strip(m.reasoning.value_or("")));
       b.sp(kThinkC);
-      for (const auto& p : parts) b.dt(p);
+      for (size_t i = 0; i < parts.size(); ++i)
+        if (img[i]) b.sp(kImage);
+        else b.dt(parts[i]);
       for (const auto& tc : m.tool_calls) render_tool_call(b, tc);
       b.sp(kImEnd);
       b.sp("\n");
@@ -376,7 +388,7 @@ std::vector<int32_t> render_chat_tokens(const Tokenizer& tok, const std::vector<
   return ids;
 }
 
-std::vector<ChatMessage> messages_from_json(const json::Value& v) {
+std::vector<ChatMessage> messages_from_json(const json::Value& v, std::vector<std::string>* images) {
   std::vector<ChatMessage> out;
   for (const auto& m : v.as_array()) {
     ChatMessage cm;
@@ -391,7 +403,20 @@ std::vector<ChatMessage> messages_from_json(const json::Value& v) {
             continue;
           }
           const json::Value* type = part.find("type");
-          if (!type || type->as_string() != "text") throw std::invalid_argument("unsupported content part (only text)");
+          const std::string t = type && type->is_string() ? type->as_string() : std::string();
+          if (images && (t == "image_url" || t == "image")) {
+            const json::Value* src = part.find(t == "image_url" ? "image_url" : "image");
+            if (!src && t == "image") src = part.find("url");
+            if (src && src->is_object()) src = src->find("url");
+            if (!src || !src->is_string()) throw std::invalid_argument("image part without a url");
+            images->push_back(src->as_string());
+            cm.is_image.resize(cm.content.size(), 0);
+            cm.content.emplace_back();
+            cm.is_image.push_back(1);
+            continue;
+          }
+          if (t != "text") throw std::invalid_argument(images ? "unsupported content part (text and images only)"
+                                                               : "unsupported content part (only text)");
           const json::Value* text = part.find("text");
           cm.content.push_back(text ? text->as_string() : std::string());
         }

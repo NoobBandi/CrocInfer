@@ -53,6 +53,7 @@ struct Qwen4Dims {
 struct Qwen4Options {
   int capacity = 8192;      // max sequence length (KV / indexer caches)
   int prefill_chunk = 1024; // rows per prefill micro-batch, two in flight (buffers: ~0.3 MB per row and card)
+  int image_tokens = 16384; // image feature buffer per card ([tokens][2048] bf16, 4 KB a token)
   bool profile = false;
 };
 
@@ -96,6 +97,28 @@ class Qwen4 {
   // token for its distribution. `next` is the token after tokens[n-1] (the MTP layer pairs every
   // row with the token that follows it). Hooks and probes see each chunk's rows; eager only.
   void prefill(const int32_t* tokens, int n, int32_t next);
+
+  // Images. An image takes gh x gw consecutive slots (its merged patch grid, row-major) holding the
+  // image pad token; its features replace those slots' token embeddings. Rotary positions follow
+  // Qwen4's get_rope_index (M-RoPE): text slots count up by one, the slots of an image take
+  // (t, h, w) = (p, p + row, p + col) and move p on by max(gh, gw); slots past the prompt continue
+  // from there. set_image_layout() sets the positions of every slot for the sequence's images
+  // (sorted by slot; empty for text only) and rewrites the rotary tables of both cards from the first
+  // slot whose position changes (none when nothing changed). Call it before running the slots.
+  struct ImageSpan {
+    int slot = 0, gh = 0, gw = 0;
+  };
+  void set_image_layout(const std::vector<ImageSpan>& spans);
+  // The feature buffer of card r: [Qwen4Options::image_tokens][2048] bf16, device memory. Encoders
+  // write it; set_image_features() then names which rows go to which slots: feature row `row` + i
+  // replaces the embedding of slot `slot` + i (i < count) in later prefill() calls, the main stream's
+  // and the MTP layer's (which embeds the token after each row). step() rejects image slots.
+  uint16_t* image_buffer(int r);
+  void image_buffer_upload(int r, const void* host, size_t bytes);  // host -> buffer (checks)
+  struct ImageFeatures {
+    int slot = 0, count = 0, row = 0;
+  };
+  void set_image_features(std::vector<ImageFeatures> f) { img_feat_ = std::move(f); }
 
   // Run the MTP layer after every step() (teacher-forced on the step's rows), so its caches cover
   // the prompt and spec_generate() can start drafting right after the prefill.
@@ -190,6 +213,8 @@ class Qwen4 {
   float* score_out_ = nullptr;
   int pos_ = 0;
   uint64_t step_no_ = 0;
+  std::vector<int32_t> rope_thw_;          // [capacity][3]: the positions the rotary tables hold
+  std::vector<ImageFeatures> img_feat_;
   LayerHook hook_;
   ProbeHook probe_;
   RouteOverride route_;
@@ -239,6 +264,9 @@ class Qwen4 {
   int32_t* pf_in_host_[2] = {};     // host USM per micro-batch [tokens C | positions C | next tokens C]
   uint16_t* pf_emb_host_[2] = {};   // host USM per micro-batch PLE emb [C][2048]
   void prefill_pass(const int32_t* tokens, int na, int nb, int32_t next);
+  // Image features over rows of dst (ld elements a row, the 2048 features repeated across it) for the
+  // n rows from slot s0; row m takes slot s0 + m + shift (shift 1: the MTP layer's next token).
+  void embed_images(Rank* R, uint16_t* dst, int ld, int s0, int n, int shift);
   sycl::event pf_allreduce(Rank* R, const void* in, bool bf16_in, int n);
   void pf_send(Rank* R, int b, bool moe);
   void pf_post(Rank* R, int b, bool moe);
