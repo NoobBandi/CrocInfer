@@ -11,6 +11,8 @@ add_compile_options(-Wall)
 add_library(b70_sycl INTERFACE)
 target_compile_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
+# gemv_mx8's XMX path calls DPAS from SIMT code (__spirv_SubgroupMatrixMultiplyAccumulateINTEL).
+target_link_options(b70_sycl INTERFACE "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_subgroup_matrix_multiply_accumulate")
 
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
