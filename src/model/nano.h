@@ -51,7 +51,7 @@ struct NanoDims {
 };
 
 struct NanoOptions {
-  int capacity = 8192;
+  int capacity = 8192;       // a multiple of 64, at most 262144 + 1024
   int prefill_chunk = 1024;  // rows per prefill pass (activation buffers scale with it)
 };
 
@@ -95,13 +95,15 @@ class Nano {
   // step() would, and advances position(). No logits: step() the next token for its distribution.
   void prefill(const int32_t* tokens, int n);
 
-  // One MTP application to M rows: tokens[m] with the hidden of the same row from `in`:
-  //   Target: the last step()'s final hidden (row m of that step), Draft: the last mtp_step()'s
-  //   output hidden, Host: host_hidden [M][3072] bf16 (checks).
-  // Writes the draft (argmax) of every row and, when logits is non-null, the fp32 logits.
+  // One MTP application to M rows at MTP positions pos0 .. pos0 + M - 1 (its own attention cache):
+  // tokens[m] with the hidden of row src_row + m of `in`:
+  //   Target: the last step()'s / prefill chunk's final hidden, Draft: the last mtp_step()'s output
+  //   hidden, Host: host_hidden [M][3072] bf16 (checks).
+  // Writes the draft (greedy argmax) of every row when drafts is non-null and, when logits is
+  // non-null, the fp32 logits; with neither, the head is skipped (teacher-forced cache rows).
   enum class MtpIn { Target, Draft, Host };
-  void mtp_step(const int32_t* tokens, int M, MtpIn in, int32_t* drafts, const uint16_t* host_hidden = nullptr,
-                float* logits = nullptr);
+  void mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_row, int32_t* drafts,
+                const uint16_t* host_hidden = nullptr, float* logits = nullptr);
 
   void set_probe(NanoProbe p) { probe_ = std::move(p); }
   void set_core(NanoCore c) { core_ = std::move(c); }
@@ -117,6 +119,7 @@ class Nano {
   struct Rank;
   void run_block(int b, int M);
   void allreduce(int r, int site, int M, const float* in, float* out, int n);
+  void upload_positions(int pos0, int M, bool mtp);
   void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
   rt::Cluster& cl_;
   NanoOptions opt_;
@@ -130,6 +133,7 @@ class Nano {
   NanoCore core_;
   int pos_ = 0;
   int snap_pos_ = -1;
+  int mtp_pos0_ = 0;                 // MTP position of row 0 of the running mtp_step
   uint64_t steps_ = 0;               // sampler step counter
   uint32_t* rec_[2] = {};            // host USM candidate records [8][kLmRecordWords] per rank
   int32_t* tok_host_ = nullptr;      // host USM [8] sampled tokens

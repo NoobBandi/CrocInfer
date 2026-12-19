@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
       probe_row0 = 0;
       const int32_t tok = static_cast<int32_t>(seq[pos + 1]);
       int32_t draft = -1;
-      nano.mtp_step(&tok, 1, model::Nano::MtpIn::Host, &draft, hb.data());
+      nano.mtp_step(&tok, 1, pos, model::Nano::MtpIn::Host, 0, &draft, hb.data());
       report();
       const auto drafts = oracle::to_i64(oracle::load_npy(dump + "/mtp/drafts.npy"));
       const auto dshape = oracle::load_npy(dump + "/mtp/drafts.npy").shape;
