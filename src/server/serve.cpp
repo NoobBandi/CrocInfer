@@ -36,6 +36,7 @@
 #include "server/tool_parser.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/tokenizer.h"
+#include "vision/image_preprocess.h"
 
 using namespace b70;
 
@@ -118,6 +119,42 @@ struct Server {
   // both cards; null when the server runs without the vision tower.
   std::function<void(const Image&, int row)> encode_image;
   int image_tokens = 0;  // feature buffer rows (Qwen4Options::image_tokens)
+  vision::PreprocessConfig pre;  // preprocessor_config.json (max_pixels capped by --image-max-pixels)
+
+  // Decodes and preprocesses the prompt's images (data: URLs) and widens each image pad of the rendered
+  // prompt to the image's gh x gw tokens.
+  std::vector<int32_t> expand_images(const std::vector<int32_t>& prompt, const std::vector<std::string>& urls,
+                                     std::vector<Image>& images) {
+    const int32_t pad = tk.special_id("<|image_pad|>");
+    std::vector<int32_t> out;
+    size_t k = 0;
+    for (int32_t t : prompt) {
+      if (t != pad) {
+        out.push_back(t);
+        continue;
+      }
+      if (k >= urls.size()) throw BadRequest("more image pads than images");
+      std::string mime, err;
+      std::vector<uint8_t> bytes;
+      if (urls[k].rfind("data:", 0) != 0) throw BadRequest("image " + std::to_string(k) + ": only data: URLs are supported");
+      if (!vision::parse_data_url(urls[k], mime, bytes, err)) throw BadRequest("image " + std::to_string(k) + ": " + err);
+      vision::VisionInput vin;
+      if (!vision::preprocess_image_bytes(bytes.data(), bytes.size(), pre, vin, err))
+        throw BadRequest("image " + std::to_string(k) + ": " + err);
+      Image im;
+      im.gh = vin.grid_h / vin.merge_size, im.gw = vin.grid_w / vin.merge_size;
+      im.slot = static_cast<int>(out.size());
+      uint64_t h = 1469598103934665603ull;  // FNV-1a over the patches and the grid
+      for (uint16_t v : vin.patches) h = (h ^ v) * 1099511628211ull;
+      im.hash = (h ^ static_cast<uint64_t>(im.gh) << 32 ^ static_cast<uint64_t>(im.gw)) * 1099511628211ull;
+      im.patches = std::move(vin.patches);
+      out.insert(out.end(), static_cast<size_t>(im.gh) * im.gw, pad);
+      images.push_back(std::move(im));
+      ++k;
+    }
+    if (k != urls.size()) throw BadRequest("fewer image pads than images");
+    return out;
+  }
   double encode_s = 0;   // time of the last generate()'s image encoding
 
   // ---- one generation ------------------------------------------------------------------------
@@ -319,7 +356,9 @@ struct Server {
     const json::Value* msgs = field(b, "messages");
     if (!msgs || !msgs->is_array() || msgs->size() == 0) throw BadRequest("messages must be a non-empty array");
     tok::ChatOptions opt;
-    std::vector<tok::ChatMessage> messages = tok::messages_from_json(*msgs);
+    std::vector<std::string> image_urls;
+    std::vector<tok::ChatMessage> messages = tok::messages_from_json(*msgs, &image_urls);
+    if (!image_urls.empty() && !encode_image) throw BadRequest("this server runs without image input");
     const json::Value* kw = field(b, "chat_template_kwargs");
     auto opt_field = [&](const char* k) -> const json::Value* {
       if (kw)
@@ -344,7 +383,9 @@ struct Server {
       const json::Value* t = field(*rf, "type");
       if (!t || t->as_string() != "text") throw BadRequest("response_format is not supported (only text)");
     }
-    const std::vector<int32_t> prompt = tok::render_chat_tokens(tk, messages, opt);
+    std::vector<Image> images;
+    std::vector<int32_t> prompt = tok::render_chat_tokens(tk, messages, opt);
+    if (!image_urls.empty()) prompt = expand_images(prompt, image_urls, images);
     const bool thinking = std::string(tk.decode_bytes({prompt.back()})) == "<think>";
     const Params p = sampling(b);
     const bool stream = flag(b, "stream", false);
@@ -428,7 +469,7 @@ struct Server {
       }
       if (!stream && (usage.completion & 31) == 0 && peer_gone(rs.fd())) return false;
       return true;
-    });
+    }, images);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     lk.unlock();
     if (stopped_by_string) finish = "stop";
@@ -549,9 +590,10 @@ struct Server {
   void log(const http::Request& rq, const Usage& u, double secs, const char* how) {
     ++served;
     const long ran = std::max(0L, u.prompt - reused - 1);
-    std::fprintf(stderr, "%s: prompt %ld (%ld reused, %ld run in %.2f s, %.0f tok/s), generated %ld in %.2f s (%.1f tok/s), %s\n",
-                 rq.path.c_str(), u.prompt, reused, ran, prefill_s, ran / std::max(prefill_s, 1e-9), u.completion, secs,
-                 u.completion / std::max(secs, 1e-9), how);
+    std::fprintf(stderr, "%s: prompt %ld (%ld reused, %ld run in %.2f s, %.0f tok/s%s), generated %ld in %.2f s (%.1f tok/s), %s\n",
+                 rq.path.c_str(), u.prompt, reused, ran, prefill_s, ran / std::max(prefill_s, 1e-9),
+                 encode_s > 0 ? (", images encoded in " + std::to_string(static_cast<int>(encode_s * 1000)) + " ms").c_str() : "",
+                 u.completion, secs, u.completion / std::max(secs, 1e-9), how);
   }
 };
 
@@ -584,6 +626,15 @@ int main(int argc, char** argv) {
     s.spec = arg(argc, argv, "--spec", "1") != "0";
     s.reuse = arg(argc, argv, "--reuse", "1") != "0";
     s.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(s.spec_cfg.max_draft)));
+    s.image_tokens = opt.image_tokens;
+    {
+      std::ifstream f(model_dir + "/preprocessor_config.json");
+      std::stringstream ss;
+      ss << f.rdbuf();
+      if (f) s.pre = vision::config_from_json(json::parse(ss.str()));
+      const int64_t cap = std::stoll(arg(argc, argv, "--image-max-pixels", "0"));
+      if (cap > 0) s.pre.max_pixels = std::min<int64_t>(s.pre.max_pixels, cap);
+    }
     http::Server http(host, port, [&](const http::Request& rq, http::Response& rs) { s.handle(rq, rs); });
     g_server = &http;
     std::signal(SIGINT, on_signal);

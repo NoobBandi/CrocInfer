@@ -717,7 +717,7 @@ int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::strin
 // Image prompt against ref/oracle/run_vision_oracle.py's dump: its expanded token ids and image features
 // (or this engine's own, later), M-RoPE layout, prefill(), then teacher-forced greedy steps along the
 // oracle's tokens, comparing the next token and the engine's logit of the oracle's top token.
-int run_image_check(model::Qwen4& eng, const std::string& dir) {
+int run_image_check(model::Qwen4& eng, const std::string& dir, const std::string& model_dir) {
   auto slurp = [](const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + path);
@@ -738,8 +738,8 @@ int run_image_check(model::Qwen4& eng, const std::string& dir) {
   const std::string feats = slurp(dir + "/image_embeds.bf16");
   if (feats.size() != static_cast<size_t>(count) * 2048 * 2) throw std::runtime_error("image_embeds.bf16 has the wrong size");
   std::vector<int32_t> gen;
-  for (const auto& v : meta.at("generated").as_array()) gen.push_back(static_cast<int32_t>(v.as_int()));
-  const auto& top20 = meta.at("top20");
+  if (const json::Value* g2 = meta.find("generated"))
+    for (const auto& v : g2->as_array()) gen.push_back(static_cast<int32_t>(v.as_int()));
 
   eng.reset();
   eng.set_image_layout({{slot, gh, gw}});
@@ -754,6 +754,19 @@ int run_image_check(model::Qwen4& eng, const std::string& dir) {
   const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("image prompt: %d tokens (image %d..%d, grid %dx%d), prefill + step %.3f s\n", L, slot, slot + count - 1, gh, gw,
               pre_s);
+  if (gen.empty()) {  // no oracle tokens: free-running greedy
+    const auto tk = tok::Tokenizer::from_dir(model_dir);
+    std::vector<int32_t> mine{out[0]};
+    for (int s = 1; s < 48 && mine.back() != tk.eos_id(); ++s) {
+      eng.step(&mine.back(), 1, greedy, out);
+      mine.push_back(out[0]);
+    }
+    std::printf("engine text: %s\n", tk.decode(mine).c_str());
+    eng.set_image_features({});
+    eng.set_image_layout({});
+    return 0;
+  }
+  const auto& top20 = meta.at("top20");
   int bad = 0, bad_clear = 0;
   double max_dl = 0;
   std::vector<int32_t> eng_gen;
@@ -804,7 +817,7 @@ int main(int argc, char** argv) {
     }
     if (prof_n > 0) return run_profile(eng, prof_n);
     const std::string img_dir = arg(argc, argv, "--image-check");
-    if (!img_dir.empty()) return run_image_check(eng, img_dir);
+    if (!img_dir.empty()) return run_image_check(eng, img_dir, arg(argc, argv, "--model"));
     const int pf_n = std::stoi(arg(argc, argv, "--prefill-check", "0"));
     if (pf_n > 0)
       return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "docs/ROADMAP.md"),

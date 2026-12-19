@@ -117,7 +117,7 @@ add_library(b70_server STATIC src/server/http.cpp src/server/text_stream.cpp src
 target_include_directories(b70_server PUBLIC src)
 target_link_libraries(b70_server PUBLIC b70_tokenizer b70_io)
 add_executable(b70-serve src/server/serve.cpp)
-target_link_libraries(b70-serve b70_model b70_server b70_tokenizer)
+target_link_libraries(b70-serve b70_model b70_server b70_tokenizer b70_vision)
 add_executable(test_tool_parser tests/test_tool_parser.cpp)
 target_link_libraries(test_tool_parser b70_server)
 add_executable(probe_graph2 tests/probe_graph2.cpp)
