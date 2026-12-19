@@ -22,9 +22,9 @@
 // output is parsed as vLLM's --reasoning-parser mistral --tool-call-parser mistral does
 // (server/mistral_parser.h): [THINK]..[/THINK] -> reasoning_content (and reasoning), [TOOL_CALLS]name
 // [ARGS]{json} -> tool_calls with streamed argument deltas, </s> ends the turn. Sampling defaults are
-// the model card's (temperature 1, top_p 1, top_k off, min_p 0.005). The runner has no prefix
-// snapshot, speculation or vision yet: every prompt runs from the start, decoding is one token per
-// step, and image parts are rejected.
+// the model card's (temperature 1, top_p 1, top_k off, min_p 0.005). Requests decode speculatively
+// with the MTP layer (--drafts per cycle, default 2) and reuse the previous prompt's prefix; image
+// parts are rejected (the model has no vision input).
 #include <poll.h>
 #include <sys/socket.h>
 

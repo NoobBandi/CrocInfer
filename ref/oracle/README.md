@@ -2,8 +2,9 @@
 
 `run_oracle.py` runs the Hugging Face reference of the test model on the CPU in bf16 and dumps
 activations, router choices, indexer selections and logits for three prompts. Every engine kernel
-is checked against these dumps, and gate C (docs/history/ROADMAP.md) compares the engine's greedy tokens with
-`generated_ids.npy`.
+is checked against these dumps, and gate C (docs/history/ROADMAP.md) compares the engine's whole-prompt NLL with the
+reference (it started as a greedy-token comparison with `generated_ids.npy`, which near-ties made
+too strict).
 
 ```sh
 MODEL=/path/to/Qwen4-35B-A3B-FP8 ref/oracle/run.sh            # full run, ~40 min, writes ref/dumps/

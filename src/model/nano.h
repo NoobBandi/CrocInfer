@@ -19,9 +19,12 @@
 // embedding half, rank 1 the hidden half), sparse MQA + latent MoE as in a block but on plain
 // residuals, draft = argmax(lm_head(RMSNorm(m + r))). Sites after the trunk's; its own step.
 //
-// This first version is eager (no SYCL graphs) and decode only. Mixer cores run through set_core():
-// until the GDP and sparse MQA kernels are wired in, a check can supply the core output (the wo
-// input); the engine applies wo.
+// Decode steps and MTP calls replay one SYCL graph per shape and sampling setting; prefill() runs
+// chunks of up to NanoOptions::prefill_chunk rows on the DPAS GEMM, the grouped MXFP4 MoE and the
+// chunked GDP / sparse MQA kernels. Speculative decoding (spec_start / spec_cycle) drafts with the
+// MTP layer and rolls the GDP states back to the accepted prefix; save_prefix / restore_prefix keep
+// one prefix snapshot. set_core() lets a check supply a mixer core (the wo input) in place of the
+// engine's, and set_probe() reads intermediate tensors; both force eager calls.
 #pragma once
 
 #include <sycl/sycl.hpp>

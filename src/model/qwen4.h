@@ -6,7 +6,7 @@
 // hundreds of rows (GEMMs, the chunked GDN kernel) and fills the same caches and states without
 // sampling.
 //
-// Per layer and rank (see docs/ROADMAP.md for the split):
+// Per layer and rank (see docs/PACK.md for the split):
 //   [layer 1 only] PLE: h += ple(h, tokens)                                   replicated
 //   attn GatedResidual: h -> mixed, inj                                        replicated
 //   GDN layer : x @ [qkv|z|a|b] (one GEMV) -> gdn core -> out_proj partial    this rank's heads
