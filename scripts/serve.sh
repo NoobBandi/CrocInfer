@@ -19,7 +19,8 @@ Options:
   --port N         port to listen on (default 8000)
   --host ADDR      address to bind (default 127.0.0.1; the server has no authentication)
   --capacity N     context length in tokens, a multiple of 64 (crocinfer-serve default 8192;
-                   at most 263168 for NemoChonk Nano, 262144 for Qwen4)
+                   at most 262144 for Qwen4; NemoChonk Nano takes up to 1049600, of which two
+                   B70s hold about 513024)
   --name NAME      container name (default crocinfer-serve)
   --bin DIR        build directory or install prefix (cmake --install) holding crocinfer-serve
                    (default: the repository's build/)

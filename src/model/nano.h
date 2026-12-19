@@ -54,7 +54,7 @@ struct NanoDims {
 };
 
 struct NanoOptions {
-  int capacity = 8192;       // a multiple of 64, at most 262144 + 1024
+  int capacity = 8192;       // a multiple of 64, at most kNanoMaxCapacity (1M + 1024)
   int prefill_chunk = 1024;
   // Quantise the GDP in_proj (bf16 in the checkpoint, 57 MB per block and rank, a third of a decode
   // step's bytes) to MXFP8 at load time, all but its decay / beta columns.

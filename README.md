@@ -9,7 +9,7 @@ It runs two models. Each has its own forward pass and kernels, tuned for the B70
 
 | model | weights | cards | context | decode, batch 1 (en / zh / code) |
 |---|---|---|---|---|
-| **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano) | MXFP4 experts, MXFP8 / BF16 dense | 2 × B70 | 256K | **150 / 133 / 172 tok/s** with MTP speculation, 104 without |
+| **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano) | MXFP4 experts, MXFP8 / BF16 dense | 2 × B70 | 500K | **150 / 133 / 172 tok/s** with MTP speculation, 104 without |
 | **Qwen4-35B-A3B-FP8** | block FP8, dense projections FP8 | 2 × B70 | 256K | **166 / 152 / 240 tok/s** with MTP speculation, 130 without |
 
 The numbers are greedy decoding on short chat prompts. For comparison, the vLLM XPU path runs
@@ -23,7 +23,7 @@ XPU would need four B70s (estimated, not measured here).
 
 - **Two cards, one process.** Tensor parallelism across both B70s: attention and recurrent heads,
   expert hidden dimensions and the vocabulary are split between the cards. The all-reduces between
-  them go through host-USM flags, not a collective library. Both models fit at 256K context.
+  them go through host-USM flags, not a collective library. Qwen4 fits its full 256K context, Nano 500K.
 - **Own kernels for every hot op.** Small-M GEMVs for FP8, MXFP8 (DPAS), BF16 and MXFP4 experts;
   grouped MoE for prefill; Gated DeltaNet / GDP recurrences; sparse attention with on-device top-k
   indexers; MTP heads; sampling. Each kernel has a test against a CPU reference.
@@ -116,8 +116,18 @@ scripts/serve.sh --model "$CKPT" --packs "$PACKS" --detach --name crocinfer     
 scripts/serve.sh --model "$CKPT" --packs "$PACKS" -- --spec 0 --served-model-name m  # crocinfer-serve options after --
 ```
 
-`--capacity` is the context length in tokens: a multiple of 64, at most 263168 for Nano (256K plus
-room for drafts) and 262144 for Qwen4. At 256K, Nano uses about 30.3 GB of each card.
+`--capacity` is the context length in tokens (prompt plus output): a multiple of 64. Qwen4 takes up
+to 262144. Nano takes up to 1049600 (its 1M positions plus room for drafts), but its caches need about
+7 KB per token on each card, so two B70s hold about 512K: `--capacity 513024` (500K plus room for
+drafts) leaves about 550 MiB free on each card. The server refuses a capacity the cards cannot hold.
+
+Nano at 500K (`--capacity 513024`), measured through the server:
+
+| prompt | prefill | decode after it |
+|---|---|---|
+| 7.3K tokens | 2768 tok/s | 150 tok/s |
+| 246K tokens | 2473 tok/s (99 s) | 132 tok/s sustained over 8192 sampled tokens |
+| 473K tokens | 2251 tok/s (210 s) | 161 tok/s (short answer); 3 of 3 needles at depths 0.1 / 0.5 / 0.9 found |
 
 `crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
 authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.

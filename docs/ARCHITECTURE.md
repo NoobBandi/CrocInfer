@@ -297,7 +297,9 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
   Xe2 parts are untested and other GPUs are not supported.
 - **Hand-written per-model forward passes.** Only Qwen4-35B-A3B-FP8 and NemoChonk-Nano-95B-A7B are
   supported, each from its official checkpoint through its own pack plan, kernels and runner.
-- **Context:** up to 262144 tokens for Qwen4 and 262144 + 1024 for Nano (`--capacity`, a multiple of
-  64); the caches are allocated for the capacity at load.
+- **Context:** up to 262144 tokens for Qwen4 and 1048576 + 1024 for Nano (`--capacity`, a multiple of
+  64); the caches are allocated for the capacity at load. Nano's caches take about 7 KB per token on
+  each card (8 sparse MQA blocks at 660 B, the MTP block at 1156 B, scores scratch), so two B70s
+  hold about 512K of it next to the weights.
 - **API:** no `logprobs`, no `n > 1`, no structured output; images only for Qwen4 and only as `data:`
   URLs.

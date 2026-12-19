@@ -58,7 +58,7 @@ constexpr int kNanoIdxDim = 128;
 constexpr int kNanoTopK = 2048;
 constexpr int kNanoKvRowFp8 = 528;
 constexpr int kNanoKvRowBf16 = 1024;
-constexpr int kNanoMaxCapacity = 262144 + 1024;  // 256K plus room for drafts
+constexpr int kNanoMaxCapacity = 1048576 + 1024;  // the model's 1M positions plus room for drafts
 constexpr int kNanoMaxDecodeRows = 8;
 
 enum class NanoKvFormat { Fp8, Bf16 };
