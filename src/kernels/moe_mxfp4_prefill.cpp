@@ -2,14 +2,14 @@
 // Grouped MXFP4 latent MoE experts for prefill, see include/b70/moe_mxfp4.h.
 //
 // Per pass (at most `chunk` tokens, R = tokens * topk rows):
-//   plan         : per expert, its rows and the 32-row tiles they fill; written on the device (fixed
+//   plan         : per expert, its rows and the 48-row tiles they fill; written on the device (fixed
 //                  launch sizes, no host synchronisation): hist, scan, scatter
 //   gather       : x rows in grouped order, K permuted inside every group of 8 (see below)
 //   up           : per tile and 16 columns of W1, x @ W1[e]^T on DPAS; act through the table -> h
 //   down         : per tile and 16 columns of W2, h @ W2[e]^T on DPAS -> y[(token, slot)] fp32
 //   sum          : out[t] = sum over the slots in order of w * y, decode's expression
 //
-// DPAS orientation: the tile's rows are the A operand (8 rows x 16 K bf16 per block, 4 blocks), the
+// DPAS orientation: the tile's rows are the A operand (8 rows x 16 K bf16 per block, up to 6), the
 // weights the B operand (16 K x 16 columns, VNNI pairs). A thread loads its 16 weight rows 64 K at a
 // time with a transposed 2D block load (lane n = weight row n0 + n, one dword = 8 nibbles per lane).
 // E2M1 -> bf16: decode's fp16 trick (the nibble's exponent and mantissa at fp16 bits 9-11 is value *
@@ -40,7 +40,7 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
 using kc::G;
 
-constexpr int kRB = 4;        // 8-row DPAS blocks per tile
+constexpr int kRB = 6;        // 8-row DPAS blocks per tile
 constexpr int kTM = 8 * kRB;  // rows per tile
 constexpr int kPlanWg = 256;
 constexpr int kPlanRows = 1024;  // rows per plan block
@@ -289,9 +289,16 @@ struct MoeMx4PfGemmKernel {
 
   template <int RA>
   inline esimd::simd<uint16_t, RA * 16> load_a(int r0, int k) const SYCL_ESIMD_FUNCTION {
-    return esimd::load_2d<uint16_t, 16, RA, 1, false, false>(p.a, static_cast<uint32_t>(p.Kd) * 2 - 1,
-                                                             static_cast<uint32_t>(p.R) - 1,
-                                                             static_cast<uint32_t>(p.Kd) * 2 - 1, k, r0);
+    if constexpr (RA <= 32) {
+      return esimd::load_2d<uint16_t, 16, RA, 1, false, false>(p.a, static_cast<uint32_t>(p.Kd) * 2 - 1,
+                                                               static_cast<uint32_t>(p.R) - 1,
+                                                               static_cast<uint32_t>(p.Kd) * 2 - 1, k, r0);
+    } else {
+      esimd::simd<uint16_t, RA * 16> v;
+      v.template select<512, 1>(0) = load_a<32>(r0, k);
+      v.template select<(RA - 32) * 16, 1>(512) = load_a<RA - 32>(r0 + 32, k);
+      return v;
+    }
   }
   inline esimd::simd<uint32_t, 128> load_w(const uint8_t* wb, int n0, int k) const SYCL_ESIMD_FUNCTION {
     return esimd::load_2d<uint32_t, 8, 16, 1, true, false>(reinterpret_cast<const uint32_t*>(wb),
@@ -326,7 +333,10 @@ struct MoeMx4PfGemmKernel {
 #pragma unroll
     for (int i = 0; i < NB; ++i) acc[i] = 0.f;
 
-    esimd::simd<uint16_t, RA * 16> a0 = load_a<RA>(r0, 0), a1;
+    // A double buffered up to 4 blocks; larger tiles load it at the start of each step (registers)
+    constexpr bool DB = NB <= 4;
+    esimd::simd<uint16_t, RA * 16> a0, a1;
+    if constexpr (DB) a0 = load_a<RA>(r0, 0);
     esimd::simd<uint32_t, 128> w0 = load_w(wb, n0, 0), w1;
     for (int k0 = 0; k0 < p.Kd; k0 += 64) {
       const bool more = k0 + 64 < p.Kd;
@@ -336,14 +346,25 @@ struct MoeMx4PfGemmKernel {
       esimd::simd<uint32_t, 16> svu = sv;
       esimd::simd<float, 32> sc_lo = mx4pf_scale(svu & 0xFFu).template replicate_vs_w_hs<16, 1, 2, 0>(0);
       esimd::simd<float, 32> sc_hi = mx4pf_scale(svu >> 8).template replicate_vs_w_hs<16, 1, 2, 0>(0);
-      a1 = load_a<RA>(r0, k0 + 16);
-      step<NB, 0>(acc, w0, sc_lo, a0);
-      a0 = load_a<RA>(r0, k0 + 32);
-      step<NB, 1>(acc, w0, sc_lo, a1);
-      a1 = load_a<RA>(r0, k0 + 48);
-      step<NB, 2>(acc, w0, sc_hi, a0);
-      if (more) a0 = load_a<RA>(r0, k0 + 64);
-      step<NB, 3>(acc, w0, sc_hi, a1);
+      if constexpr (DB) {
+        a1 = load_a<RA>(r0, k0 + 16);
+        step<NB, 0>(acc, w0, sc_lo, a0);
+        a0 = load_a<RA>(r0, k0 + 32);
+        step<NB, 1>(acc, w0, sc_lo, a1);
+        a1 = load_a<RA>(r0, k0 + 48);
+        step<NB, 2>(acc, w0, sc_hi, a0);
+        if (more) a0 = load_a<RA>(r0, k0 + 64);
+        step<NB, 3>(acc, w0, sc_hi, a1);
+      } else {
+        a0 = load_a<RA>(r0, k0);
+        step<NB, 0>(acc, w0, sc_lo, a0);
+        a0 = load_a<RA>(r0, k0 + 16);
+        step<NB, 1>(acc, w0, sc_lo, a0);
+        a0 = load_a<RA>(r0, k0 + 32);
+        step<NB, 2>(acc, w0, sc_hi, a0);
+        a0 = load_a<RA>(r0, k0 + 48);
+        step<NB, 3>(acc, w0, sc_hi, a0);
+      }
       w0 = w1;
     }
 
@@ -388,7 +409,9 @@ struct MoeMx4PfGemmKernel {
     const int t = g / p.nbc, n0 = (g % p.nbc) * 16;
     if (t >= p.meta[0]) return;
     const int e = p.tile_e[t], r0 = p.tile_r0[t], nrows = p.tile_n[t];
-    if (nrows > 24) run<4>(e, r0, nrows, n0);
+    if (nrows > 40) run<6>(e, r0, nrows, n0);
+    else if (nrows > 32) run<5>(e, r0, nrows, n0);
+    else if (nrows > 24) run<4>(e, r0, nrows, n0);
     else if (nrows > 16) run<3>(e, r0, nrows, n0);
     else if (nrows > 8) run<2>(e, r0, nrows, n0);
     else run<1>(e, r0, nrows, n0);
