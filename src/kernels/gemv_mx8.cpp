@@ -6,6 +6,8 @@
 
 #include "kcommon.h"
 
+#include <stdexcept>
+
 namespace b70 {
 namespace {
 
@@ -174,7 +176,60 @@ sycl::event dispatch(sycl::queue& q, const GemvMx8Params& kp, const GemvMx8Confi
   return launch<M, 1, 4>(q, kp);
 }
 
+// mx8_to_kn_bf16: a work-group of 256 lanes transposes a 64 (n) x 64 (k) tile through SLM: lane l
+// reads 16 bytes (k chunk l % 4) of row n0 + l / 4 and writes 16 output columns (n chunk l % 4) of
+// row k0 + l / 4.
+struct Mx8ToKnParams {
+  const B70_GLOBAL uint8_t* w;
+  const B70_GLOBAL uint8_t* s;
+  B70_GLOBAL uint16_t* out;
+  int N, K, ldo;
+};
+struct Mx8ToKnKernel {
+  Mx8ToKnParams p;
+  sycl::local_accessor<uint16_t, 1> tile;  // [64 k][64 + 8 n]
+  void operator()(sycl::nd_item<2> it) const {
+    const int l = static_cast<int>(it.get_local_id(1));
+    const int n0 = static_cast<int>(it.get_group(1)) * 64, k0 = static_cast<int>(it.get_group(0)) * 64;
+    B70_LOCAL uint16_t* t = (B70_LOCAL uint16_t*)tile.template get_multi_ptr<sycl::access::decorated::no>().get();
+    constexpr int kPitch = 72;
+    {
+      const int n = n0 + l / 4, kc = k0 + (l % 4) * 16;
+      const sycl::uint4 v = ld16(p.w + static_cast<size_t>(n) * p.K + kc);
+      const float sc = e8m0_x256(p.s[static_cast<size_t>(n) * (p.K / 32) + kc / 32]);
+      float f[16];
+      decode16(v, f);
+#pragma unroll
+      for (int e = 0; e < 16; ++e) t[((l % 4) * 16 + e) * kPitch + l / 4] = float_to_bf16(f[e] * sc);
+    }
+    sycl::group_barrier(it.get_group());
+    {
+      const int kr = l / 4, nc = (l % 4) * 16;
+      B70_GLOBAL uint16_t* o = p.out + static_cast<size_t>(k0 + kr) * p.ldo + n0 + nc;
+      const B70_LOCAL uint16_t* src = t + kr * kPitch + nc;
+      sycl::uint4 a, b;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        a[i] = static_cast<uint32_t>(src[2 * i]) | (static_cast<uint32_t>(src[2 * i + 1]) << 16);
+        b[i] = static_cast<uint32_t>(src[8 + 2 * i]) | (static_cast<uint32_t>(src[8 + 2 * i + 1]) << 16);
+      }
+      B70_GU4(o) = a;
+      B70_GU4(o + 8) = b;
+    }
+  }
+};
+
 }  // namespace
+
+sycl::event mx8_to_kn_bf16(sycl::queue& q, const uint8_t* w, const uint8_t* s, int N, int K, uint16_t* out, int ldo) {
+  if (N % 64 || K % 64 || ldo % 8 || ldo < N) throw std::invalid_argument("mx8_to_kn_bf16: bad shape");
+  Mx8ToKnParams kp{G(w), G(s), G(out), N, K, ldo};
+  return q.submit([&](sycl::handler& cg) {
+    sycl::local_accessor<uint16_t, 1> tile(sycl::range<1>(64 * 72), cg);
+    cg.parallel_for(sycl::nd_range<2>(sycl::range<2>(K / 64, static_cast<size_t>(N / 64) * 256), sycl::range<2>(1, 256)),
+                    Mx8ToKnKernel{kp, tile});
+  });
+}
 
 GemvMx8Config gemv_mx8_choose(const GemvMx8& d) {
   if (d.K % 512 == 0 && static_cast<long>(d.N) * d.K < (8l << 20)) return {2, 2};

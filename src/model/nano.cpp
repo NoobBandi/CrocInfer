@@ -9,9 +9,11 @@
 #include <stdexcept>
 
 #include "b70/gdp.h"
+#include "b70/gemm.h"
 #include "b70/gemv_kn.h"
 #include "b70/gemv_mx8.h"
 #include "b70/gemv_nk.h"
+#include "b70/lm_sample.h"
 #include "b70/moe_mxfp4.h"
 #include "b70/nano_glue.h"
 
@@ -34,6 +36,8 @@ constexpr int kGdpProj = 9264;    // in_proj columns: conv channels | gate 768 |
 constexpr size_t kGdpState = static_cast<size_t>(kGdpHeads) * 64 * 128;  // fp32
 // all-reduce sites: 2 per block, then the MTP head's three
 constexpr int kMtpSite = 2 * D::kBlocks;
+constexpr int kPfSites = 4;       // prefill all-reduces: a ring of sites, end_step() after each
+constexpr size_t kMx8TmpElems = static_cast<size_t>(6144) * 3072;  // largest MXFP8 matrix (dense FFN)
 
 std::string B(int b) { return "b" + std::to_string(b) + "."; }
 
@@ -58,6 +62,17 @@ struct Probes {
   }
 };
 
+// Embedding rows from the host file mapping into every rank's buffer.
+void upload_embeddings(const uint16_t* table, const int32_t* tokens, int M, const std::vector<sycl::queue*>& qs,
+                       const std::vector<uint16_t*>& dst) {
+  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
+  for (int m = 0; m < M; ++m) {
+    if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
+    std::memcpy(rows.data() + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
+  }
+  for (size_t i = 0; i < qs.size(); ++i) qs[i]->memcpy(dst[i], rows.data(), rows.size() * 2);
+  for (auto* q : qs) q->wait();  // `rows` is pageable host memory
+}
 }  // namespace
 
 struct Nano::Rank {
@@ -187,6 +202,9 @@ struct Nano::Rank {
   float* u = nullptr;          // [8][3072] all-reduced FFN output
   uint16_t* fin = nullptr;     // [8][3072] final hidden of the last step
   float* logits = nullptr;     // [8][131072]
+  void* cand_ws = nullptr;     // lm_candidates workspace
+  int32_t* sampled = nullptr;  // [8]
+  uint32_t* sflags = nullptr;  // [8]
   // MTP
   uint16_t* hin = nullptr;     // [8][3072] host-supplied hidden
   uint16_t* m_in = nullptr;    // [8][3072] this rank's normed half of the mtp_linear input
@@ -194,11 +212,29 @@ struct Nano::Rank {
   float* rr = nullptr;         // [8][3072] z + attention
   uint16_t* m_out = nullptr;   // [8][3072] MTP output hidden of the last mtp_step
   float* moe_ws = nullptr;
+  // prefill
+  int rows = D::kMaxM;         // activation buffer rows: max(8, prefill chunk)
+  uint16_t* kn_tmp = nullptr;  // [6144 * 3072] bf16: an MXFP8 matrix dequantised to KN for the GEMM
+  float* ftmp = nullptr;       // [rows][3072] fp32
+  void* gemm_ws = nullptr;
+  size_t gemm_ws_n = 0;
+  void* gdp_ws = nullptr;
   float* kn_scratch = nullptr;
   uint32_t* kn_ctr = nullptr;
   size_t kn_scratch_n = 0, kn_ctr_n = 0;
 
+  void gemm_bf16(const uint16_t* w, int K, int N, int M, const uint16_t* x, int ldx, void* out, int ldo, bool out_f32) {
+    gemm::Desc g;
+    g.M = M, g.K = K, g.N = N, g.x = x, g.ldx = ldx, g.w = w, g.out = out, g.ldo = ldo;
+    g.out_mode = out_f32 ? gemm::kF32 : gemm::kBf16;
+    g.ws = gemm_ws, g.ws_bytes = gemm_ws_n;
+    const std::string e = gemm::check(g);
+    if (!e.empty()) throw std::runtime_error("Nano: gemm " + std::to_string(K) + "x" + std::to_string(N) + ": " + e);
+    gemm::run(*q, g);
+  }
+  // BF16 KN projection: GEMV for decode rows, the DPAS GEMM for prefill chunks.
   void gemv_kn(const Kn& k, int M, const uint16_t* x, int ldx, void* out, int ldo, bool out_f32 = true) {
+    if (M > D::kMaxM) return gemm_bf16(k.w, k.K, k.N, M, x, ldx, out, ldo, out_f32);
     gemv_kn::Desc d;
     d.M = M, d.K = k.K, d.N = k.N, d.x = x, d.ldx = ldx, d.w = k.w, d.out = out, d.out_f32 = out_f32, d.ldo = ldo;
     const auto c = gemv_kn::choose(M, k.K, k.N);
@@ -208,7 +244,26 @@ struct Nano::Rank {
       throw std::runtime_error("Nano: gemv_kn scratch too small");
     gemv_kn::run(*q, d, c, kn_scratch, kn_ctr);
   }
+  // MXFP8 projection: GEMV for decode rows; prefill dequantises the matrix to bf16 KN (exact) for
+  // the BF16 GEMM, then applies the activation / the add with the GEMV epilogue's rounding points.
   void mx8(const Mx8& m, int M, const uint16_t* x, int ldx, void* y, int ldy, bool y_bf16, float act, const float* add) {
+    if (M > D::kMaxM) {
+      if ((act > 0.f && !y_bf16) || (add && y_bf16) || static_cast<size_t>(m.N) * m.K > kMx8TmpElems)
+        throw std::runtime_error("Nano: unsupported prefill MXFP8 projection");
+      mx8_to_kn_bf16(*q, m.w, m.s, m.N, m.K, kn_tmp, m.N);
+      if (add) {
+        gemm_bf16(kn_tmp, m.K, m.N, M, x, ldx, ftmp, m.N, true);
+        if (ldy != m.N) throw std::runtime_error("Nano: prefill add needs ldy == N");
+        nano_add_f32(*q, static_cast<size_t>(M) * m.N, ftmp, add, static_cast<float*>(y));
+      } else {
+        gemm_bf16(kn_tmp, m.K, m.N, M, x, ldx, y, ldy, !y_bf16);
+        if (act > 0.f) {
+          if (ldy != m.N) throw std::runtime_error("Nano: prefill activation needs ldy == N");
+          nano_relu2_bf16(*q, static_cast<size_t>(M) * m.N, static_cast<uint16_t*>(y), act);
+        }
+      }
+      return;
+    }
     GemvMx8 d;
     d.M = M, d.K = m.K, d.N = m.N, d.x = x, d.ldx = ldx, d.w = m.w, d.s = m.s, d.y = y, d.ldy = ldy, d.y_bf16 = y_bf16;
     d.act_clamp = act, d.add = add;
@@ -235,7 +290,12 @@ struct Nano::Rank {
     a.conv_w = g.conv, a.A_log = g.A_log, a.dt_bias = g.dt_bias, a.o_norm = g.o_norm;
     a.state = g.state, a.conv_state = g.conv_state;
     a.y = core, a.ld_y = kGdpCore;
-    gdp_decode(*q, GdpShape{M, kGdpHeads}, a);
+    if (M > D::kMaxM) {
+      a.workspace = gdp_ws;
+      gdp_prefill(*q, GdpShape{M, kGdpHeads}, a);
+    } else {
+      gdp_decode(*q, GdpShape{M, kGdpHeads}, a);
+    }
   }
   // Router + latent from x_sc, top-10, this rank's half of the routed experts -> lat_part [M][768].
   void routed(const Moe& m, int M, const uint16_t* xs, float* lat_part, Probes& pr) {
@@ -247,9 +307,14 @@ struct Nano::Rank {
     pr(r, "router.topk_ids", D::kTopk, 'i', topk_ids);
     pr(r, "router.topk_weights", D::kTopk, 'f', topk_w);
     pr(r, "moe.latent_in", D::kLatent, 'b', lat);
-    MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
-    MoeMxfp4Args ma{lat_part, lat, m.w1, m.s1, m.w2, m.s2, topk_w, topk_ids, moe_ws};
-    moe_mxfp4_decode(*q, ms, ma);
+    // prefill: the decode kernel over slices of 8 rows (a grouped prefill kernel is in the works)
+    for (int m0 = 0; m0 < M; m0 += D::kMaxM) {
+      const int n = std::min(D::kMaxM, M - m0);
+      MoeMxfp4Shape ms{n, D::kLatent, 2048, D::kExperts, D::kTopk};
+      MoeMxfp4Args ma{lat_part + static_cast<size_t>(m0) * D::kLatent, lat + static_cast<size_t>(m0) * D::kLatent,
+                      m.w1, m.s1, m.w2, m.s2, topk_w + m0 * D::kTopk, topk_ids + m0 * D::kTopk, moe_ws};
+      moe_mxfp4_decode(*q, ms, ma);
+    }
   }
   // From the all-reduced latent sum: RMSNorm -> this rank's K half of up_proj, plus the shared
   // expert of xf -> part2 (this rank's partial of the FFN output).
@@ -266,7 +331,12 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   const auto t0 = std::chrono::steady_clock::now();
   const std::string prefix = pack_dir + "/nano-95b-a7b.";
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
+  if (opt_.prefill_chunk < 16 || opt_.prefill_chunk > 4096 || opt_.prefill_chunk % 8)
+    throw std::runtime_error("Nano: prefill_chunk must be 16..4096, a multiple of 8");
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, kMtpSite + 4);
+  par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * kPartW, kPfSites);
+  for (int r = 0; r < 2; ++r) rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
+  tok_host_ = sycl::malloc_host<int32_t>(D::kMaxM, cl_.ctx);
   for (int r = 0; r < 2; ++r) {
     auto R = std::make_unique<Rank>();
     R->r = r;
@@ -314,7 +384,8 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     mt.mqa = R->load_mqa("mtp.");
     mt.moe = R->load_moe("mtp.");
 
-    const int M = D::kMaxM;
+    const int M = std::max(D::kMaxM, opt_.prefill_chunk);
+    R->rows = M;
     R->S = R->dev<float>(static_cast<size_t>(M) * 3 * D::kD);
     R->emb = R->dev<uint16_t>(M * D::kD);
     R->x_mix = R->dev<uint16_t>(M * D::kD);
@@ -333,17 +404,25 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->part2 = R->dev<float>(M * D::kD);
     R->u = R->dev<float>(M * D::kD);
     R->fin = R->dev<uint16_t>(M * D::kD);
-    R->logits = R->dev<float>(static_cast<size_t>(M) * D::kVocabRank);
+    R->logits = R->dev<float>(static_cast<size_t>(D::kMaxM) * D::kVocabRank);
+    R->cand_ws = R->dev<uint8_t>(lm_candidates_workspace_bytes(D::kMaxM, D::kVocabRank));
+    R->sampled = R->dev<int32_t>(D::kMaxM);
+    R->sflags = R->dev<uint32_t>(D::kMaxM);
+    R->kn_tmp = R->dev<uint16_t>(kMx8TmpElems);
+    R->ftmp = R->dev<float>(static_cast<size_t>(M) * D::kD);
+    R->gemm_ws_n = gemm::workspace_bytes(M, 6144);
+    R->gemm_ws = R->dev<uint8_t>(R->gemm_ws_n);
+    R->gdp_ws = R->dev<uint8_t>(std::max<size_t>(gdp_prefill_workspace_bytes(GdpShape{M, kGdpHeads}), 64));
     R->hin = R->dev<uint16_t>(M * D::kD);
     R->m_in = R->dev<uint16_t>(M * D::kD);
     R->z = R->dev<float>(M * D::kD);
     R->rr = R->dev<float>(M * D::kD);
     R->m_out = R->dev<uint16_t>(M * D::kD);
-    MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
+    MoeMxfp4Shape ms{D::kMaxM, D::kLatent, 2048, D::kExperts, D::kTopk};
     R->moe_ws = static_cast<float*>(static_cast<void*>(R->dev<uint8_t>(moe_mxfp4_workspace_bytes(ms))));
     // gemv_kn scratch: the largest over the shapes used and every M
     const std::pair<int, int> shapes[] = {{D::kD, kRouterN}, {kLatHalf, D::kD}, {kGdpCore, D::kD}, {D::kD, kGdpProj}};
-    for (int m = 1; m <= M; ++m)
+    for (int m = 1; m <= D::kMaxM; ++m)
       for (auto [K, N] : shapes) {
         gemv_kn::Desc d;
         d.M = m, d.K = K, d.N = N;
@@ -366,6 +445,8 @@ Nano::~Nano() {
     R->q->wait();
     for (void* p : R->owned) sycl::free(p, cl_.ctx);
   }
+  for (auto* p : rec_) sycl::free(p, cl_.ctx);
+  sycl::free(tok_host_, cl_.ctx);
 }
 
 void Nano::reset() {
@@ -380,6 +461,29 @@ void Nano::reset() {
     R->q->wait();
   }
   pos_ = 0;
+}
+
+void Nano::allreduce(int r, int site, int M, const float* in, float* out, int n) {
+  if (M <= D::kMaxM) {
+    ar_->run(r, site, in, out, nullptr, n);
+    return;
+  }
+  par_->run(r, pf_calls_[r]++ % kPfSites, in, out, nullptr, n);
+  par_->end_step(r);
+}
+
+void Nano::prefill(const int32_t* tokens, int n) {
+  if (n < 1) return;
+  if (pos_ + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  for (int c = 0; c < n; c += opt_.prefill_chunk) {
+    const int T = std::min(opt_.prefill_chunk, n - c);
+    upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + c, T, {ranks_[0]->q, ranks_[1]->q},
+                      {ranks_[0]->emb, ranks_[1]->emb});
+    for (int b = 0; b < D::kBlocks; ++b) run_block(b, T);
+    for (auto& R : ranks_) R->q->wait();
+    par_->check();
+    pos_ += T;
+  }
 }
 
 void Nano::run_block(int b, int M) {
@@ -411,7 +515,7 @@ void Nano::run_block(int b, int M) {
     }
     if (bk.gdp) R->gemv_kn(k.gdp.wo, M, R->core, kGdpCore, R->part, D::kD);
     else R->mx8(k.mqa.wo, M, R->core, kMqaCore, R->part, D::kD, false, 0.f, nullptr);
-    ar_->run(r, 2 * b, R->part, R->red, nullptr, M * kPartW);
+    allreduce(r, 2 * b, M, R->part, R->red, M * kPartW);
   }
   pr.flush();
   // ---- phase B: mixer write + ffn read, FFN, all-reduce ----
@@ -437,7 +541,7 @@ void Nano::run_block(int b, int M) {
       R->mx8(k.ff1, M, R->x_ffn, D::kD, R->hid, k.ff1.N, true, 16.0f, nullptr);
       R->mx8(k.ff2, M, R->hid, k.ff1.N, R->part2, D::kD, false, 0.f, nullptr);
     }
-    ar_->run(r, 2 * b + 1, R->part2, R->u, nullptr, M * D::kD);
+    allreduce(r, 2 * b + 1, M, R->part2, R->u, M * D::kD);
   }
   pr.flush();
   if (bk.ffn == '.') return;
@@ -462,43 +566,53 @@ void Nano::run_block(int b, int M) {
   pr.flush();
 }
 
-void Nano::head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits) {
+void Nano::head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp_in) {
   for (auto& R : ranks_) {
     GemvBf16 g;
     g.M = M, g.K = D::kD, g.N = D::kVocabRank, g.x = hidden[R->r], g.ldx = D::kD, g.w = R->lm_head;
     g.y = R->logits, g.ldy = D::kVocabRank, g.y_bf16 = false, g.round_bf16 = false;
     gemv_bf16(*R->q, g);
   }
-  ar_->end_step(0);
-  ar_->end_step(1);
-  std::vector<float> host(static_cast<size_t>(M) * D::kVocab);
-  for (auto& R : ranks_)
-    R->q->ext_oneapi_memcpy2d(host.data() + static_cast<size_t>(R->r) * D::kVocabRank, D::kVocab * 4, R->logits,
-                              D::kVocabRank * 4, D::kVocabRank * 4, M);
+  if (logits) {  // checks: the full logits to the host, greedy there
+    ar_->end_step(0);
+    ar_->end_step(1);
+    std::vector<float> host(static_cast<size_t>(M) * D::kVocab);
+    for (auto& R : ranks_)
+      R->q->ext_oneapi_memcpy2d(host.data() + static_cast<size_t>(R->r) * D::kVocabRank, D::kVocab * 4, R->logits,
+                                D::kVocabRank * 4, D::kVocabRank * 4, M);
+    for (auto& R : ranks_) R->q->wait();
+    ar_->check();
+    for (int m = 0; m < M; ++m) {
+      const float* l = host.data() + static_cast<size_t>(m) * D::kVocab;
+      if (out_tokens) out_tokens[m] = static_cast<int32_t>(std::max_element(l, l + D::kVocab) - l);
+    }
+    std::memcpy(logits, host.data(), host.size() * 4);
+    return;
+  }
+  LmSampleParams sp;
+  if (sp_in) sp = *sp_in;
+  else sp.temperature = 0.0f;
+  sp.step = steps_++;
+  for (auto& R : ranks_) {
+    LmCandArgs ca;
+    ca.M = M, ca.N = D::kVocabRank, ca.logits = R->logits, ca.ld = D::kVocabRank, ca.id_base = R->r * D::kVocabRank;
+    ca.record = rec_[R->r], ca.workspace = R->cand_ws;
+    lm_candidates(*R->q, ca, sp);
+    // both records are in host USM once both ranks pass
+    ar_->barrier(R->r, kMtpSite + 3);
+  }
+  for (auto& R : ranks_) {
+    lm_sample(*R->q, M, rec_[0], rec_[1], sp, R->sampled, R->sflags);
+    ar_->end_step(R->r);
+  }
+  ranks_[0]->q->memcpy(tok_host_, ranks_[0]->sampled, M * 4);
   for (auto& R : ranks_) R->q->wait();
   ar_->check();
-  for (int m = 0; m < M; ++m) {
-    const float* l = host.data() + static_cast<size_t>(m) * D::kVocab;
-    if (out_tokens) out_tokens[m] = static_cast<int32_t>(std::max_element(l, l + D::kVocab) - l);
-  }
-  if (logits) std::memcpy(logits, host.data(), host.size() * 4);
+  if (out_tokens) std::memcpy(out_tokens, tok_host_, M * 4);
 }
 
-namespace {
-// Embedding rows from the host file mapping into every rank's buffer.
-void upload_embeddings(const uint16_t* table, const int32_t* tokens, int M, const std::vector<sycl::queue*>& qs,
-                       const std::vector<uint16_t*>& dst) {
-  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
-  for (int m = 0; m < M; ++m) {
-    if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
-    std::memcpy(rows.data() + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
-  }
-  for (size_t i = 0; i < qs.size(); ++i) qs[i]->memcpy(dst[i], rows.data(), rows.size() * 2);
-  for (auto* q : qs) q->wait();  // `rows` is pageable host memory
-}
-}  // namespace
 
-void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits) {
+void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits, const LmSampleParams* sp) {
   if (M < 1 || M > D::kMaxM) throw std::runtime_error("Nano: M must be 1..8");
   if (pos_ + M > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
   upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens, M, {ranks_[0]->q, ranks_[1]->q},
@@ -513,7 +627,7 @@ void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits
   }
   if (probe_) probe_(-1, "final.hidden", M, D::kD, 'b', ranks_[0]->fin, *ranks_[0]->q);
   const uint16_t* hid[2] = {ranks_[0]->fin, ranks_[1]->fin};
-  head(M, hid, out_tokens, logits);
+  head(M, hid, out_tokens, logits, sp);
   pos_ += M;
 }
 
@@ -565,7 +679,7 @@ void Nano::mtp_step(const int32_t* tokens, int M, MtpIn in, int32_t* drafts, con
   pr(0, "hidden_out", D::kD, 'b', ranks_[0]->m_out);
   pr.flush();
   const uint16_t* hid[2] = {ranks_[0]->m_out, ranks_[1]->m_out};
-  head(M, hid, drafts, logits);
+  head(M, hid, drafts, logits, nullptr);
 }
 
 }  // namespace b70::model

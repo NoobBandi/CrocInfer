@@ -80,4 +80,11 @@ struct NanoNorm {
 };
 sycl::event nano_rmsnorm(sycl::queue& q, const NanoNorm& d);
 
+// Prefill elementwise helpers (n % 8 == 0, 16-byte aligned):
+//   nano_relu2_bf16: x = bf16(relu(bf16(16 * tanh(x / 16)))^2) in place on bf16 values (the clamped
+//                    ReLU^2 of a bf16 projection output; gemv_mx8's epilogue rounding points)
+//   nano_add_f32   : out = a + b
+sycl::event nano_relu2_bf16(sycl::queue& q, size_t n, uint16_t* x, float clamp = 16.0f);
+sycl::event nano_add_f32(sycl::queue& q, size_t n, const float* a, const float* b, float* out);
+
 }  // namespace b70

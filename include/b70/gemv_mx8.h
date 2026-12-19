@@ -44,4 +44,9 @@ bool gemv_mx8_supported(const GemvMx8& d, const GemvMx8Config& c);
 sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d, const GemvMx8Config& c);
 inline sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d) { return gemv_mx8(q, d, gemv_mx8_choose(d)); }
 
+// Prefill helper: W [N][K] e4m3 + S [N][K/32] E8M0 -> out [K][ldo] bf16 = W^T (the gemm KN layout),
+// columns n of the output. Exact: e4m3 times a power of two always fits bf16 (3 of its 7 mantissa
+// bits; the exponent range is fp32's). N % 64 == 0, K % 64 == 0, ldo % 8 == 0, 16-byte aligned rows.
+sycl::event mx8_to_kn_bf16(sycl::queue& q, const uint8_t* w, const uint8_t* s, int N, int K, uint16_t* out, int ldo);
+
 }  // namespace b70

@@ -220,7 +220,41 @@ struct NanoNormKernel {
   }
 };
 
+struct NanoRelu2Kernel {
+  B70_GLOBAL uint16_t* x;
+  float clamp;
+  void operator()(sycl::id<1> i) const {
+    B70_GLOBAL uint16_t* p = x + i[0] * 8;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float a = bf16_to_float(p[e]);
+      const float c = sycl::fmax(rbf(clamp * sycl::tanh(a / clamp)), 0.f);
+      p[e] = float_to_bf16(c * c);
+    }
+  }
+};
+struct NanoAddKernel {
+  const B70_GLOBAL float* a;
+  const B70_GLOBAL float* b;
+  B70_GLOBAL float* out;
+  void operator()(sycl::id<1> i) const {
+    const size_t k = i[0] * 4;
+    const sycl::float4 x = B70_CG4(a + k), y = B70_CG4(b + k);
+    B70_G4(out + k) = x + y;
+  }
+};
+
 }  // namespace
+
+sycl::event nano_relu2_bf16(sycl::queue& q, size_t n, uint16_t* x, float clamp) {
+  if (n % 8) throw std::invalid_argument("nano_relu2_bf16: n % 8");
+  return q.parallel_for(sycl::range<1>(n / 8), NanoRelu2Kernel{G(x), clamp});
+}
+
+sycl::event nano_add_f32(sycl::queue& q, size_t n, const float* a, const float* b, float* out) {
+  if (n % 4) throw std::invalid_argument("nano_add_f32: n % 4");
+  return q.parallel_for(sycl::range<1>(n / 4), NanoAddKernel{G(a), G(b), G(out)});
+}
 
 sycl::event nano_residual(sycl::queue& q, const NanoResidual& d) {
   if (d.M < 1 || d.nreads < 0 || d.nreads > 2 || (d.u && (!d.write_logit || !d.retain_logit)))

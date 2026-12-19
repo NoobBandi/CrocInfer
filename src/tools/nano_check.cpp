@@ -2,7 +2,7 @@
 // Block-by-block check of the Nano forward against the reference dumps (ref/nano).
 //
 //   b70-nano-check --packs DIR --dump ref/dumps/nano/en [--rows 8] [--core-from-dump] [--mtp]
-//                  [--full [--gen N]]
+//                  [--full [--prefill] [--gen N]]
 //
 // --core-from-dump: every mixer's core output (the wo input: GDP gdp.norm_out, MQA attn.out, this
 // rank's columns) comes from the dump's prefill rows, so the residual, wo, router, experts, dense /
@@ -14,7 +14,8 @@
 // --full: the whole prompt through the engine's own mixers in steps of --rows rows (every probe
 // against its prompt row), then N generated tokens teacher-forced one per step: greedy agreement
 // and the logits at the reference's top-20 ids (greedy_top20_*). With --core-from-dump only the MQA
-// cores come from the dump (GDP runs in the engine) and the decode phase is skipped.
+// cores come from the dump (GDP runs in the engine) and the decode phase is skipped. --prefill: the
+// prompt but its last token through prefill() (GEMM path), then step() on the last token.
 
 #include <algorithm>
 #include <cmath>
@@ -61,7 +62,7 @@ std::vector<float> dump_rows(const std::string& path, int64_t row0, int n, int64
 int main(int argc, char** argv) {
   std::string packs, dump;
   int rows = 8;
-  bool core_dump = false, mtp = false, full = false;
+  bool core_dump = false, mtp = false, full = false, use_prefill = false;
   int gen = 32;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -71,9 +72,10 @@ int main(int argc, char** argv) {
     else if (a == "--core-from-dump") core_dump = true;
     else if (a == "--mtp") mtp = true;
     else if (a == "--full") full = true;
+    else if (a == "--prefill") use_prefill = true;
     else if (a == "--gen" && i + 1 < argc) gen = std::atoi(argv[++i]);
     else {
-      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--gen N]]\n");
+      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--prefill] [--gen N]]\n");
       return 2;
     }
   }
@@ -194,15 +196,38 @@ int main(int argc, char** argv) {
         }
       };
       std::vector<int32_t> next(rows);
-      for (int c = 0; c < prompt; c += rows) {
+      auto mqa_cores = [&](int c, int n) {  // MQA cores of prompt rows [c, c + n) from the dump
+        if (!core_dump) return;
+        cores.clear();
+        for (int b = 0; b < NanoDims::kBlocks; ++b)
+          if (!nano.blocks()[b].gdp) load_core(b, pf + fname(b, "attn.out") + ".npy", c, n, 4096);
+      };
+      if (use_prefill) {
+        std::vector<int32_t> tok(seq.begin(), seq.begin() + prompt - 1);
+        probe_row0 = 0;
+        mqa_cores(0, prompt - 1);
+        nano.prefill(tok.data(), prompt - 1);
+        probe_row0 = prompt - 1;
+        mqa_cores(prompt - 1, 1);
+        const int32_t last = static_cast<int32_t>(seq[prompt - 1]);
+        nano.step(&last, 1, next.data(), logits.data());
+        score(logits.data(), 0, next[0]);
+        // the same through the device sampler (greedy, no host logits)
+        const int32_t host_tok = next[0];
+        probing = false;
+        nano.reset();
+        mqa_cores(0, prompt - 1);
+        nano.prefill(tok.data(), prompt - 1);
+        mqa_cores(prompt - 1, 1);
+        nano.step(&last, 1, next.data());
+        std::printf("device greedy sampler: %d, host argmax %d%s\n", next[0], host_tok, next[0] == host_tok ? " (same)" : " (DIFFERENT)");
+        probing = true;
+      }
+      for (int c = 0; c < prompt && !use_prefill; c += rows) {
         const int n = std::min(rows, prompt - c);
         std::vector<int32_t> tok(seq.begin() + c, seq.begin() + c + n);
         probe_row0 = c;
-        if (core_dump) {  // MQA cores of these prompt rows from the dump; GDP runs in the engine
-          cores.clear();
-          for (int b = 0; b < NanoDims::kBlocks; ++b)
-            if (!nano.blocks()[b].gdp) load_core(b, pf + fname(b, "attn.out") + ".npy", c, n, 4096);
-        }
+        mqa_cores(c, n);  // GDP runs in the engine
         nano.step(tok.data(), n, next.data(), logits.data());
         if (c + n == prompt) score(logits.data() + static_cast<size_t>(n - 1) * NanoDims::kVocab, 0, next[n - 1]);
       }

@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "b70/lm_sample.h"
 #include "runtime/cluster.h"
 
 namespace b70::model {
@@ -51,6 +52,7 @@ struct NanoDims {
 
 struct NanoOptions {
   int capacity = 8192;
+  int prefill_chunk = 1024;  // rows per prefill pass (activation buffers scale with it)
 };
 
 // Probe: rank 0's tensor `name` (the reference dump names: mixer_in, shortcut_in, mixer_out,
@@ -75,9 +77,15 @@ class Nano {
   int position() const { return pos_; }
 
   // Runs tokens[0..M) at positions position() .. position()+M-1 and advances position(). Writes the
-  // greedy next token of every row to out_tokens (may be null) and, when logits is non-null, the
-  // fp32 logits [M][262144].
-  void step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits = nullptr);
+  // next token of every row to out_tokens (may be null): sampled on the device with sp (null:
+  // greedy), or, when logits is non-null, the host argmax of the fp32 logits [M][262144] it receives.
+  void step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits = nullptr,
+            const LmSampleParams* sp = nullptr);
+
+  // Runs tokens[0..n) at positions position() .. through every block in chunks of
+  // NanoOptions::prefill_chunk rows (GEMMs, the chunked GDP kernel), leaving the states and caches as
+  // step() would, and advances position(). No logits: step() the next token for its distribution.
+  void prefill(const int32_t* tokens, int n);
 
   // One MTP application to M rows: tokens[m] with the hidden of the same row from `in`:
   //   Target: the last step()'s final hidden (row m of that step), Draft: the last mtp_step()'s
@@ -100,16 +108,22 @@ class Nano {
  private:
   struct Rank;
   void run_block(int b, int M);
-  void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits);
+  void allreduce(int r, int site, int M, const float* in, float* out, int n);
+  void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
   rt::Cluster& cl_;
   NanoOptions opt_;
   std::vector<Block> blocks_;
   std::unique_ptr<rt::Weights> host_;
   std::vector<std::unique_ptr<Rank>> ranks_;
-  std::unique_ptr<rt::AllReduce> ar_;
+  std::unique_ptr<rt::AllReduce> ar_;   // decode: one site per call of a step
+  std::unique_ptr<rt::AllReduce> par_;  // prefill: a ring of sites
+  uint64_t pf_calls_[2] = {};
   NanoProbe probe_;
   NanoCore core_;
   int pos_ = 0;
+  uint64_t steps_ = 0;               // sampler step counter
+  uint32_t* rec_[2] = {};            // host USM candidate records [8][kLmRecordWords] per rank
+  int32_t* tok_host_ = nullptr;      // host USM [8] sampled tokens
   double load_s_ = 0;
 };
 

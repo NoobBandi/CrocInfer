@@ -97,6 +97,26 @@ int main(int argc, char** argv) {
       std::printf("%-10s %5d x %5d M=%d: rel %.2e, %6.1f us, %4.0f GB/s\n", sh.name, N, K, M, rel, us, bytes / us / 1e3);
       ok = ok && rel < 1e-5;
     }
+    {  // prefill helper: dequant-transpose to bf16 KN, bit-exact vs the CPU decode
+      auto* kn = sycl::malloc_device<uint16_t>(static_cast<size_t>(N) * K, q);
+      b70::mx8_to_kn_bf16(q, dw, ds, N, K, kn, N).wait();
+      std::vector<uint16_t> h(static_cast<size_t>(N) * K);
+      q.memcpy(h.data(), kn, h.size() * 2).wait();
+      size_t bad = 0;
+      for (int k = 0; k < K; ++k)
+        for (int n = 0; n < N; ++n) {
+          const float want = e4m3(w[static_cast<size_t>(n) * K + k]) * std::ldexp(1.0f, s[static_cast<size_t>(n) * (K / 32) + k / 32] - 127);
+          bad += fbf16(want) != h[static_cast<size_t>(k) * N + n];
+        }
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i) b70::mx8_to_kn_bf16(q, dw, ds, N, K, kn, N);
+      q.wait();
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
+      std::printf("%-10s dequant to KN bf16: %zu mismatches, %.1f us (%.0f GB/s moved)\n", sh.name, bad, us,
+                  static_cast<double>(N) * K * 3.03 / us / 1e3);
+      ok = ok && bad == 0;
+      sycl::free(kn, q);
+    }
     sycl::free(dw, q), sycl::free(ds, q), sycl::free(dx, q), sycl::free(dy, q);
   }
   std::printf("%s\n", ok ? "OK" : "FAIL");
