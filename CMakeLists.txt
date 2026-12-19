@@ -145,7 +145,7 @@ target_link_libraries(test_vision b70_vision)
 add_executable(b70-nano-check src/tools/nano_check.cpp)
 target_include_directories(b70-nano-check PRIVATE tests)
 target_link_libraries(b70-nano-check b70_model)
-add_executable(b70-run src/tools/run.cpp)
+add_executable(b70-run src/tools/run.cpp src/tools/run_nano.cpp)
 target_include_directories(b70-run PRIVATE tests)
 target_link_libraries(b70-run b70_model b70_tokenizer)
 add_library(b70_server STATIC src/server/http.cpp src/server/text_stream.cpp src/server/tool_parser.cpp

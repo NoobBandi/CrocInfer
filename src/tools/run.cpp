@@ -7,6 +7,11 @@
 //        3. free-running greedy decode: first step where the engine's text leaves the oracle's
 //   b70-run --packs DIR --model MODELDIR --prompt "text" [--max-new N] [--temp T]
 //        chat-formatted generation with timing
+//   b70-run --packs DIR --model MODELDIR --bench-prompts bench/prompts/qwen4 [--max-new 300] [--spec 0,7]
+//        the prompt files timed like --spec-bench, one result line per prompt and drafts value
+//        (0: plain decoding, else the most drafts per cycle); with --prefill-bench SIZES that runs too
+// NemoChonk Nano (a --model with params.json + tekken.json and no config.json, or Nano packs without
+// --model) has its own options: see run_nano.cpp.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,6 +28,7 @@
 #include "oracle_io.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/tokenizer.h"
+#include "tools/run_nano.h"
 
 using namespace b70;
 using D = model::Qwen4Dims;
@@ -676,6 +682,80 @@ int run_spec_bench(model::Qwen4& eng, const std::string& model_dir, int n, const
   return 0;
 }
 
+// --bench-prompts DIR: the prompts in DIR/{en,zh,code}.txt (user messages, reasoning off), timed as
+// --spec-bench times them: 8-row steps over the prompt, n greedy tokens (EOS ignored), two rounds per
+// drafts value with the second timed. drafts 0: plain steps; else MTP speculation with max_draft =
+// drafts (the adaptive draft count of sc otherwise). One result line per prompt and drafts value.
+int run_prompts_bench(model::Qwen4& eng, const std::string& model_dir, const std::string& dir, int n,
+                      const std::vector<int>& drafts, model::Qwen4::SpecConfig sc) {
+  auto tk = tok::Tokenizer::from_dir(model_dir);
+  LmSampleParams greedy;
+  greedy.temperature = 0;
+  std::vector<std::pair<std::string, std::vector<int32_t>>> prompts;
+  for (auto& [name, text] : tools::bench_prompts(dir)) {
+    tok::ChatMessage msg;
+    msg.role = "user";
+    msg.content = {text};
+    tok::ChatOptions opt;
+    opt.reasoning_effort = "off";
+    prompts.emplace_back(name, tok::render_chat_tokens(tk, {msg}, opt));
+  }
+  std::printf("prompt bench: %d greedy tokens per prompt, EOS ignored, reasoning off; second of two rounds\n", n);
+  std::map<std::string, std::vector<int32_t>> plain;
+  for (int d : drafts) {
+    const bool spec = d > 0;
+    sc.max_draft = d;
+    for (int round = 0; round < 2; ++round) {
+      for (const auto& [name, ids] : prompts) {
+        eng.set_mtp(spec);
+        eng.reset();
+        int32_t out[8];
+        const auto tp = std::chrono::steady_clock::now();
+        for (size_t r0 = 0; r0 < ids.size(); r0 += 8)
+          eng.step(ids.data() + r0, static_cast<int>(std::min<size_t>(8, ids.size() - r0)), greedy, out);
+        const double pre_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        const int32_t first = out[(ids.size() - 1) % 8];
+        std::vector<int32_t> gen{first};
+        model::Qwen4::SpecStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (spec) {
+          st = eng.spec_generate(first, n - 1, sc, gen, &greedy);
+        } else {
+          int32_t t = first;
+          for (int i = 1; i < n; ++i) {
+            eng.step(&t, 1, greedy, out);
+            t = out[0];
+            gen.push_back(t);
+          }
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (round == 0) continue;
+        tools::BenchResult r;
+        r.prompt = name;
+        r.drafts = d;
+        r.prompt_tokens = static_cast<int>(ids.size());
+        r.prefill_s = pre_s;
+        r.decode_tokens = n - 1;
+        r.decode_s = s;
+        r.cycles = st.cycles, r.drafted = st.drafted, r.accepted = st.accepted;
+        if (!spec) {
+          plain[name] = gen;
+        } else if (auto it = plain.find(name); it != plain.end()) {
+          const size_t m = std::min(it->second.size(), gen.size());
+          size_t eq = 0;
+          while (eq < m && it->second[eq] == gen[eq]) ++eq;
+          r.plain_match = static_cast<int>(eq), r.compared = static_cast<int>(m);
+        }
+        std::vector<int32_t> head(gen.begin(), gen.begin() + std::min<size_t>(gen.size(), 40));
+        std::printf("=== %s, %s: %s\n", name.c_str(), spec ? ("max " + std::to_string(d) + " drafts").c_str() : "plain decoding",
+                    tk.decode(head).c_str());
+        tools::print_result(r);
+      }
+    }
+  }
+  return 0;
+}
+
 int run_prompt(model::Qwen4& eng, const std::string& model_dir, const std::string& prompt, int max_new, float temp) {
   auto tk = tok::Tokenizer::from_dir(model_dir);
   tok::ChatMessage msg;
@@ -796,10 +876,12 @@ int run_image_check(model::Qwen4& eng, const std::string& dir, const std::string
 int main(int argc, char** argv) {
   const std::string packs = arg(argc, argv, "--packs");
   if (packs.empty()) {
-    std::fprintf(stderr, "usage: b70-run --packs DIR (--oracle DUMPDIR/<prompt> | --model DIR --prompt TEXT)\n");
+    std::fprintf(stderr, "usage: b70-run --packs DIR (--oracle DUMPDIR/<prompt> | --model DIR --prompt TEXT)\n"
+                         "       (Qwen4-35B-A3B, or NemoChonk Nano when --model / --packs hold it: see src/tools/run_nano.cpp)\n");
     return 2;
   }
   try {
+    if (tools::is_nano(packs, arg(argc, argv, "--model"))) return tools::run_nano(argc, argv);
     const int prof_n = std::stoi(arg(argc, argv, "--profile", "0"));
     const bool pf_prof = arg(argc, argv, "--prefill-profile", "0") != "0";
     rt::Cluster cl(2, prof_n > 0 || pf_prof);
@@ -820,11 +902,26 @@ int main(int argc, char** argv) {
     if (!img_dir.empty()) return run_image_check(eng, img_dir, arg(argc, argv, "--model"));
     const int pf_n = std::stoi(arg(argc, argv, "--prefill-check", "0"));
     if (pf_n > 0)
-      return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "docs/ROADMAP.md"),
+      return run_prefill_check(eng, arg(argc, argv, "--model"), pf_n, arg(argc, argv, "--text-file", "bench/prompts/prefill.txt"),
                                std::stoi(arg(argc, argv, "--gen", "64")), pf_prof);
     const std::string pf_sizes = arg(argc, argv, "--prefill-bench", "");
+    const std::string bench_dir = arg(argc, argv, "--bench-prompts");
+    if (!bench_dir.empty()) {
+      model::Qwen4::SpecConfig sc;
+      sc.first_prob = std::stof(arg(argc, argv, "--first-prob", std::to_string(sc.first_prob)));
+      sc.min_cum = std::stof(arg(argc, argv, "--min-cum", std::to_string(sc.min_cum)));
+      sc.run_cum = std::stof(arg(argc, argv, "--run-cum", std::to_string(sc.run_cum)));
+      const auto drafts = tools::parse_int_list(arg(argc, argv, "--spec", std::to_string(sc.max_draft)));
+      for (int d : drafts)
+        if (d < 0 || d > 7) throw std::runtime_error("--spec takes 0..7 drafts per cycle");
+      int rc = run_prompts_bench(eng, arg(argc, argv, "--model"), bench_dir, std::stoi(arg(argc, argv, "--max-new", "300")),
+                                 drafts, sc);
+      if (!pf_sizes.empty())
+        rc |= run_prefill_bench(eng, arg(argc, argv, "--model"), pf_sizes, arg(argc, argv, "--text-file", "bench/prompts/prefill.txt"));
+      return rc;
+    }
     if (!pf_sizes.empty())
-      return run_prefill_bench(eng, arg(argc, argv, "--model"), pf_sizes, arg(argc, argv, "--text-file", "docs/ROADMAP.md"));
+      return run_prefill_bench(eng, arg(argc, argv, "--model"), pf_sizes, arg(argc, argv, "--text-file", "bench/prompts/prefill.txt"));
     const int dec_n = std::stoi(arg(argc, argv, "--decode-bench", "0"));
     if (dec_n > 0) return run_decode_bench(eng, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));
     const int spec_n = std::stoi(arg(argc, argv, "--spec-bench", "0"));
