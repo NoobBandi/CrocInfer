@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# FP8BlockExperts.forward and the indexer score loop are adapted from Hugging Face Transformers'
+# modeling_qwen4_exp.py (Apache-2.0, Copyright 2026 The Qwen Team and The HuggingFace Inc. team);
+# see NOTICE.
 """Numerical oracle for Qwen4-35B-A3B-FP8: runs the Hugging Face reference
 (transformers.models.qwen4_exp) on the CPU in bf16 and dumps activations.
 

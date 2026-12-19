@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# The functions marked "official" are copied from vLLM (Apache-2.0, Copyright contributors to the vLLM project),
+# including Mistral AI's vLLM implementation of the model; see NOTICE.
 """Unit cross-checks of nano_ref.py against the plain-torch code paths of Mistral's vLLM
 implementation, on real checkpoint weights. The official functions are copied verbatim
 below (marked "official"), with only imports and device handling removed, because that

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Re-implements Hugging Face Transformers' Qwen2-VL image preprocessing (Apache-2.0,
+// Copyright The HuggingFace Inc. team); see NOTICE.
 // Host-side image preprocessing for the Qwen4 vision tower: encoded image bytes in, the tower's input
 // (bf16 patch rows + grid_thw) out. It reproduces what the checkpoint's reference pipeline does:
 //

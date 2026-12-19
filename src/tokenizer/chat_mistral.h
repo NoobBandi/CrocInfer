@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Re-implements request checks and rendering of vLLM (Apache-2.0, Copyright contributors to the vLLM project)
+// and mistral-common (Apache-2.0, Copyright Mistral AI), including their error messages; see NOTICE.
 // Mistral chat rendering for tekken v15 checkpoints (Mistral 5 Nano / NemoChonk-Nano), token for token
 // what vLLM's mistral tokenizer mode produces from an OpenAI chat request: vLLM's request checks
 // (vllm/tokenizers/mistral.py: tool call ids cut to their last 9 characters, reasoning_effort and

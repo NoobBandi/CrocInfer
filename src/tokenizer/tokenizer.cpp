@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Tokenizer::bpe's short-piece merge is translated from tiktoken's byte_pair_merge
+// (MIT, Copyright (c) 2022 OpenAI, Shantanu Jain; third_party/licenses/tiktoken-MIT.txt).
 #include "tokenizer/tokenizer.h"
 
 #include <algorithm>

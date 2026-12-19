@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Re-implements request checks and rendering of vLLM (Apache-2.0, Copyright contributors to the vLLM project)
+// and mistral-common (Apache-2.0, Copyright Mistral AI), including their error messages; see NOTICE.
 #include "tokenizer/chat_mistral.h"
 
 #include <algorithm>

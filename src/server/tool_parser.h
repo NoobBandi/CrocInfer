@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Translated from the Qwen4 checkpoint's qwen4_detector.py (Apache-2.0, Copyright 2026 Alibaba Cloud);
+// see NOTICE.
 // Qwen4 XML tool calls in generated content (port of the checkpoint's qwen4_detector.py):
 //
 //   <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n...</function>\n</tool_call>
