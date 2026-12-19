@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Start intel/llm-scaler-vllm with a model on both B70s (TP=2) for a decode baseline.
 #   serve_scaler.sh <model dir> <served name> [extra vllm serve args...]
 # Uses its own compile cache and container name so it never touches the production launcher's state.

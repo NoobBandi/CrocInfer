@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # scripts/run.sh <cmd...>: run a command inside the pinned SYCL build image with this repo at /src.
 # CARDS selects the visible GPUs as Level Zero indices (default "1"; "0,1" for both cards).
 # B70_DOCKER_ARGS adds docker options, e.g. "-v $HOME/ai/models:/models:ro".
