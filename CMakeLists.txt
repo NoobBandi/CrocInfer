@@ -67,7 +67,7 @@ target_link_libraries(b70-pack b70_io)
 target_compile_options(b70-pack PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
 
 add_library(b70_tokenizer STATIC src/tokenizer/pretokenize.cpp src/tokenizer/tokenizer.cpp
-            src/tokenizer/chat_template.cpp)
+            src/tokenizer/chat_template.cpp src/tokenizer/chat_mistral.cpp)
 target_link_libraries(b70_tokenizer PUBLIC b70_io)
 
 # Image preprocessing for the vision tower (decode, smart_resize, antialiased bicubic, patchify): CPU only.

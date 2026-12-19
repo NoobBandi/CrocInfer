@@ -4,6 +4,8 @@
 //   b70-tokenize MODEL_DIR encode IN.jsonl   lines {"text": str, "allow_special": bool} -> [ids...]
 //   b70-tokenize MODEL_DIR decode IN.jsonl   lines {"ids": [...]} -> {"text": decode, "stream": streamed decode}
 //   b70-tokenize MODEL_DIR chat IN.jsonl     lines {"messages": [...], "options": {...}} -> {"text": str, "ids": [...]}
+//                                            (tekken.json dirs: the Mistral renderer; "options" holds the
+//                                            request fields, "image_sizes" maps an image URL to [w, h])
 //   b70-tokenize MODEL_DIR text "some text"  prints the ids (allow_special = true)
 //
 // Output goes to stdout, one JSON line per input line; a line that fails yields {"error": "..."}.
@@ -11,9 +13,11 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 
 #include "io/json.h"
+#include "tokenizer/chat_mistral.h"
 #include "tokenizer/chat_template.h"
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer.h"
@@ -58,6 +62,9 @@ int main(int argc, char** argv) {
       std::printf("%s\n", ids_json(t.encode(argv[3], true)).c_str());
       return 0;
     }
+    std::unique_ptr<tok::MistralChat> mistral;
+    if (mode == "chat" && t.format() == tok::Tokenizer::Format::Tekken)
+      mistral = std::make_unique<tok::MistralChat>(tok::MistralChat::from_dir(t, argv[1]));
     std::ifstream in(argv[3]);
     if (!in) throw std::runtime_error(std::string("cannot open ") + argv[3]);
     std::string line, out;
@@ -85,6 +92,19 @@ int main(int argc, char** argv) {
           for (int32_t id : ids) streamed += sd.push(id);
           streamed += sd.finish();
           out = "{\"text\":" + json::quote(t.decode(ids)) + ",\"stream\":" + json::quote(streamed) + "}";
+        } else if (mode == "chat" && mistral) {
+          const json::Value* o = v.find("options");
+          const tok::MistralChatOptions opt = o ? tok::mistral_options_from_request(*o) : tok::MistralChatOptions{};
+          const tok::MistralPrompt p = mistral->render(v.at("messages"), opt);
+          std::vector<std::pair<int, int>> sizes;
+          const json::Value* is = v.find("image_sizes");
+          for (const auto& url : p.image_urls) {
+            const json::Value* s = is ? is->find(url) : nullptr;
+            if (!s) throw std::runtime_error("no size for image " + url.substr(0, 64));
+            sizes.emplace_back(static_cast<int>((*s)[0].as_int()), static_cast<int>((*s)[1].as_int()));
+          }
+          const auto ids = mistral->tokens(p, sizes);
+          out = "{\"text\":" + json::quote(t.decode(ids)) + ",\"ids\":" + ids_json(ids) + "}";
         } else if (mode == "chat") {
           std::vector<std::string> images;
           auto msgs = tok::messages_from_json(v.at("messages"), &images);
