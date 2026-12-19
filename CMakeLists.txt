@@ -15,7 +15,8 @@ target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
             src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
-            src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp src/kernels/nano_glue.cpp)
+            src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp src/kernels/nano_glue.cpp src/kernels/gdp.cpp
+            src/kernels/gdp_prefill.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -34,6 +35,9 @@ target_link_libraries(test_moe_decode b70_kernels)
 
 add_executable(test_gdn tests/test_gdn.cpp)
 target_link_libraries(test_gdn b70_kernels)
+add_executable(test_gdp tests/test_gdp.cpp)
+target_include_directories(test_gdp PRIVATE tests)
+target_link_libraries(test_gdp b70_kernels)
 add_executable(test_moe_glue tests/test_moe_glue.cpp)
 target_link_libraries(test_moe_glue b70_kernels)
 add_executable(test_lm_sample tests/test_lm_sample.cpp)
