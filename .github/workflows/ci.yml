@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# CI on hosted runners, which have no Intel GPU and no room for the oneAPI build image: the targets that
+# need no SYCL (B70_CPU_ONLY: tokenizer, parsers, pack I/O, image preprocessing) and their tests, plus the
+# repository checks. The kernel tests (ctest -L '^gpu$' / gpu2) run on a B70 machine: scripts/test.sh.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: CPU-only build and tests (${{ matrix.cxx }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Configure
+        run: cmake -S . -B build-cpu -G Ninja -DB70_CPU_ONLY=ON -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+      - name: Build
+        run: cmake --build build-cpu
+      - name: Test
+        run: ctest --test-dir build-cpu -L cpu --output-on-failure
+
+  repo:
+    name: Repository checks (SPDX headers, no weights or dumps)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/check_repo.sh

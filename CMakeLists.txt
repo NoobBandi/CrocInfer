@@ -170,6 +170,14 @@ add_executable(probe_graph2 tests/probe_graph2.cpp)
 target_include_directories(probe_graph2 PRIVATE src)
 target_link_libraries(probe_graph2 b70_rt)
 
+# ---- tests (CTest labels cpu / gpu / gpu2 / slow / needs-ref) and the B70_CPU_ONLY build ----------------
+include(cmake/tests.cmake)
+# Ninja: the icpx -fsycl link reports its temporary device objects (/tmp/icpx-*) as link inputs, so the
+# linker's dependency file would make every SYCL executable relink on every build.
+set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
+
 # ---- install: the user-facing tools and the shared library they load ----------------------------------
-install(TARGETS b70-serve b70-pack b70-run b70-tokenize b70-nano-check RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(TARGETS b70_vision_attn LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+if(NOT B70_CPU_ONLY)  # the CPU-only build has no SYCL targets
+  install(TARGETS b70-serve b70-pack b70-run b70-tokenize b70-nano-check RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(TARGETS b70_vision_attn LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
