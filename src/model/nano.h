@@ -15,8 +15,13 @@
 //   all-reduce, write the FFN output, fused with the next block's reads
 // readout + norm -> lm_head (vocabulary half per rank).
 //
-// This first version is eager (no SYCL graphs) and decode only. Mixers run through set_mixer():
-// until the GDP and sparse MQA kernels are wired in, a check can supply the mixer output.
+// MTP head (mtp_step): z = [RMSNorm(embed(x)) | RMSNorm(h)] @ mtp_linear (K halves: rank 0 the
+// embedding half, rank 1 the hidden half), sparse MQA + latent MoE as in a block but on plain
+// residuals, draft = argmax(lm_head(RMSNorm(m + r))). Sites after the trunk's; its own step.
+//
+// This first version is eager (no SYCL graphs) and decode only. Mixer cores run through set_core():
+// until the GDP and sparse MQA kernels are wired in, a check can supply the core output (the wo
+// input); the engine applies wo.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -41,22 +46,25 @@ struct NanoDims {
   static constexpr int kExperts = 512;
   static constexpr int kTopk = 10;
   static constexpr int32_t kEos = 2;
+  static constexpr int kMtpBlock = 40;
 };
 
 struct NanoOptions {
   int capacity = 8192;
 };
 
-// Probe: rank 0's tensor `name` (the reference dump names: mixer_in, shortcut_in, streams_mid,
-// ffn_in, ffn_out, streams_out, router.topk_ids, router.topk_weights, moe.latent_in,
-// moe.routed_latent, final.hidden) of block `block` (-1 for final.*), M rows of `width` elements
-// (fp32, bf16 or int32 as `dtype` says: 'f', 'b', 'i'), device pointer on q.
+// Probe: rank 0's tensor `name` (the reference dump names: mixer_in, shortcut_in, mixer_out,
+// streams_mid, ffn_in, ffn_out, streams_out, router.topk_ids, router.topk_weights, moe.latent_in,
+// moe.routed_latent, final.hidden; MTP: x, hidden_out, router.*, moe.*) of block `block` (-1 for
+// final.*, kMtpBlock for the MTP head), M rows of `width` elements (fp32, bf16 or int32 as `dtype`
+// says: 'f', 'b', 'i'), device pointer on q.
 using NanoProbe = std::function<void(int block, const char* name, int M, int width, char dtype, const void* dev,
                                      sycl::queue& q)>;
-// Mixer override: write rank r's mixer partial [M][3072] fp32 (summed over the ranks by the
-// all-reduce) for block `block`, from the mixer input x [M][3072] bf16, on q. Return false to run
-// the engine's own mixer.
-using NanoMixer = std::function<bool(int block, int r, int M, const uint16_t* x, float* part, sycl::queue& q)>;
+// Core override: write rank r's mixer core output for block `block` (kMtpBlock: the MTP attention),
+// the wo input of this rank: GDP [M][768] (gated-norm output of its 12 heads), MQA [M][2048] (its 8
+// query heads), bf16, from the mixer input x [M][3072] bf16, on q. Return false to run the engine's
+// own kernels.
+using NanoCore = std::function<bool(int block, int r, int M, const uint16_t* x, uint16_t* core, sycl::queue& q)>;
 
 class Nano {
  public:
@@ -71,8 +79,16 @@ class Nano {
   // fp32 logits [M][262144].
   void step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits = nullptr);
 
+  // One MTP application to M rows: tokens[m] with the hidden of the same row from `in`:
+  //   Target: the last step()'s final hidden (row m of that step), Draft: the last mtp_step()'s
+  //   output hidden, Host: host_hidden [M][3072] bf16 (checks).
+  // Writes the draft (argmax) of every row and, when logits is non-null, the fp32 logits.
+  enum class MtpIn { Target, Draft, Host };
+  void mtp_step(const int32_t* tokens, int M, MtpIn in, int32_t* drafts, const uint16_t* host_hidden = nullptr,
+                float* logits = nullptr);
+
   void set_probe(NanoProbe p) { probe_ = std::move(p); }
-  void set_mixer(NanoMixer m) { mixer_ = std::move(m); }
+  void set_core(NanoCore c) { core_ = std::move(c); }
 
   struct Block {
     bool gdp = true;
@@ -84,6 +100,7 @@ class Nano {
  private:
   struct Rank;
   void run_block(int b, int M);
+  void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits);
   rt::Cluster& cl_;
   NanoOptions opt_;
   std::vector<Block> blocks_;
@@ -91,7 +108,7 @@ class Nano {
   std::vector<std::unique_ptr<Rank>> ranks_;
   std::unique_ptr<rt::AllReduce> ar_;
   NanoProbe probe_;
-  NanoMixer mixer_;
+  NanoCore core_;
   int pos_ = 0;
   double load_s_ = 0;
 };

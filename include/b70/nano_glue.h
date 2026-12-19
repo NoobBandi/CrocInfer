@@ -16,7 +16,8 @@
 //   w = s / sum_topk(s) * scale; lat = bf16(latent)
 //
 // RMSNorm: out = bf16(RMSNorm_w(x)) of fp32 or bf16 rows, plain weight, optionally storing only the
-// column slice [col0, col0 + ncols) (a rank's K half of a row-split projection's input).
+// column slice [col0, col0 + ncols) (a rank's K half of a row-split projection's input). With a bias:
+// LayerNorm, out = bf16((x - mean) * rsqrt(var + eps) * w + bias) (the indexer's q_input_norm).
 //
 // Core-layer contract: raw device pointers, shapes and a sycl::queue; no allocation inside.
 #pragma once
@@ -68,8 +69,11 @@ struct NanoNorm {
   int M = 1, n = kNanoD;                   // n % 4 == 0, n <= 8192
   const float* xf = nullptr;               // [M][ldx] fp32, or
   const uint16_t* xb = nullptr;            // [M][ldx] bf16
+  const float* xf2 = nullptr;              // optional fp32 [M][ldx] added to xf (x = xf + xf2)
+  float* sum_out = nullptr;                // optional fp32 [M][ldx]: x (the sum) stored
   int ldx = 0;
   const uint16_t* w = nullptr;             // [n] bf16
+  const uint16_t* bias = nullptr;          // [n] bf16: LayerNorm instead of RMSNorm
   uint16_t* out = nullptr;                 // [M][ldo] bf16: columns col0 .. col0 + ncols of the normed row
   int ldo = 0, col0 = 0, ncols = 0;        // ncols 0: all n
   float eps = 1e-5f;

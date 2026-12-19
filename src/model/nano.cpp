@@ -25,8 +25,33 @@ constexpr int kPartW = D::kD + D::kLatent;  // all-reduce row: mixer partial | l
 constexpr int kRouterN = D::kExperts + D::kLatent;
 constexpr int kLatHalf = D::kLatent / 2;
 constexpr int kFfnHidden = 6144;  // dense FFN hidden per rank (the widest MXFP8 activation)
+constexpr int kGdpCore = 768;     // 12 heads x 64 per rank
+constexpr int kMqaCore = 2048;    // 8 heads x 256 per rank
+// all-reduce sites: 2 per block, then the MTP head's three
+constexpr int kMtpSite = 2 * D::kBlocks;
 
 std::string B(int b) { return "b" + std::to_string(b) + "."; }
+
+// Records probes of rank 0 and runs them once both ranks' work up to the same all-reduce is
+// submitted (a probe waits on rank 0's queue; a rank waiting alone would spin against a peer that
+// is not enqueued yet).
+struct Probes {
+  const NanoProbe* fn;
+  sycl::queue* q0;
+  int block, M;
+  std::vector<std::function<void()>> pend;
+  void operator()(int r, const char* name, int width, char dt, const void* p) {
+    if (r != 0 || !*fn) return;
+    const NanoProbe* f = fn;
+    sycl::queue* q = q0;
+    const int b = block, m = M;
+    pend.push_back([=] { (*f)(b, name, m, width, dt, p, *q); });
+  }
+  void flush() {
+    for (auto& f : pend) f();
+    pend.clear();
+  }
+};
 
 }  // namespace
 
@@ -51,7 +76,7 @@ struct Nano::Rank {
     const uint8_t* s = nullptr;
     int N = 0, K = 0;
   };
-  Mx8 mx8(const std::string& name) const {
+  Mx8 mx8w(const std::string& name) const {
     const auto& t = w->get(name, Layout::RowMajor, DType::F8_E4M3);
     Mx8 m;
     m.w = t.as<uint8_t>();
@@ -64,30 +89,83 @@ struct Nano::Rank {
     const uint16_t* w = nullptr;
     int K = 0, N = 0;
   };
-  Kn kn(const std::string& name) const {
+  Kn knw(const std::string& name) const {
     const auto& t = w->get(name, Layout::KN, DType::BF16);
     return {t.as<uint16_t>(), static_cast<int>(t.meta->dim(0)), static_cast<int>(t.meta->dim(1))};
+  }
+
+  struct Moe {
+    const uint16_t* sc_norm = nullptr;
+    Kn router, up_proj;
+    const float* bias = nullptr;
+    const uint8_t *w1 = nullptr, *s1 = nullptr, *w2 = nullptr, *s2 = nullptr;
+    const uint16_t* lat_norm = nullptr;
+    Mx8 sh1, sh2;
+  };
+  Moe load_moe(const std::string& p) const {
+    Moe m;
+    m.sc_norm = bf(p + "sc_norm");
+    m.router = knw(p + "router");
+    if (m.router.N != kRouterN || m.router.K != D::kD) throw std::runtime_error("Nano: " + p + "router shape");
+    m.bias = w->get(p + "router_bias", Layout::RowMajor, DType::F32).as<float>();
+    m.w1 = u8(p + "w1"), m.s1 = u8(p + "w1_scale"), m.w2 = u8(p + "w2"), m.s2 = u8(p + "w2_scale");
+    m.lat_norm = bf(p + "lat_norm");
+    m.up_proj = knw(p + "up_proj");
+    if (m.up_proj.K != kLatHalf) throw std::runtime_error("Nano: pack has a column-split up_proj; repack");
+    m.sh1 = mx8w(p + "sh_w1"), m.sh2 = mx8w(p + "sh_w2");
+    return m;
+  }
+  struct Mqa {
+    Mx8 qkv, wo, idx_wq;
+    Kn idx_kw;
+    const uint16_t *iq_w = nullptr, *iq_b = nullptr, *ik_w = nullptr, *ik_b = nullptr;
+  };
+  Mqa load_mqa(const std::string& p) const {
+    Mqa a;
+    a.qkv = mx8w(p + "qkv"), a.wo = mx8w(p + "wo"), a.idx_wq = mx8w(p + "idx_wq");
+    a.idx_kw = knw(p + "idx_kw");
+    a.iq_w = bf(p + "idx_q_norm_w"), a.iq_b = bf(p + "idx_q_norm_b");
+    a.ik_w = bf(p + "idx_k_norm_w"), a.ik_b = bf(p + "idx_k_norm_b");
+    if (a.wo.K != kMqaCore) throw std::runtime_error("Nano: " + p + "wo shape");
+    return a;
+  }
+  struct Gdp {
+    Kn in_proj, wo;
+    const uint16_t *conv = nullptr, *A_log = nullptr, *dt_bias = nullptr, *o_norm = nullptr;
+  };
+  Gdp load_gdp(const std::string& p) const {
+    Gdp g;
+    g.in_proj = knw(p + "in_proj"), g.wo = knw(p + "wo");
+    g.conv = bf(p + "conv"), g.A_log = bf(p + "A_log"), g.dt_bias = bf(p + "dt_bias"), g.o_norm = bf(p + "o_norm");
+    if (g.wo.K != kGdpCore) throw std::runtime_error("Nano: " + p + "wo shape");
+    return g;
   }
 
   struct Blk {
     const uint16_t *attn_read, *attn_write, *attn_retain, *attn_norm;
     const uint16_t *ffn_read = nullptr, *ffn_write = nullptr, *ffn_retain = nullptr, *ffn_norm = nullptr;
-    const uint16_t *sc_read = nullptr, *sc_norm = nullptr;
-    Kn router, up_proj;
-    const float* router_bias = nullptr;
-    const uint8_t *w1 = nullptr, *s1 = nullptr, *w2 = nullptr, *s2 = nullptr;
-    const uint16_t* lat_norm = nullptr;
-    Mx8 sh1, sh2, ff1, ff2;
+    const uint16_t* sc_read = nullptr;
+    Gdp gdp;
+    Mqa mqa;
+    Moe moe;
+    Mx8 ff1, ff2;
   };
   std::vector<Blk> blk;
   const uint16_t *readout = nullptr, *norm = nullptr, *lm_head = nullptr;
+  struct Mtp {
+    const uint16_t *norm_e, *norm_h, *attn_norm, *ffn_norm, *out_norm;
+    Mx8 linear;
+    Mqa mqa;
+    Moe moe;
+  } mtp;
 
   // activations (M <= 8)
   float* S = nullptr;          // [8][3][3072]
-  uint16_t* emb = nullptr;     // [8][3072]
+  uint16_t* emb = nullptr;     // [8][3072] embedding rows of the step
   uint16_t* x_mix = nullptr;   // [8][3072]
   uint16_t* x_sc = nullptr;    // [8][3072]
   uint16_t* x_ffn = nullptr;   // [8][3072]
+  uint16_t* core = nullptr;    // [8][2048] mixer core output (wo input)
   float* part = nullptr;       // [8 * 3840]: mixer partial [M][3072] then latent partial [M][768]
   float* red = nullptr;        // all-reduce output, same layout
   float* rout = nullptr;       // [8][1280] router logits | latent
@@ -98,8 +176,14 @@ struct Nano::Rank {
   uint16_t* hid = nullptr;     // [8][6144] FFN hidden activation
   float* part2 = nullptr;      // [8][3072] FFN partial
   float* u = nullptr;          // [8][3072] all-reduced FFN output
-  uint16_t* fin = nullptr;     // [8][3072] final hidden
+  uint16_t* fin = nullptr;     // [8][3072] final hidden of the last step
   float* logits = nullptr;     // [8][131072]
+  // MTP
+  uint16_t* hin = nullptr;     // [8][3072] host-supplied hidden
+  uint16_t* m_in = nullptr;    // [8][3072] this rank's normed half of the mtp_linear input
+  float* z = nullptr;          // [8][3072]
+  float* rr = nullptr;         // [8][3072] z + attention
+  uint16_t* m_out = nullptr;   // [8][3072] MTP output hidden of the last mtp_step
   float* moe_ws = nullptr;
   float* kn_scratch = nullptr;
   uint32_t* kn_ctr = nullptr;
@@ -123,6 +207,36 @@ struct Nano::Rank {
     if (!gemv_mx8_supported(d, c)) throw std::runtime_error("Nano: gemv_mx8 unsupported shape");
     gemv_mx8(*q, d, c);
   }
+  void rms(int M, const float* xf, const float* xf2, float* sum_out, const uint16_t* xb, const uint16_t* w, uint16_t* out,
+            int col0 = 0, int ncols = 0, int n = D::kD, int ldo = D::kD) {
+    NanoNorm d;
+    d.M = M, d.n = n, d.xf = xf, d.xf2 = xf2, d.sum_out = sum_out, d.xb = xb, d.ldx = n, d.w = w, d.out = out;
+    d.ldo = ldo, d.col0 = col0, d.ncols = ncols;
+    nano_rmsnorm(*q, d);
+  }
+
+  // Router + latent from x_sc, top-10, this rank's half of the routed experts -> lat_part [M][768].
+  void routed(const Moe& m, int M, const uint16_t* xs, float* lat_part, Probes& pr) {
+    gemv_kn(m.router, M, xs, D::kD, rout, kRouterN);
+    NanoRoute ro;
+    ro.M = M, ro.y = rout, ro.ldy = kRouterN, ro.bias = m.bias;
+    ro.topk_w = topk_w, ro.topk_ids = topk_ids, ro.lat = lat;
+    nano_route(*q, ro);
+    pr(r, "router.topk_ids", D::kTopk, 'i', topk_ids);
+    pr(r, "router.topk_weights", D::kTopk, 'f', topk_w);
+    pr(r, "moe.latent_in", D::kLatent, 'b', lat);
+    MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
+    MoeMxfp4Args ma{lat_part, lat, m.w1, m.s1, m.w2, m.s2, topk_w, topk_ids, moe_ws};
+    moe_mxfp4_decode(*q, ms, ma);
+  }
+  // From the all-reduced latent sum: RMSNorm -> this rank's K half of up_proj, plus the shared
+  // expert of xf -> part2 (this rank's partial of the FFN output).
+  void moe_out(const Moe& m, int M, const float* lat_sum, const uint16_t* xf) {
+    rms(M, lat_sum, nullptr, nullptr, nullptr, m.lat_norm, latn, r * kLatHalf, kLatHalf, D::kLatent, kLatHalf);
+    gemv_kn(m.up_proj, M, latn, kLatHalf, part2, D::kD);
+    mx8(m.sh1, M, xf, D::kD, hid, m.sh1.N, true, 16.0f, nullptr);
+    mx8(m.sh2, M, hid, m.sh1.N, part2, D::kD, false, 0.f, part2);
+  }
 };
 
 Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt) : cl_(cl), opt_(opt) {
@@ -130,7 +244,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   const auto t0 = std::chrono::steady_clock::now();
   const std::string prefix = pack_dir + "/nano-95b-a7b.";
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
-  ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, 2 * D::kBlocks + 4);
+  ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, kMtpSite + 4);
   for (int r = 0; r < 2; ++r) {
     auto R = std::make_unique<Rank>();
     R->r = r;
@@ -152,25 +266,27 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
       const std::string p = B(b);
       k.attn_read = R->bf(p + "attn_read"), k.attn_write = R->bf(p + "attn_write");
       k.attn_retain = R->bf(p + "attn_retain"), k.attn_norm = R->bf(p + "attn_norm");
+      if (blocks_[b].gdp) k.gdp = R->load_gdp(p);
+      else k.mqa = R->load_mqa(p);
       if (blocks_[b].ffn == '.') continue;
       k.ffn_read = R->bf(p + "ffn_read"), k.ffn_write = R->bf(p + "ffn_write");
       k.ffn_retain = R->bf(p + "ffn_retain"), k.ffn_norm = R->bf(p + "ffn_norm");
       if (blocks_[b].ffn == 'E') {
-        k.sc_read = R->bf(p + "sc_read"), k.sc_norm = R->bf(p + "sc_norm");
-        k.router = R->kn(p + "router");
-        if (k.router.N != kRouterN) throw std::runtime_error("Nano: router width");
-        k.router_bias = W.get(p + "router_bias", Layout::RowMajor, DType::F32).as<float>();
-        k.w1 = R->u8(p + "w1"), k.s1 = R->u8(p + "w1_scale"), k.w2 = R->u8(p + "w2"), k.s2 = R->u8(p + "w2_scale");
-        k.lat_norm = R->bf(p + "lat_norm");
-        k.up_proj = R->kn(p + "up_proj");
-        if (k.up_proj.K != kLatHalf) throw std::runtime_error("Nano: pack has a column-split up_proj; repack");
-        k.sh1 = R->mx8(p + "sh_w1"), k.sh2 = R->mx8(p + "sh_w2");
+        k.sc_read = R->bf(p + "sc_read");
+        k.moe = R->load_moe(p);
       } else {
-        k.ff1 = R->mx8(p + "ff_w1"), k.ff2 = R->mx8(p + "ff_w2");
+        k.ff1 = R->mx8w(p + "ff_w1"), k.ff2 = R->mx8w(p + "ff_w2");
       }
     }
     R->readout = R->bf("readout"), R->norm = R->bf("norm");
     R->lm_head = W.get("output", Layout::RowMajor, DType::BF16).as<uint16_t>();
+    auto& mt = R->mtp;
+    mt.norm_e = R->bf("mtp.norm_e"), mt.norm_h = R->bf("mtp.norm_h"), mt.attn_norm = R->bf("mtp.attn_norm");
+    mt.ffn_norm = R->bf("mtp.ffn_norm"), mt.out_norm = R->bf("mtp.out_norm");
+    mt.linear = R->mx8w("mtp.linear");
+    if (mt.linear.K != D::kD || mt.linear.N != D::kD) throw std::runtime_error("Nano: mtp.linear shape");
+    mt.mqa = R->load_mqa("mtp.");
+    mt.moe = R->load_moe("mtp.");
 
     const int M = D::kMaxM;
     R->S = R->dev<float>(static_cast<size_t>(M) * 3 * D::kD);
@@ -178,6 +294,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->x_mix = R->dev<uint16_t>(M * D::kD);
     R->x_sc = R->dev<uint16_t>(M * D::kD);
     R->x_ffn = R->dev<uint16_t>(M * D::kD);
+    R->core = R->dev<uint16_t>(M * kMqaCore);
     R->part = R->dev<float>(M * kPartW);
     R->red = R->dev<float>(M * kPartW);
     R->rout = R->dev<float>(M * kRouterN);
@@ -190,11 +307,17 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->u = R->dev<float>(M * D::kD);
     R->fin = R->dev<uint16_t>(M * D::kD);
     R->logits = R->dev<float>(static_cast<size_t>(M) * D::kVocabRank);
+    R->hin = R->dev<uint16_t>(M * D::kD);
+    R->m_in = R->dev<uint16_t>(M * D::kD);
+    R->z = R->dev<float>(M * D::kD);
+    R->rr = R->dev<float>(M * D::kD);
+    R->m_out = R->dev<uint16_t>(M * D::kD);
     MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
     R->moe_ws = static_cast<float*>(static_cast<void*>(R->dev<uint8_t>(moe_mxfp4_workspace_bytes(ms))));
-    // gemv_kn scratch: the largest over the shapes used (router, up_proj) and every M
+    // gemv_kn scratch: the largest over the shapes used and every M
+    const std::pair<int, int> shapes[] = {{D::kD, kRouterN}, {kLatHalf, D::kD}, {kGdpCore, D::kD}};
     for (int m = 1; m <= M; ++m)
-      for (auto [K, N] : {std::pair{D::kD, kRouterN}, std::pair{kLatHalf, D::kD}}) {
+      for (auto [K, N] : shapes) {
         gemv_kn::Desc d;
         d.M = m, d.K = K, d.N = N;
         const auto c = gemv_kn::choose(m, K, N);
@@ -221,17 +344,8 @@ void Nano::reset() { pos_ = 0; }
 
 void Nano::run_block(int b, int M) {
   const Block& bk = blocks_[b];
-  // Probes wait on rank 0's queue, so they run only after both ranks' work up to the same
-  // all-reduce is submitted (a rank waiting alone would spin against a peer not yet enqueued).
-  std::vector<std::function<void()>> pend;
-  auto probe = [&](const char* name, int width, char dt, const void* p) {
-    if (probe_) pend.push_back([=, this] { probe_(b, name, M, width, dt, p, *ranks_[0]->q); });
-  };
-  auto flush = [&] {
-    for (auto& f : pend) f();
-    pend.clear();
-  };
-  float* lat_red = nullptr;
+  Probes pr{&probe_, ranks_[0]->q, b, M, {}};
+  float* lat_red = ranks_[0]->red + M * D::kD;
   // ---- phase A: reads, routed experts, mixer, all-reduce [mixer | latent] ----
   for (auto& R : ranks_) {
     auto& q = *R->q;
@@ -242,38 +356,22 @@ void Nano::run_block(int b, int M) {
     if (b == 0) rd.emb = R->emb;
     rd.read[0] = {k.attn_read, k.attn_norm, R->x_mix, D::kD};
     rd.nreads = 1;
-    if (bk.ffn == 'E') rd.read[1] = {k.sc_read, k.sc_norm, R->x_sc, D::kD}, rd.nreads = 2;
+    if (bk.ffn == 'E') rd.read[1] = {k.sc_read, k.moe.sc_norm, R->x_sc, D::kD}, rd.nreads = 2;
     // b > 0: the previous block's FFN write did these reads (fused), except after a block without
     // FFN, whose mixer write does not do the next block's reads.
     if (b == 0 || blocks_[b - 1].ffn == '.') nano_residual(q, rd);
-    if (r == 0) {
-      probe("mixer_in", D::kD, 'b', R->x_mix);
-      if (bk.ffn == 'E') probe("shortcut_in", D::kD, 'b', R->x_sc);
-    }
+    pr(r, "mixer_in", D::kD, 'b', R->x_mix);
+    if (bk.ffn == 'E') pr(r, "shortcut_in", D::kD, 'b', R->x_sc);
     float* lat_part = R->part + M * D::kD;
-    if (bk.ffn == 'E') {
-      R->gemv_kn(k.router, M, R->x_sc, D::kD, R->rout, kRouterN);
-      NanoRoute ro;
-      ro.M = M, ro.y = R->rout, ro.ldy = kRouterN, ro.bias = k.router_bias;
-      ro.topk_w = R->topk_w, ro.topk_ids = R->topk_ids, ro.lat = R->lat;
-      nano_route(q, ro);
-      if (r == 0) {
-        probe("router.topk_ids", D::kTopk, 'i', R->topk_ids);
-        probe("router.topk_weights", D::kTopk, 'f', R->topk_w);
-        probe("moe.latent_in", D::kLatent, 'b', R->lat);
-      }
-      MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
-      MoeMxfp4Args ma{lat_part, R->lat, k.w1, k.s1, k.w2, k.s2, R->topk_w, R->topk_ids, R->moe_ws};
-      moe_mxfp4_decode(q, ms, ma);
-    } else {
-      q.memset(lat_part, 0, static_cast<size_t>(M) * D::kLatent * 4);
-    }
-    if (!mixer_ || !mixer_(b, r, M, R->x_mix, R->part, q))
+    if (bk.ffn == 'E') R->routed(k.moe, M, R->x_sc, lat_part, pr);
+    else q.memset(lat_part, 0, static_cast<size_t>(M) * D::kLatent * 4);
+    if (!core_ || !core_(b, r, M, R->x_mix, R->core, q))
       throw std::runtime_error(std::string("Nano: the ") + (bk.gdp ? "GDP" : "sparse MQA") + " mixer is not wired in yet");
+    if (bk.gdp) R->gemv_kn(k.gdp.wo, M, R->core, kGdpCore, R->part, D::kD);
+    else R->mx8(k.mqa.wo, M, R->core, kMqaCore, R->part, D::kD, false, 0.f, nullptr);
     ar_->run(r, 2 * b, R->part, R->red, nullptr, M * kPartW);
-    if (r == 0) lat_red = R->red + M * D::kD;
   }
-  flush();
+  pr.flush();
   // ---- phase B: mixer write + ffn read, FFN, all-reduce ----
   for (auto& R : ranks_) {
     auto& q = *R->q;
@@ -283,32 +381,23 @@ void Nano::run_block(int b, int M) {
     wr.M = M, wr.S = R->S, wr.u = R->red, wr.ldu = D::kD, wr.write_logit = k.attn_write, wr.retain_logit = k.attn_retain;
     if (bk.ffn != '.') wr.read[0] = {k.ffn_read, k.ffn_norm, R->x_ffn, D::kD}, wr.nreads = 1;
     nano_residual(q, wr);
-    if (r == 0) {
-      probe("mixer_out", D::kD, 'f', R->red);
-      if (bk.ffn != '.') {
-        probe("streams_mid", 3 * D::kD, 'f', R->S);
-        probe("ffn_in", D::kD, 'b', R->x_ffn);
-      } else {
-        probe("streams_out", 3 * D::kD, 'f', R->S);
-      }
-      if (bk.ffn == 'E') probe("moe.routed_latent", D::kLatent, 'f', lat_red);
+    pr(r, "mixer_out", D::kD, 'f', R->red);
+    if (bk.ffn == '.') {
+      pr(r, "streams_out", 3 * D::kD, 'f', R->S);
+      continue;
     }
-    if (bk.ffn == '.') continue;
+    pr(r, "streams_mid", 3 * D::kD, 'f', R->S);
+    pr(r, "ffn_in", D::kD, 'b', R->x_ffn);
     if (bk.ffn == 'E') {
-      NanoNorm nn;
-      nn.M = M, nn.n = D::kLatent, nn.xf = R->red + M * D::kD, nn.ldx = D::kLatent, nn.w = k.lat_norm;
-      nn.out = R->latn, nn.ldo = kLatHalf, nn.col0 = r * kLatHalf, nn.ncols = kLatHalf;
-      nano_rmsnorm(q, nn);
-      R->gemv_kn(k.up_proj, M, R->latn, kLatHalf, R->part2, D::kD);
-      R->mx8(k.sh1, M, R->x_ffn, D::kD, R->hid, k.sh1.N, true, 16.0f, nullptr);
-      R->mx8(k.sh2, M, R->hid, k.sh1.N, R->part2, D::kD, false, 0.f, R->part2);
+      pr(r, "moe.routed_latent", D::kLatent, 'f', lat_red);
+      R->moe_out(k.moe, M, R->red + M * D::kD, R->x_ffn);
     } else {
       R->mx8(k.ff1, M, R->x_ffn, D::kD, R->hid, k.ff1.N, true, 16.0f, nullptr);
       R->mx8(k.ff2, M, R->hid, k.ff1.N, R->part2, D::kD, false, 0.f, nullptr);
     }
     ar_->run(r, 2 * b + 1, R->part2, R->u, nullptr, M * D::kD);
   }
-  flush();
+  pr.flush();
   if (bk.ffn == '.') return;
   // ---- phase C: FFN write fused with the next block's reads (or the final readout) ----
   for (auto& R : ranks_) {
@@ -319,46 +408,22 @@ void Nano::run_block(int b, int M) {
       const auto& n = R->blk[b + 1];
       fw.read[0] = {n.attn_read, n.attn_norm, R->x_mix, D::kD};
       fw.nreads = 1;
-      if (blocks_[b + 1].ffn == 'E') fw.read[1] = {n.sc_read, n.sc_norm, R->x_sc, D::kD}, fw.nreads = 2;
+      if (blocks_[b + 1].ffn == 'E') fw.read[1] = {n.sc_read, n.moe.sc_norm, R->x_sc, D::kD}, fw.nreads = 2;
     } else {
       fw.read[0] = {R->readout, R->norm, R->fin, D::kD};
       fw.nreads = 1;
     }
     nano_residual(*R->q, fw);
-    if (R->r == 0) {
-      probe("ffn_out", D::kD, 'f', R->u);
-      probe("streams_out", 3 * D::kD, 'f', R->S);
-    }
+    pr(R->r, "ffn_out", D::kD, 'f', R->u);
+    pr(R->r, "streams_out", 3 * D::kD, 'f', R->S);
   }
-  flush();
+  pr.flush();
 }
 
-void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits) {
-  if (M < 1 || M > D::kMaxM) throw std::runtime_error("Nano: M must be 1..8");
-  if (pos_ + M > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
-  // embedding rows from the host file mapping
-  const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
-  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
-  for (int m = 0; m < M; ++m) {
-    if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
-    std::memcpy(rows.data() + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
-  }
-  for (auto& R : ranks_) R->q->memcpy(R->emb, rows.data(), rows.size() * 2);
-  for (auto& R : ranks_) R->q->wait();  // `rows` is pageable host memory
-
-  for (int b = 0; b < D::kBlocks; ++b) run_block(b, M);
-  // the final readout: the last block has an FFN, whose write did the read into fin
-  if (blocks_.back().ffn == '.') {
-    for (auto& R : ranks_) {
-      NanoResidual rd;
-      rd.M = M, rd.S = R->S, rd.read[0] = {R->readout, R->norm, R->fin, D::kD}, rd.nreads = 1;
-      nano_residual(*R->q, rd);
-    }
-  }
-  if (probe_) probe_(-1, "final.hidden", M, D::kD, 'b', ranks_[0]->fin, *ranks_[0]->q);
+void Nano::head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits) {
   for (auto& R : ranks_) {
     GemvBf16 g;
-    g.M = M, g.K = D::kD, g.N = D::kVocabRank, g.x = R->fin, g.ldx = D::kD, g.w = R->lm_head;
+    g.M = M, g.K = D::kD, g.N = D::kVocabRank, g.x = hidden[R->r], g.ldx = D::kD, g.w = R->lm_head;
     g.y = R->logits, g.ldy = D::kVocabRank, g.y_bf16 = false, g.round_bf16 = false;
     gemv_bf16(*R->q, g);
   }
@@ -375,7 +440,90 @@ void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits
     if (out_tokens) out_tokens[m] = static_cast<int32_t>(std::max_element(l, l + D::kVocab) - l);
   }
   if (logits) std::memcpy(logits, host.data(), host.size() * 4);
+}
+
+namespace {
+// Embedding rows from the host file mapping into every rank's buffer.
+void upload_embeddings(const uint16_t* table, const int32_t* tokens, int M, const std::vector<sycl::queue*>& qs,
+                       const std::vector<uint16_t*>& dst) {
+  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
+  for (int m = 0; m < M; ++m) {
+    if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
+    std::memcpy(rows.data() + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
+  }
+  for (size_t i = 0; i < qs.size(); ++i) qs[i]->memcpy(dst[i], rows.data(), rows.size() * 2);
+  for (auto* q : qs) q->wait();  // `rows` is pageable host memory
+}
+}  // namespace
+
+void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits) {
+  if (M < 1 || M > D::kMaxM) throw std::runtime_error("Nano: M must be 1..8");
+  if (pos_ + M > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens, M, {ranks_[0]->q, ranks_[1]->q},
+                    {ranks_[0]->emb, ranks_[1]->emb});
+  for (int b = 0; b < D::kBlocks; ++b) run_block(b, M);
+  if (blocks_.back().ffn == '.') {
+    for (auto& R : ranks_) {
+      NanoResidual rd;
+      rd.M = M, rd.S = R->S, rd.read[0] = {R->readout, R->norm, R->fin, D::kD}, rd.nreads = 1;
+      nano_residual(*R->q, rd);
+    }
+  }
+  if (probe_) probe_(-1, "final.hidden", M, D::kD, 'b', ranks_[0]->fin, *ranks_[0]->q);
+  const uint16_t* hid[2] = {ranks_[0]->fin, ranks_[1]->fin};
+  head(M, hid, out_tokens, logits);
   pos_ += M;
+}
+
+void Nano::mtp_step(const int32_t* tokens, int M, MtpIn in, int32_t* drafts, const uint16_t* host_hidden, float* logits) {
+  if (M < 1 || M > D::kMaxM) throw std::runtime_error("Nano: M must be 1..8");
+  if (in == MtpIn::Host && !host_hidden) throw std::runtime_error("Nano: mtp_step(Host) needs host_hidden");
+  upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens, M, {ranks_[0]->q, ranks_[1]->q},
+                    {ranks_[0]->emb, ranks_[1]->emb});
+  if (in == MtpIn::Host) {
+    for (auto& R : ranks_) R->q->memcpy(R->hin, host_hidden, static_cast<size_t>(M) * D::kD * 2);
+    for (auto& R : ranks_) R->q->wait();
+  }
+  constexpr int b = D::kMtpBlock;
+  Probes pr{&probe_, ranks_[0]->q, b, M, {}};
+  // ---- z = [norm_e(embed) | norm_h(h)] @ mtp_linear: rank 0 holds the embedding half of K ----
+  for (auto& R : ranks_) {
+    const auto& mt = R->mtp;
+    const uint16_t* h = in == MtpIn::Target ? R->fin : in == MtpIn::Draft ? R->m_out : R->hin;
+    if (R->r == 0) R->rms(M, nullptr, nullptr, nullptr, R->emb, mt.norm_e, R->m_in);
+    else R->rms(M, nullptr, nullptr, nullptr, h, mt.norm_h, R->m_in);
+    R->mx8(mt.linear, M, R->m_in, D::kD, R->part, D::kD, false, 0.f, nullptr);
+    ar_->run(R->r, kMtpSite, R->part, R->z, nullptr, M * D::kD);
+  }
+  pr(0, "x", D::kD, 'f', ranks_[0]->z);
+  pr.flush();
+  // ---- attention + routed experts (shortcut: router reads z), one all-reduce ----
+  for (auto& R : ranks_) {
+    const auto& mt = R->mtp;
+    auto& q = *R->q;
+    R->rms(M, R->z, nullptr, nullptr, nullptr, mt.attn_norm, R->x_mix);
+    R->rms(M, R->z, nullptr, nullptr, nullptr, mt.moe.sc_norm, R->x_sc);
+    R->routed(mt.moe, M, R->x_sc, R->part + M * D::kD, pr);
+    if (!core_ || !core_(b, R->r, M, R->x_mix, R->core, q))
+      throw std::runtime_error("Nano: the MTP sparse MQA is not wired in yet");
+    R->mx8(mt.mqa.wo, M, R->core, kMqaCore, R->part, D::kD, false, 0.f, nullptr);
+    ar_->run(R->r, kMtpSite + 1, R->part, R->red, nullptr, M * kPartW);
+  }
+  pr.flush();
+  // ---- r = z + a, f = ffn_norm(r), m = routed + shared, out = out_norm(m + r) ----
+  for (auto& R : ranks_) {
+    const auto& mt = R->mtp;
+    R->rms(M, R->z, R->red, R->rr, nullptr, mt.ffn_norm, R->x_ffn);
+    pr(R->r, "moe.routed_latent", D::kLatent, 'f', R->red + M * D::kD);
+    R->moe_out(mt.moe, M, R->red + M * D::kD, R->x_ffn);
+    ar_->run(R->r, kMtpSite + 2, R->part2, R->u, nullptr, M * D::kD);
+  }
+  pr.flush();
+  for (auto& R : ranks_) R->rms(M, R->u, R->rr, nullptr, nullptr, R->mtp.out_norm, R->m_out);
+  pr(0, "hidden_out", D::kD, 'b', ranks_[0]->m_out);
+  pr.flush();
+  const uint16_t* hid[2] = {ranks_[0]->m_out, ranks_[1]->m_out};
+  head(M, hid, drafts, logits);
 }
 
 }  // namespace b70::model

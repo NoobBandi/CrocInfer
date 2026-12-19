@@ -177,8 +177,11 @@ constexpr int kNormWg = 256;
 
 struct NanoNormParams {
   const B70_GLOBAL float* xf;
+  const B70_GLOBAL float* xf2;
+  B70_GLOBAL float* sum_out;
   const B70_GLOBAL uint16_t* xb;
   const B70_GLOBAL uint16_t* w;
+  const B70_GLOBAL uint16_t* bias;
   B70_GLOBAL uint16_t* out;
   int n, ldx, ldo, col0, ncols;
   float eps;
@@ -189,19 +192,30 @@ struct NanoNormKernel {
   void operator()(sycl::nd_item<1> it) const {
     const int m = static_cast<int>(it.get_group(0));
     const int l = static_cast<int>(it.get_local_id(0));
+    const size_t row = static_cast<size_t>(m) * p.ldx;
     auto ld = [&](int k) {
-      return p.xf ? p.xf[static_cast<size_t>(m) * p.ldx + k] : bf16_to_float(p.xb[static_cast<size_t>(m) * p.ldx + k]);
+      if (!p.xf) return bf16_to_float(p.xb[row + k]);
+      return p.xf2 ? p.xf[row + k] + p.xf2[row + k] : p.xf[row + k];
     };
+    if (p.sum_out)
+      for (int k = l; k < p.n; k += kNormWg) p.sum_out[row + k] = ld(k);
+    float mean = 0.f;
+    if (p.bias) {
+      float s = 0.f;
+      for (int k = l; k < p.n; k += kNormWg) s += ld(k);
+      mean = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>()) / p.n;
+    }
     float ss = 0.f;
     for (int k = l; k < p.n; k += kNormWg) {
-      const float x = ld(k);
+      const float x = ld(k) - mean;
       ss += x * x;
     }
     ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
     const float inv = sycl::rsqrt(ss / p.n + p.eps);
     for (int c = l; c < p.ncols; c += kNormWg) {
       const int k = p.col0 + c;
-      p.out[static_cast<size_t>(m) * p.ldo + c] = float_to_bf16(ld(k) * inv * bf16_to_float(p.w[k]));
+      const float y = (ld(k) - mean) * inv * bf16_to_float(p.w[k]);
+      p.out[static_cast<size_t>(m) * p.ldo + c] = float_to_bf16(p.bias ? y + bf16_to_float(p.bias[k]) : y);
     }
   }
 };
@@ -237,7 +251,7 @@ sycl::event nano_route(sycl::queue& q, const NanoRoute& d) {
 sycl::event nano_rmsnorm(sycl::queue& q, const NanoNorm& d) {
   if (d.M < 1 || d.n < 1 || (!d.xf) == (!d.xb) || !d.w || !d.out) throw std::invalid_argument("nano_rmsnorm: bad descriptor");
   NanoNormParams p{};
-  p.xf = G(d.xf), p.xb = G(d.xb), p.w = G(d.w), p.out = G(d.out);
+  p.xf = G(d.xf), p.xf2 = G(d.xf2), p.sum_out = G(d.sum_out), p.xb = G(d.xb), p.w = G(d.w), p.bias = G(d.bias), p.out = G(d.out);
   p.n = d.n, p.ldx = d.ldx, p.ldo = d.ldo, p.col0 = d.col0, p.ncols = d.ncols ? d.ncols : d.n, p.eps = d.eps;
   return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(d.M) * kNormWg, kNormWg), NanoNormKernel{p});
 }
