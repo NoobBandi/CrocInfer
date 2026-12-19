@@ -76,6 +76,14 @@ class Nano {
   void reset();
   int position() const { return pos_; }
 
+  // Prefix snapshot: save_prefix() copies the sequence state at position() (the GDP recurrent and
+  // conv states, ~14 MB per card) on the devices; restore_prefix() returns to it. The KV and indexer
+  // caches are positional, so everything below the snapshot stays valid while later steps only write
+  // at or above it. One snapshot; restore_prefix() is false when there is none.
+  void save_prefix();
+  bool restore_prefix();
+  int prefix_position() const { return snap_pos_; }
+
   // Runs tokens[0..M) at positions position() .. position()+M-1 and advances position(). Writes the
   // next token of every row to out_tokens (may be null): sampled on the device with sp (null:
   // greedy), or, when logits is non-null, the host argmax of the fp32 logits [M][262144] it receives.
@@ -121,6 +129,7 @@ class Nano {
   NanoProbe probe_;
   NanoCore core_;
   int pos_ = 0;
+  int snap_pos_ = -1;
   uint64_t steps_ = 0;               // sampler step counter
   uint32_t* rec_[2] = {};            // host USM candidate records [8][kLmRecordWords] per rank
   int32_t* tok_host_ = nullptr;      // host USM [8] sampled tokens

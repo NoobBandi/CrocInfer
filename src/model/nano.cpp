@@ -154,6 +154,8 @@ struct Nano::Rank {
     const uint16_t *conv = nullptr, *A_log = nullptr, *dt_bias = nullptr, *o_norm = nullptr;
     float* state = nullptr;          // [12][64][128] fp32
     uint16_t* conv_state = nullptr;  // [3][8448] bf16
+    float* snap_state = nullptr;     // prefix snapshot of both
+    uint16_t* snap_conv = nullptr;
   };
   Gdp load_gdp(const std::string& p) const {
     Gdp g;
@@ -362,6 +364,8 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
         k.gdp = R->load_gdp(p);
         k.gdp.state = R->dev<float>(kGdpState);
         k.gdp.conv_state = R->dev<uint16_t>(3 * kGdpC);
+        k.gdp.snap_state = R->dev<float>(kGdpState);
+        k.gdp.snap_conv = R->dev<uint16_t>(3 * kGdpC);
       }
       else k.mqa = R->load_mqa(p);
       if (blocks_[b].ffn == '.') continue;
@@ -461,6 +465,35 @@ void Nano::reset() {
     R->q->wait();
   }
   pos_ = 0;
+  snap_pos_ = -1;
+}
+
+void Nano::save_prefix() {
+  for (auto& R : ranks_) {
+    for (int b = 0; b < D::kBlocks; ++b)
+      if (blocks_[b].gdp) {
+        const auto& g = R->blk[b].gdp;
+        R->q->memcpy(g.snap_state, g.state, kGdpState * 4);
+        R->q->memcpy(g.snap_conv, g.conv_state, 3 * kGdpC * 2);
+      }
+  }
+  for (auto& R : ranks_) R->q->wait();
+  snap_pos_ = pos_;
+}
+
+bool Nano::restore_prefix() {
+  if (snap_pos_ < 0) return false;
+  for (auto& R : ranks_) {
+    for (int b = 0; b < D::kBlocks; ++b)
+      if (blocks_[b].gdp) {
+        const auto& g = R->blk[b].gdp;
+        R->q->memcpy(g.state, g.snap_state, kGdpState * 4);
+        R->q->memcpy(g.conv_state, g.snap_conv, 3 * kGdpC * 2);
+      }
+  }
+  for (auto& R : ranks_) R->q->wait();
+  pos_ = snap_pos_;
+  return true;
 }
 
 void Nano::allreduce(int r, int site, int M, const float* in, float* out, int n) {

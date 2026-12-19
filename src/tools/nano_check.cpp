@@ -207,18 +207,22 @@ int main(int argc, char** argv) {
         probe_row0 = 0;
         mqa_cores(0, prompt - 1);
         nano.prefill(tok.data(), prompt - 1);
+        nano.save_prefix();
         probe_row0 = prompt - 1;
         mqa_cores(prompt - 1, 1);
         const int32_t last = static_cast<int32_t>(seq[prompt - 1]);
         nano.step(&last, 1, next.data(), logits.data());
         score(logits.data(), 0, next[0]);
-        // the same through the device sampler (greedy, no host logits)
         const int32_t host_tok = next[0];
         probing = false;
-        nano.reset();
-        mqa_cores(0, prompt - 1);
-        nano.prefill(tok.data(), prompt - 1);
-        mqa_cores(prompt - 1, 1);
+        // the prefix snapshot: the same step again must give bit-identical logits
+        std::vector<float> again(logits.size());
+        if (!nano.restore_prefix()) throw std::runtime_error("no prefix snapshot");
+        nano.step(&last, 1, next.data(), again.data());
+        std::printf("restore_prefix + step: logits %s\n",
+                    std::memcmp(again.data(), logits.data(), static_cast<size_t>(NanoDims::kVocab) * 4) == 0 ? "bit-identical" : "DIFFERENT");
+        // the same through the device sampler (greedy, no host logits)
+        nano.restore_prefix();
         nano.step(&last, 1, next.data());
         std::printf("device greedy sampler: %d, host argmax %d%s\n", next[0], host_tok, next[0] == host_tok ? " (same)" : " (DIFFERENT)");
         probing = true;
