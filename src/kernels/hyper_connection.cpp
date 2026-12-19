@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Hyper-connection GatedResidual kernels, see include/b70/hyper_connection.h.
-#include "b70/hyper_connection.h"
+// Hyper-connection GatedResidual kernels, see include/crocinfer/hyper_connection.h.
+#include "crocinfer/hyper_connection.h"
 
-#include "b70/gemv_bf16.h"
-#include "b70/rmsnorm.h"
+#include "crocinfer/gemv_bf16.h"
+#include "crocinfer/rmsnorm.h"
 #include "dev_util.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kWg = 256;
@@ -202,4 +202,4 @@ sycl::event hc_combine_norm(sycl::queue& q, int M, const uint16_t* h, const uint
   });
 }
 
-}  // namespace b70
+}  // namespace crocinfer

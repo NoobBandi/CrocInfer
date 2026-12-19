@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kPleHeads = 16;    // (ngram_size - 1) * heads_per_ngram
 constexpr int kPleHeadDim = 128; // ple_embed_dim / heads
@@ -106,4 +106,4 @@ sycl::event ple_apply_prefill(sycl::queue& q, int M, uint16_t* h, const PleWeigh
                               PleState& st, const PleScratch& s, float eps = 1e-6f,
                               std::vector<sycl::event>* ev = nullptr);
 
-}  // namespace b70
+}  // namespace crocinfer

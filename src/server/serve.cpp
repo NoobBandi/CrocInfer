@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-serve: an OpenAI-compatible HTTP server for the engine's models (one sequence at a time;
+// crocinfer-serve: an OpenAI-compatible HTTP server for the engine's models (one sequence at a time;
 // requests queue for the engine). The model type comes from the model directory: config.json is
 // Qwen4-35B-A3B, params.json + tekken.json (no config.json) is NemoChonk-Nano-95B-A7B (Mistral 5 Nano).
 //
-//   b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
+//   crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
 //             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
 //             [--drafts 2]  (NemoChonk Nano: MTP drafts per cycle, 0..3)
 //
@@ -47,8 +47,8 @@
 #include <string>
 #include <vector>
 
-#include "b70/nano_mqa.h"
-#include "b70/qsa.h"
+#include "crocinfer/nano_mqa.h"
+#include "crocinfer/qsa.h"
 #include "io/json.h"
 #include "io/pack_reader.h"
 #include "model/nano.h"
@@ -64,7 +64,7 @@
 #include "tokenizer/tokenizer.h"
 #include "vision/image_preprocess.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 namespace {
 
@@ -455,7 +455,7 @@ struct Server {
       } else if (rq.method == "GET" && rq.path == "/v1/models") {
         rs.send(200, "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":" + json::quote(name) +
-                    ",\"object\":\"model\",\"created\":0,\"owned_by\":\"b70-engine\",\"max_model_len\":" +
+                    ",\"object\":\"model\",\"created\":0,\"owned_by\":\"crocinfer\",\"max_model_len\":" +
                     std::to_string(capacity) + "}]}");
       } else if (rq.method == "POST" && rq.path == "/v1/chat/completions") {
         if (arch == Arch::Nano) chat_nano(rq, rs);
@@ -970,13 +970,13 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) help |= std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h";
   if (help || packs.empty() || model_dir.empty()) {
     std::fprintf(help ? stdout : stderr,
-                 "usage: b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
+                 "usage: crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
                  "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
                  "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
                  "                 NemoChonk Nano: [--drafts 2]\n"
                  "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"
                  "  --packs     directory with qwen4-35b-a3b.{rank0,rank1,host}.b70pack or\n"
-                 "              nano-95b-a7b.{rank0,rank1,host}.b70pack (made by b70-pack)\n"
+                 "              nano-95b-a7b.{rank0,rank1,host}.b70pack (made by crocinfer-pack)\n"
                  "  --capacity  context length in tokens: a multiple of 64, at most %d (Qwen4) or %d (Nano)\n"
                  "Needs two Arc Pro B70 cards (ONEAPI_DEVICE_SELECTOR=level_zero:0,1).\n",
                  kQsaMaxCapacity, kNanoMaxCapacity);

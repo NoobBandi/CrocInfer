@@ -14,14 +14,14 @@
 //                                        producer + consumer pairs (last arriver, two-kernel,
 //                                        deferred to the consumer)
 //
-//   Default config: gs::choose() (XMX for the tuned shapes). B70_XMX=0 forces the SIMT path,
-//   B70_XCFG="nc,kt,tpw" sets the XMX tile, B70_CFG="wgs,rpl,cw,bn" the SIMT config;
-//   B70_SWEEP=simt|xmx picks the sweep's path. B70_SHAPES="KxN,..." sets the shapes (any shape).
+//   Default config: gs::choose() (XMX for the tuned shapes). CROCINFER_XMX=0 forces the SIMT path,
+//   CROCINFER_XCFG="nc,kt,tpw" sets the XMX tile, CROCINFER_CFG="wgs,rpl,cw,bn" the SIMT config;
+//   CROCINFER_SWEEP=simt|xmx picks the sweep's path. CROCINFER_SHAPES="KxN,..." sets the shapes (any shape).
 //   Timing: weights rotate through ~192 MB of copies, so every kernel reads them from DRAM; x is
 //   L2-resident as in a real step. Production shares the GPU: numbers are noisy, take min/median.
 
-#include "b70/gemv_small.h"
-#include "b70/persistent.h"
+#include "crocinfer/gemv_small.h"
+#include "crocinfer/persistent.h"
 
 #include <algorithm>
 #include <chrono>
@@ -33,8 +33,8 @@
 #include <string>
 #include <vector>
 
-namespace gs = b70::gemv_small;
-namespace bp = b70::persistent;
+namespace gs = crocinfer::gemv_small;
+namespace bp = crocinfer::persistent;
 namespace syclex = sycl::ext::oneapi::experimental;
 
 namespace {
@@ -122,7 +122,7 @@ struct Shape {
 std::vector<Shape> shapes_env() {
   std::vector<Shape> all = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 2048},
                             {2048, 1024}, {512, 2048}, {2048, 256},  {2048, 128}};
-  const char* only = std::getenv("B70_SHAPES");  // "KxN,..." (any shape, not only the list above)
+  const char* only = std::getenv("CROCINFER_SHAPES");  // "KxN,..." (any shape, not only the list above)
   if (!only) return all;
   std::vector<Shape> r;
   const std::string list(only);
@@ -328,15 +328,15 @@ std::vector<double> ref_gemv(const Rig& rig, const gs::Desc& d, Shape s) {
   return y;
 }
 
-// Config under test: choose(), which picks the XMX path for the tuned shapes. B70_XMX=0 forces the
-// SIMT path; B70_XCFG="nc,kt,tpw" overrides the XMX tile.
+// Config under test: choose(), which picks the XMX path for the tuned shapes. CROCINFER_XMX=0 forces the
+// SIMT path; CROCINFER_XCFG="nc,kt,tpw" overrides the XMX tile.
 gs::Config base_cfg(int M, Shape s) {
   gs::Config c = gs::choose(M, s.K, s.N);
-  if (const char* v = std::getenv("B70_XMX"); v && !std::atoi(v)) {
+  if (const char* v = std::getenv("CROCINFER_XMX"); v && !std::atoi(v)) {
     c = gs::Config();
     c.bn = s.N >= 256 ? 256 : s.N;
   }
-  if (const char* x = std::getenv("B70_XCFG")) {
+  if (const char* x = std::getenv("CROCINFER_XCFG")) {
     c.xmx = true;
     std::sscanf(x, "%d,%d,%d", &c.nc, &c.kt, &c.tpw);
   }
@@ -510,10 +510,10 @@ int cmd_check(Gpu& g, int M) {
 
 // ---- sweep -----------------------------------------------------------------------------------
 
-// B70_SWEEP=simt|xmx limits the sweep to one path (default both).
+// CROCINFER_SWEEP=simt|xmx limits the sweep to one path (default both).
 std::vector<gs::Config> all_configs(const gs::Desc& d) {
   std::vector<gs::Config> r;
-  const char* which = std::getenv("B70_SWEEP");
+  const char* which = std::getenv("CROCINFER_SWEEP");
   const bool simt = !which || std::string(which) != "xmx", xmx = !which || std::string(which) != "simt";
   if (xmx)
     for (int nc : {16, 32, 64})
@@ -587,7 +587,7 @@ int cmd_sweep(Gpu& g, int M, int reps) {
 gs::Config cfg_env(int M, Shape s) {
   gs::Config c = base_cfg(M, s);
   if (c.xmx) return c;
-  if (const char* v = std::getenv("B70_CFG")) std::sscanf(v, "%d,%d,%d,%d", &c.wgs, &c.rpl, &c.cw, &c.bn);
+  if (const char* v = std::getenv("CROCINFER_CFG")) std::sscanf(v, "%d,%d,%d,%d", &c.wgs, &c.rpl, &c.cw, &c.bn);
   return c;
 }
 
@@ -816,7 +816,7 @@ int cmd_probe(Gpu& g, int reps) {
   return 0;
 }
 
-// ---- XMX layout debug (B70_GS_DBG=32): registers of thread 0's first 2D load ----------------
+// ---- XMX layout debug (CROCINFER_GS_DBG=32): registers of thread 0's first 2D load ----------------
 
 int cmd_layout(Gpu& g) {
   Rig rig(g, 1);
@@ -885,7 +885,7 @@ int cmd_onehot(Gpu& g, int k) {
   return 0;
 }
 
-// ---- per-phase timestamps (B70_GS_DBG=16) ----------------------------------------------------
+// ---- per-phase timestamps (CROCINFER_GS_DBG=16) ----------------------------------------------------
 
 int cmd_phases(Gpu& g, int M, int inst) {
   Rig rig(g, M);

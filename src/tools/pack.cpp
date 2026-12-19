@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-pack: converts the Qwen4-35B-A3B safetensors checkpoint into tensor-parallel pack files, one per
+// crocinfer-pack: converts the Qwen4-35B-A3B safetensors checkpoint into tensor-parallel pack files, one per
 // card plus one host file for the PLE n-gram table (format: docs/PACK.md, src/io/pack_format.h).
 //
-//   b70-pack --model DIR --inventory            every source tensor (TSV) and a pattern summary
-//   b70-pack --model DIR --plan                 the pack plan of every output file and a byte summary
-//   b70-pack --model DIR --out DIR [--ranks 0,1,host] [--threads N]
+//   crocinfer-pack --model DIR --inventory            every source tensor (TSV) and a pattern summary
+//   crocinfer-pack --model DIR --plan                 the pack plan of every output file and a byte summary
+//   crocinfer-pack --model DIR --out DIR [--ranks 0,1,host] [--threads N]
 //                                               write <out>/<prefix>.rank{0,1}.b70pack, <prefix>.host.b70pack
 //   --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]
 //                                               store the BF16 dense projections as FP8 e4m3 KN with
 //                                               per-column scales (tools/pack_plan.h PlanOptions)
-//   b70-pack --verify FILE...                   re-check header, directory and every tensor CRC
+//   crocinfer-pack --verify FILE...                   re-check header, directory and every tensor CRC
 //
 // Every source tensor except the vision tower must be consumed by some output file; the run fails
 // otherwise, so a checkpoint with unexpected tensors cannot be packed silently incomplete.
@@ -39,7 +39,7 @@
 #include "tools/nano_pack_plan.h"
 #include "tools/pack_plan.h"
 
-using namespace b70;
+using namespace crocinfer;
 namespace fs = std::filesystem;
 
 namespace {
@@ -58,9 +58,9 @@ struct Args {
 
 [[noreturn]] void usage() {
   std::fprintf(stderr,
-               "usage: b70-pack --model DIR (--inventory | --plan | --out DIR [--ranks 0,1,host] [--prefix NAME])\n"
+               "usage: crocinfer-pack --model DIR (--inventory | --plan | --out DIR [--ranks 0,1,host] [--prefix NAME])\n"
                "                [--world 2] [--threads N] [--dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]]\n"
-               "       b70-pack --verify FILE...\n");
+               "       crocinfer-pack --verify FILE...\n");
   std::exit(2);
 }
 
@@ -228,7 +228,7 @@ std::string make_meta(const Args& a, int rank, const pack::ModelDims& d, const j
   json::Value m = json::Value::make_object();
   m.set("format", json::Value::make_string("b70pack"));
   m.set("version", json::Value::make_int(pack::kVersion));
-  m.set("packer", json::Value::make_string("b70-pack 1"));
+  m.set("packer", json::Value::make_string("crocinfer-pack 1"));
   // Dense projection precision; the runtime picks gemv_kn (BF16) or gemv_small (FP8, per-column
   // scales) per tensor from its dtype, the scale tensor being `<name>_scale` (kn_col_scale).
   json::Value fp8 = json::Value::make_object();
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
         json::Value m = json::Value::make_object();
         m.set("format", json::Value::make_string("b70pack"));
         m.set("version", json::Value::make_int(pack::kVersion));
-        m.set("packer", json::Value::make_string("b70-pack 1 (nano)"));
+        m.set("packer", json::Value::make_string("crocinfer-pack 1 (nano)"));
         m.set("arch", json::Value::make_string("nano"));
         m.set("model", json::Value::make_string(fs::path(a.model).lexically_normal().filename().string()));
         m.set("rank", json::Value::make_int(r));
@@ -441,7 +441,7 @@ int main(int argc, char** argv) {
     }
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "b70-pack: %s\n", e.what());
+    std::fprintf(stderr, "crocinfer-pack: %s\n", e.what());
     return 1;
   }
 }

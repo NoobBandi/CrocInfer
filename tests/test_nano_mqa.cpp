@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Nano sparse MQA + DSA indexer (b70::nano_mqa_decode / _prefill) against the independent CPU
+// Nano sparse MQA + DSA indexer (crocinfer::nano_mqa_decode / _prefill) against the independent CPU
 // reference in nano_mqa_ref.h (same served FP8 numerics, double accumulation):
 //   1. decode / verify T = 1..8 at cached lengths across the 2048 edge and up to 256K: cache rows
 //      written by the append (bytes), indexer scores, the top-2048 of the kernel's own scores (must be
@@ -29,7 +29,7 @@ namespace {
 
 using namespace nref;
 
-constexpr int CAP = b70::kNanoMaxCapacity;
+constexpr int CAP = crocinfer::kNanoMaxCapacity;
 int g_fail = 0;
 
 template <class F>
@@ -98,18 +98,18 @@ struct Gpu {
   int32_t* pos;
   bool kv8 = true;
   int cap = CAP;
-  size_t rowb() const { return kv8 ? b70::kNanoKvRowFp8 : b70::kNanoKvRowBf16; }
-  b70::NanoMqaCache cache() const {
-    b70::NanoMqaCache c;
+  size_t rowb() const { return kv8 ? crocinfer::kNanoKvRowFp8 : crocinfer::kNanoKvRowBf16; }
+  crocinfer::NanoMqaCache cache() const {
+    crocinfer::NanoMqaCache c;
     c.kv = kv;
     c.ik = ik;
     c.iks = iks;
     c.capacity = cap;
-    c.kv_format = kv8 ? b70::NanoKvFormat::Fp8 : b70::NanoKvFormat::Bf16;
+    c.kv_format = kv8 ? crocinfer::NanoKvFormat::Fp8 : crocinfer::NanoKvFormat::Bf16;
     return c;
   }
-  b70::NanoMqaInputs inputs() const {
-    b70::NanoMqaInputs in;
+  crocinfer::NanoMqaInputs inputs() const {
+    crocinfer::NanoMqaInputs in;
     in.q = q_, in.ldq = QH * HD;
     in.k = k_, in.ldk = HD;
     in.v = v_, in.ldv = HD;
@@ -282,23 +282,23 @@ void decode_case(Gpu& G, Cache& host, Cache& img, const Weights& w, int P0, int 
   std::vector<int32_t> pos(T);
   for (int t = 0; t < T; ++t) pos[t] = P0 + t;
   G.q.memcpy(G.pos, pos.data(), T * 4).wait();
-  b70::NanoMqaDecode d;
+  crocinfer::NanoMqaDecode d;
   d.T = T;
   d.pos = G.pos;
   d.in = G.inputs();
   d.cache = G.cache();
   d.scratch = G.dsc;
   d.out = G.out;
-  if (const char* e = b70::nano_mqa_decode_check(d); *e) {
+  if (const char* e = crocinfer::nano_mqa_decode_check(d); *e) {
     std::printf("decode check: %s\n", e);
     std::exit(1);
   }
-  b70::nano_mqa_decode(G.q, d).wait();
+  crocinfer::nano_mqa_decode(G.q, d).wait();
   G.get_cache(img, P0, P0 + T);
   const AppendCmp ac = check_append(host, img, r, P0, w);
   int ld = 0;
-  const float* sc_dev = b70::nano_mqa_decode_scores(G.dsc, CAP, &ld);
-  const b70::NanoMqaSelection sel = b70::nano_mqa_decode_selection(G.dsc, CAP);
+  const float* sc_dev = crocinfer::nano_mqa_decode_scores(G.dsc, CAP, &ld);
+  const crocinfer::NanoMqaSelection sel = crocinfer::nano_mqa_decode_selection(G.dsc, CAP);
   std::vector<int32_t> list = tu::download(G.q, sel.list, static_cast<size_t>(T) * TOPK);
   std::vector<int32_t> cnt = tu::download(G.q, sel.count, T);
   std::vector<uint16_t> out = tu::download(G.q, G.out, static_cast<size_t>(T) * QH * HD);
@@ -330,7 +330,7 @@ void prefill_case(Gpu& G, Cache& host, Cache& img, const Weights& w, int P0, con
     const int T = chunks[ci];
     Rows r = make_rows(T, seed + static_cast<uint32_t>(ci) * 101, static_cast<int>(ci % 3));
     G.upload(r);
-    b70::NanoMqaPrefill d;
+    crocinfer::NanoMqaPrefill d;
     d.T = T;
     d.pos0 = pos0;
     d.in = G.inputs();
@@ -339,15 +339,15 @@ void prefill_case(Gpu& G, Cache& host, Cache& img, const Weights& w, int P0, con
     d.max_rows = G.pmax;
     d.rows_per_pass = G.ppass;
     d.out = G.out;
-    if (const char* e = b70::nano_mqa_prefill_check(d); *e) {
+    if (const char* e = crocinfer::nano_mqa_prefill_check(d); *e) {
       std::printf("prefill check: %s\n", e);
       std::exit(1);
     }
-    b70::nano_mqa_prefill(G.q, d).wait();
+    crocinfer::nano_mqa_prefill(G.q, d).wait();
     G.get_cache(img, pos0, pos0 + T);
     const AppendCmp ac = check_append(host, img, r, pos0, w);
     tot.kv += ac.kv, tot.ik += ac.ik, tot.iks += ac.iks;
-    const b70::NanoMqaSelection sel = b70::nano_mqa_prefill_selection(G.psc, CAP, G.pmax, G.ppass);
+    const crocinfer::NanoMqaSelection sel = crocinfer::nano_mqa_prefill_selection(G.psc, CAP, G.pmax, G.ppass);
     std::vector<int32_t> list = tu::download(G.q, sel.list, static_cast<size_t>(T) * TOPK);
     std::vector<int32_t> cnt = tu::download(G.q, sel.count, T);
     std::vector<uint16_t> out = tu::download(G.q, G.out, static_cast<size_t>(T) * QH * HD);
@@ -406,7 +406,7 @@ void time_decode(Gpu& G, int P0, int T, Flush& flush) {
   std::vector<int32_t> pos(T);
   for (int t = 0; t < T; ++t) pos[t] = P0 + t;
   G.q.memcpy(G.pos, pos.data(), T * 4).wait();
-  b70::NanoMqaDecode d;
+  crocinfer::NanoMqaDecode d;
   d.T = T;
   d.pos = G.pos;
   d.in = G.inputs();
@@ -418,7 +418,7 @@ void time_decode(Gpu& G, int P0, int T, Flush& flush) {
   for (int it = 0; it < 12; ++it) {
     flush();
     std::vector<sycl::event> ev;
-    b70::nano_mqa_decode(G.q, d, &ev);
+    crocinfer::nano_mqa_decode(G.q, d, &ev);
     G.q.wait();
     if (it < 2) continue;
     span.push_back(span_us(ev));
@@ -433,7 +433,7 @@ void time_decode(Gpu& G, int P0, int T, Flush& flush) {
     gr.begin_recording(G.q);
     for (int i = 0; i < n; ++i) {
       flush();
-      if (with) b70::nano_mqa_decode(G.q, d);
+      if (with) crocinfer::nano_mqa_decode(G.q, d);
     }
     gr.end_recording(G.q);
     auto ex = gr.finalize();
@@ -459,7 +459,7 @@ void time_prefill(Gpu& G, int prompt, int chunk) {
     const int T = std::min(chunk, prompt - p0);
     Rows r = make_rows(T, 1234 + p0);
     G.upload(r);
-    b70::NanoMqaPrefill d;
+    crocinfer::NanoMqaPrefill d;
     d.T = T;
     d.pos0 = p0;
     d.in = G.inputs();
@@ -469,7 +469,7 @@ void time_prefill(Gpu& G, int prompt, int chunk) {
     d.rows_per_pass = G.ppass;
     d.out = G.out;
     std::vector<sycl::event> ev;
-    b70::nano_mqa_prefill(G.q, d, &ev);
+    crocinfer::nano_mqa_prefill(G.q, d, &ev);
     G.q.wait();
     tot += span_us(ev);
     parts[2] += tu::event_us(ev.back());
@@ -505,10 +505,10 @@ int main(int argc, char** argv) {
 
   const int PMAX = 8192, PPASS = 128;
   Gpu G{q};
-  G.kv = sycl::malloc_device<uint8_t>(static_cast<size_t>(CAP) * b70::kNanoKvRowBf16, q);
+  G.kv = sycl::malloc_device<uint8_t>(static_cast<size_t>(CAP) * crocinfer::kNanoKvRowBf16, q);
   G.ik = sycl::malloc_device<uint8_t>(static_cast<size_t>(CAP) * ID, q);
   G.iks = sycl::malloc_device<float>(CAP, q);
-  const size_t dbytes = b70::nano_mqa_decode_scratch_bytes(CAP, 128), pbytes = b70::nano_mqa_prefill_scratch_bytes(CAP, PMAX, PPASS);
+  const size_t dbytes = crocinfer::nano_mqa_decode_scratch_bytes(CAP, 128), pbytes = crocinfer::nano_mqa_prefill_scratch_bytes(CAP, PMAX, PPASS);
   std::printf("scratch: decode %.1f MB, prefill %.1f MB (max %d rows, %d per pass)\n", dbytes / 1e6, pbytes / 1e6, PMAX, PPASS);
   G.dsc = sycl::malloc_device<uint8_t>(dbytes, q);
   G.psc = sycl::malloc_device<uint8_t>(pbytes, q);
@@ -599,11 +599,11 @@ int run_dumps(sycl::queue& q, const std::string& dir, const std::string& knorm, 
   const int cap = 8192;
   Gpu G{q};
   G.cap = cap;
-  G.kv = sycl::malloc_device<uint8_t>(static_cast<size_t>(cap) * b70::kNanoKvRowFp8, q);
+  G.kv = sycl::malloc_device<uint8_t>(static_cast<size_t>(cap) * crocinfer::kNanoKvRowFp8, q);
   G.ik = sycl::malloc_device<uint8_t>(static_cast<size_t>(cap) * ID, q);
   G.iks = sycl::malloc_device<float>(cap, q);
   const int PMAX = 4096, PPASS = 128;
-  const size_t dbytes = b70::nano_mqa_decode_scratch_bytes(cap), pbytes = b70::nano_mqa_prefill_scratch_bytes(cap, PMAX, PPASS);
+  const size_t dbytes = crocinfer::nano_mqa_decode_scratch_bytes(cap), pbytes = crocinfer::nano_mqa_prefill_scratch_bytes(cap, PMAX, PPASS);
   G.dsc = sycl::malloc_device<uint8_t>(dbytes, q);
   G.psc = sycl::malloc_device<uint8_t>(pbytes, q);
   q.memset(G.dsc, 0, dbytes);
@@ -661,7 +661,7 @@ int run_dumps(sycl::queue& q, const std::string& dir, const std::string& knorm, 
         r.ki = tobf(to_float(load_npy(P + "indexer.k_pre.npy")));
         r.wi = tobf(to_float(load_npy(P + "indexer.w_raw.npy")));
         G.upload(r);
-        b70::NanoMqaInputs in = G.inputs();
+        crocinfer::NanoMqaInputs in = G.inputs();
         if (oracle_keys) {  // the dump's own fp8 indexer keys (requantizing them is exact)
           const std::vector<float> rk = to_float(load_npy(P + "indexer.k.npy"));
           for (int t = 0; t < L; ++t) okeys.put_ik(pos0 + t, &rk[static_cast<size_t>(t) * ID]);
@@ -672,7 +672,7 @@ int run_dumps(sycl::queue& q, const std::string& dir, const std::string& knorm, 
         const bool pre = std::string(st) == "prefill";
         std::vector<int32_t> list, cnt;
         if (pre) {
-          b70::NanoMqaPrefill d;
+          crocinfer::NanoMqaPrefill d;
           d.T = L;
           d.pos0 = pos0;
           d.in = in;
@@ -681,27 +681,27 @@ int run_dumps(sycl::queue& q, const std::string& dir, const std::string& knorm, 
           d.max_rows = PMAX;
           d.rows_per_pass = PPASS;
           d.out = G.out;
-          if (const char* e = b70::nano_mqa_prefill_check(d); *e) {
+          if (const char* e = crocinfer::nano_mqa_prefill_check(d); *e) {
             std::printf("prefill check: %s\n", e);
             return 1;
           }
-          b70::nano_mqa_prefill(q, d).wait();
-          const b70::NanoMqaSelection sel = b70::nano_mqa_prefill_selection(G.psc, cap, PMAX, PPASS);
+          crocinfer::nano_mqa_prefill(q, d).wait();
+          const crocinfer::NanoMqaSelection sel = crocinfer::nano_mqa_prefill_selection(G.psc, cap, PMAX, PPASS);
           list = tu::download(q, sel.list, static_cast<size_t>(L) * TOPK);
           cnt = tu::download(q, sel.count, L);
         } else {
           std::vector<int32_t> pos(L);
           for (int t = 0; t < L; ++t) pos[t] = pos0 + t;
           q.memcpy(G.pos, pos.data(), L * 4).wait();
-          b70::NanoMqaDecode d;
+          crocinfer::NanoMqaDecode d;
           d.T = L;
           d.pos = G.pos;
           d.in = in;
           d.cache = G.cache();
           d.scratch = G.dsc;
           d.out = G.out;
-          b70::nano_mqa_decode(q, d).wait();
-          const b70::NanoMqaSelection sel = b70::nano_mqa_decode_selection(G.dsc, cap);
+          crocinfer::nano_mqa_decode(q, d).wait();
+          const crocinfer::NanoMqaSelection sel = crocinfer::nano_mqa_decode_selection(G.dsc, cap);
           list = tu::download(q, sel.list, static_cast<size_t>(L) * TOPK);
           cnt = tu::download(q, sel.count, L);
         }
@@ -725,7 +725,7 @@ int run_dumps(sycl::queue& q, const std::string& dir, const std::string& knorm, 
             }
           if (!pre) {
             int ld = 0;
-            const float* sd = b70::nano_mqa_decode_scores(G.dsc, cap, &ld);
+            const float* sd = crocinfer::nano_mqa_decode_scores(G.dsc, cap, &ld);
             for (int t = 0; t < L; ++t) {
               if (pos0 + t + 1 <= TOPK) continue;
               std::vector<float> gs = tu::download(q, sd + static_cast<size_t>(t) * ld, pos0 + t + 1);

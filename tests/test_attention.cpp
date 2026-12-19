@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Gated GQA attention of one rank (b70::attn_prep + b70::attention) against a CPU reference of
+// Gated GQA attention of one rank (crocinfer::attn_prep + crocinfer::attention) against a CPU reference of
 // Qwen3_5Attention / Qwen4ExpTextAttention: q/k zero-centred head norms, partial RoPE (64 of 256 dims,
 // bf16 cos/sin, bf16 rounding of each product and the sum), KV cache append, softmax(q k^T / 16) v
 // over dense causal keys or a QSA selection (blocks of 4 + the tail), sigmoid output gate.
 // Also checks the host RoPE table against torch values. Decode timings for M = 1..8.
 //
 //   test_attention [iters]
-#include "b70/attention.h"
+#include "crocinfer/attention.h"
 
 #include "ref_util.h"
 
@@ -30,7 +30,7 @@ const TorchRope kTorchRope[] = {
 };
 
 using ref::r;
-constexpr int D = b70::kHeadDim, HQ = b70::kQPerKv, RD = b70::kRopeDim;
+constexpr int D = crocinfer::kHeadDim, HQ = crocinfer::kQPerKv, RD = crocinfer::kRopeDim;
 
 // CPU: norm + rope of one 256 row, as HF
 void ref_norm_rope(const float* x, const float* w, const uint16_t* cs, float* y) {
@@ -80,9 +80,9 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   int32_t* d_pos = ref::to_dev(q, pos);
   uint16_t* d_q = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * HQ * D, q);
   uint16_t* d_out = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * HQ * D, q);
-  float* d_scr = sycl::malloc_device<float>(b70::attn_scratch_floats(M, c.parts), q);
-  uint32_t* d_ctr = sycl::malloc_device<uint32_t>(b70::attn_counter_words(M), q);
-  q.memset(d_ctr, 0, b70::attn_counter_words(M) * 4).wait();
+  float* d_scr = sycl::malloc_device<float>(crocinfer::attn_scratch_floats(M, c.parts), q);
+  uint32_t* d_ctr = sycl::malloc_device<uint32_t>(crocinfer::attn_counter_words(M), q);
+  q.memset(d_ctr, 0, crocinfer::attn_counter_words(M) * 4).wait();
 
   // selection: per query a random sorted subset of its complete blocks (budget 512)
   const int kBudget = 512;
@@ -101,9 +101,9 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   }
   int32_t* d_blocks = ref::to_dev(q, blocks);
   int32_t* d_cnt = ref::to_dev(q, cnt);
-  b70::AttnSelection sel{d_blocks, d_cnt, kBudget};
+  crocinfer::AttnSelection sel{d_blocks, d_cnt, kBudget};
 
-  b70::AttnPrepDesc pd;
+  crocinfer::AttnPrepDesc pd;
   pd.M = M;
   pd.pos = d_pos;
   pd.qg = d_qg;
@@ -118,7 +118,7 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   pd.q_out = d_q;
   pd.k_cache = d_kc;
   pd.v_cache = d_vc;
-  b70::AttnDesc ad;
+  crocinfer::AttnDesc ad;
   ad.M = M;
   ad.pos = d_pos;
   ad.q = d_q;
@@ -132,8 +132,8 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   ad.scratch = d_scr;
   ad.counters = d_ctr;
   ad.bf16_probs = false;  // strict check first; the default (bf16 probabilities) is checked below
-  b70::attn_prep(q, pd);
-  b70::attention(q, ad);
+  crocinfer::attn_prep(q, pd);
+  crocinfer::attention(q, ad);
   q.wait();
 
   // CPU reference
@@ -202,7 +202,7 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   eo.print("gated attention out");
   // default path: probabilities rounded to bf16 before P V (as the oracle), vs the same exact reference
   ad.bf16_probs = true;
-  b70::attention(q, ad).wait();
+  crocinfer::attention(q, ad).wait();
   auto gob = ref::from_dev(q, d_out, want.size());
   ref::Err eob;
   for (size_t i = 0; i < gob.size(); ++i) eob.add(ref::bf(gob[i]), want[i]);
@@ -211,18 +211,18 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
                   eo.rel_rms() < 4e-3 && eob.max_abs < 3e-2 && eob.rel_rms() < 8e-3;
   if (c.timed) {
     auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
-      e.push_back(b70::attn_prep(q, pd));
-      b70::attention(q, ad, &e);
+      e.push_back(crocinfer::attn_prep(q, pd));
+      crocinfer::attention(q, ad, &e);
     });
     std::printf("  time: prep %.1f + attention %.1f = %.1f us (median kernels, span %.1f)\n", t.per_kernel[0],
                 t.per_kernel[1], t.kernels_us, t.span_us);
-    if (std::getenv("B70_ATTN_SWEEP")) {
+    if (std::getenv("CROCINFER_ATTN_SWEEP")) {
       for (int parts : {4, 8, 16, 24, 32, 48, 64, 96, 128}) {
-        b70::AttnDesc a2 = ad;
+        crocinfer::AttnDesc a2 = ad;
         a2.parts = parts;
-        float* scr2 = sycl::malloc_device<float>(b70::attn_scratch_floats(M, parts), q);
+        float* scr2 = sycl::malloc_device<float>(crocinfer::attn_scratch_floats(M, parts), q);
         a2.scratch = scr2;
-        auto t2 = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) { b70::attention(q, a2, &e); });
+        auto t2 = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) { crocinfer::attention(q, a2, &e); });
         std::printf("    parts %3d: attention %.1f us\n", parts, t2.kernels_us);
         sycl::free(scr2, q);
       }
@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
   bool ok = true;
   // RoPE table vs torch
   const int cap = 262144;
-  auto rope = b70::rope_table_bf16(cap);
+  auto rope = crocinfer::rope_table_bf16(cap);
   {
     int bad = 0, total = 0;
     for (const auto& t : kTorchRope)
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
   }
   uint16_t* d_rope = ref::to_dev(q, rope);
   const int cache_cap = 40000;
-  if (std::getenv("B70_ATTN_FIXED")) {  // fixed costs: keys per query vs parts
+  if (std::getenv("CROCINFER_ATTN_FIXED")) {  // fixed costs: keys per query vs parts
     for (const Case& c : std::vector<Case>{{0, 1, false, 1, true},
                                            {63, 1, false, 1, true},
                                            {127, 1, false, 1, true},

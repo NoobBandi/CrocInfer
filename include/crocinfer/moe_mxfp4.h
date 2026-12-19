@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 struct MoeMxfp4Shape {
   int M;     // tokens (decode: 1..8, prefill: any >= 1)
@@ -73,4 +73,4 @@ size_t moe_mxfp4_prefill_workspace_bytes(const MoeMxfp4Shape& s, int chunk = 0);
 sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a, int chunk = 0,
                               std::vector<sycl::event>* ev = nullptr);
 
-}  // namespace b70
+}  // namespace crocinfer

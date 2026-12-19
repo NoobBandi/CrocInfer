@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prefill attention on DPAS, see attention_prefill in include/b70/attention.h.
+// Prefill attention on DPAS, see attention_prefill in include/crocinfer/attention.h.
 //
 // One thread per query token; its 8 query heads (which share the rank's KV head) are the 8 rows of
 // every DPAS. The thread walks the keys 0 .. pos in tiles of 32 and skips the tiles in which it
@@ -13,16 +13,16 @@
 //   out = bf16(bf16(O / l) * bf16(sigmoid(gate))), as attention().
 // The 2D loads read cache rows < pos0 + M only (rows past the surface read as zero), so stale rows of
 // the cache never reach a product.
-#include "b70/attention.h"
+#include "crocinfer/attention.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <limits>
 
-#include "b70/qsa.h"
+#include "crocinfer/qsa.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -208,4 +208,4 @@ sycl::event attention_prefill(sycl::queue& q, const AttnPrefillDesc& d) {
   return q.parallel_for(sycl::nd_range<1>(n, kThreadsPerWg), AttnPrefillKernel{p});
 }
 
-}  // namespace b70
+}  // namespace crocinfer

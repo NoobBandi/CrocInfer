@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// BF16-weight decode GEMV, see include/b70/gemv_nk.h.
-#include "b70/gemv_nk.h"
+// BF16-weight decode GEMV, see include/crocinfer/gemv_nk.h.
+#include "crocinfer/gemv_nk.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -15,11 +15,11 @@ namespace syclex = sycl::ext::oneapi::experimental;
 constexpr int kWg = 128;
 
 struct Params {  // pointers carry the global qualifier in device code (see kcommon.h)
-  const B70_GLOBAL uint16_t* x;
-  const B70_GLOBAL uint16_t* w;
-  B70_GLOBAL float* yf;
-  B70_GLOBAL uint16_t* yb;
-  const B70_GLOBAL float* scale;
+  const CROCINFER_GLOBAL uint16_t* x;
+  const CROCINFER_GLOBAL uint16_t* w;
+  CROCINFER_GLOBAL float* yf;
+  CROCINFER_GLOBAL uint16_t* yb;
+  const CROCINFER_GLOBAL float* scale;
   int ldx, ldy, K, N, round;
 };
 
@@ -38,7 +38,7 @@ struct Kernel {
   }
 
   template <int UU>
-  void step(const B70_GLOBAL uint16_t* const* wrow, const B70_GLOBAL uint16_t* xrow, int i,
+  void step(const CROCINFER_GLOBAL uint16_t* const* wrow, const CROCINFER_GLOBAL uint16_t* xrow, int i,
             float (&acc)[RS][M]) const {
     sycl::uint4 wv[RS][UU], xv[M][UU];
 #pragma unroll
@@ -73,11 +73,11 @@ struct Kernel {
     const int row0 = static_cast<int>(it.get_group(0)) * ROWS + rg * RS;
     const int kslice = p.K / KSW;            // elements per K slice
     const int cpl = kslice / (16 * 8);       // 16-byte chunks per lane per row
-    const B70_GLOBAL uint16_t* wrow[RS];
+    const CROCINFER_GLOBAL uint16_t* wrow[RS];
 #pragma unroll
     for (int r = 0; r < RS; ++r)
       wrow[r] = p.w + static_cast<size_t>(sycl::min(row0 + r, p.N - 1)) * p.K + ks * kslice + ln * 8;
-    const B70_GLOBAL uint16_t* xrow = p.x + ks * kslice + ln * 8;
+    const CROCINFER_GLOBAL uint16_t* xrow = p.x + ks * kslice + ln * 8;
 
     float acc[RS][M];
 #pragma unroll
@@ -89,7 +89,7 @@ struct Kernel {
     for (; i + U <= cpl; i += U) step<U>(wrow, xrow, i, acc);
     for (; i < cpl; ++i) step<1>(wrow, xrow, i, acc);
 
-    B70_LOCAL float* sm = (B70_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
 #pragma unroll
     for (int r = 0; r < RS; ++r)
 #pragma unroll
@@ -101,7 +101,7 @@ struct Kernel {
       float v = 0.f;
 #pragma unroll
       for (int q = 0; q < KSW; ++q) {
-        const B70_LOCAL float* src = sm + ((g * KSW + q) * (RS * M) + j) * 16;
+        const CROCINFER_LOCAL float* src = sm + ((g * KSW + q) * (RS * M) + j) * 16;
 #pragma unroll
         for (int e = 0; e < 16; ++e) v += src[e];
       }
@@ -176,4 +176,4 @@ sycl::event gemv_bf16(sycl::queue& q, const GemvBf16& d, const GemvBf16Config& c
   }
 }
 
-}  // namespace b70
+}  // namespace crocinfer

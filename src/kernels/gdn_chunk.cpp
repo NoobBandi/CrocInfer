@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Chunked gated delta rule for prefill: the math of include/b70/gdn.h over chunks of 64 tokens.
+// Chunked gated delta rule for prefill: the math of include/crocinfer/gdn.h over chunks of 64 tokens.
 //
 // With cumulative log decays c_t inside a chunk (gamma_t = e^{c_t}), the state S0 before it, and
 // q, k l2-normalised (q also / sqrt(128)), the recurrence S_t = e^{g_t} S_{t-1} + k_t d_t^T,
@@ -34,7 +34,7 @@
 
 #include "kcommon.h"
 
-namespace b70::gdn_chunk {
+namespace crocinfer::gdn_chunk {
 namespace {
 
 using namespace kc;
@@ -47,23 +47,23 @@ constexpr int kRow = kD + 8;  // bf16 SLM row pitch of the q / k / v tiles (16-b
 constexpr int kVS = 16;       // state columns per scan work-group
 
 struct Params {  // pointers carry the global qualifier in device code (see kcommon.h)
-  const B70_GLOBAL uint16_t* qkv;
-  const B70_GLOBAL uint16_t* z;
-  const B70_GLOBAL uint16_t* a;
-  const B70_GLOBAL uint16_t* b;
-  const B70_GLOBAL uint16_t* conv_w;
-  const B70_GLOBAL uint16_t* A_log;
-  const B70_GLOBAL uint16_t* dt_bias;
-  const B70_GLOBAL uint16_t* norm_w;
-  B70_GLOBAL uint16_t* conv_state;
-  B70_GLOBAL float* state;
-  B70_GLOBAL uint16_t* out;
-  B70_GLOBAL float* o_ws;
-  B70_GLOBAL float* U;
-  B70_GLOBAL float* W;
-  B70_GLOBAL float* P;
-  B70_GLOBAL float* SC;
-  B70_GLOBAL uint16_t* QK;
+  const CROCINFER_GLOBAL uint16_t* qkv;
+  const CROCINFER_GLOBAL uint16_t* z;
+  const CROCINFER_GLOBAL uint16_t* a;
+  const CROCINFER_GLOBAL uint16_t* b;
+  const CROCINFER_GLOBAL uint16_t* conv_w;
+  const CROCINFER_GLOBAL uint16_t* A_log;
+  const CROCINFER_GLOBAL uint16_t* dt_bias;
+  const CROCINFER_GLOBAL uint16_t* norm_w;
+  CROCINFER_GLOBAL uint16_t* conv_state;
+  CROCINFER_GLOBAL float* state;
+  CROCINFER_GLOBAL uint16_t* out;
+  CROCINFER_GLOBAL float* o_ws;
+  CROCINFER_GLOBAL float* U;
+  CROCINFER_GLOBAL float* W;
+  CROCINFER_GLOBAL float* P;
+  CROCINFER_GLOBAL float* SC;
+  CROCINFER_GLOBAL uint16_t* QK;
   int ld_qkv, ld_z, ld_a, ld_b, ld_out;
   int T, Hk, Hv, C, NC;
   float eps;
@@ -117,15 +117,15 @@ struct IntraKernel {
   }
 
   void operator()(sycl::nd_item<1> it) const {
-    B70_LOCAL float* sm = (B70_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-    B70_LOCAL uint16_t* xs = (B70_LOCAL uint16_t*)sm;  // [3][64][kRow] q, k, v
-    B70_LOCAL float* Lt = sm;                          // [64 i][64 t] = L[t][i], over the q tile
-    B70_LOCAL float* gv = sm + kVecF;                  // g_t
-    B70_LOCAL float* bv = gv + kC;                     // beta_t
-    B70_LOCAL float* cv = bv + kC;                     // c_t
-    B70_LOCAL float* fq = cv + kC;                     // q factor (l2, 1 / sqrt(128))
-    B70_LOCAL float* fk = fq + kC;                     // k factor
-    B70_LOCAL float* gm = fk + kC;                     // gamma_t
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL uint16_t* xs = (CROCINFER_LOCAL uint16_t*)sm;  // [3][64][kRow] q, k, v
+    CROCINFER_LOCAL float* Lt = sm;                          // [64 i][64 t] = L[t][i], over the q tile
+    CROCINFER_LOCAL float* gv = sm + kVecF;                  // g_t
+    CROCINFER_LOCAL float* bv = gv + kC;                     // beta_t
+    CROCINFER_LOCAL float* cv = bv + kC;                     // c_t
+    CROCINFER_LOCAL float* fq = cv + kC;                     // q factor (l2, 1 / sqrt(128))
+    CROCINFER_LOCAL float* fk = fq + kC;                     // k factor
+    CROCINFER_LOCAL float* gm = fk + kC;                     // gamma_t
     const int l = static_cast<int>(it.get_local_id(0));
     const int wg = static_cast<int>(it.get_group(0));
     const int c = wg / p.Hv, h = wg % p.Hv, kh = h / kHpk;
@@ -144,12 +144,12 @@ struct IntraKernel {
 #pragma unroll
       for (int r = 0; r < 16; ++r) {  // rows ta - 3 .. ta + 12; past T re-read row T - 1 (outputs zeroed)
         const int tau = sycl::min(t0 + ta - 3 + r, p.T - 1);
-        const B70_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
+        const CROCINFER_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
                                                  : p.qkv + static_cast<size_t>(tau) * p.ld_qkv + cg;
         xr[r] = ld16(ptr);
       }
-      B70_LOCAL uint16_t* dst = xs + tile * kC * kRow + col;
-      B70_GLOBAL uint16_t* gdst = p.QK + ((static_cast<size_t>(c) * p.Hk + kh) * 2 + tile) * kC * kD + col;
+      CROCINFER_LOCAL uint16_t* dst = xs + tile * kC * kRow + col;
+      CROCINFER_GLOBAL uint16_t* gdst = p.QK + ((static_cast<size_t>(c) * p.Hk + kh) * 2 + tile) * kC * kD + col;
       const bool to_global = tile < 2 && h % kHpk == 0;  // one of the two value heads stores q / k
 #pragma unroll
       for (int j = 0; j < 13; ++j) {
@@ -166,8 +166,8 @@ struct IntraKernel {
             y8[e] = tt < n ? y * fast_sigmoid(y) : 0.f;
           }
           const sycl::uint4 pk(pack2(y8[0], y8[1]), pack2(y8[2], y8[3]), pack2(y8[4], y8[5]), pack2(y8[6], y8[7]));
-          *reinterpret_cast<B70_LOCAL sycl::uint4*>(dst + tt * kRow) = pk;
-          if (to_global) B70_GU4(gdst + tt * kD) = pk;
+          *reinterpret_cast<CROCINFER_LOCAL sycl::uint4*>(dst + tt * kRow) = pk;
+          if (to_global) CROCINFER_GU4(gdst + tt * kD) = pk;
         }
       }
     }
@@ -188,12 +188,12 @@ struct IntraKernel {
     // ---- l2 factors (two lanes per vector: q rows 0..63, then k rows), cumulative decays --------
     {
       const int vi = l / 2, half = l % 2;
-      const B70_LOCAL uint16_t* row = xs + vi * kRow + half * 64;  // the k tile follows the q tile
+      const CROCINFER_LOCAL uint16_t* row = xs + vi * kRow + half * 64;  // the k tile follows the q tile
       float acc = 0.f;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         float f[8];
-        unpack8(*reinterpret_cast<const B70_LOCAL sycl::uint4*>(row + e * 8), f);
+        unpack8(*reinterpret_cast<const CROCINFER_LOCAL sycl::uint4*>(row + e * 8), f);
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc += f[i] * f[i];
       }
@@ -220,18 +220,18 @@ struct IntraKernel {
 #pragma unroll
     for (int e = 0; e < 16; ++e) gk[e] = 0.f, gq[e] = 0.f;
     if (bi <= bt) {
-      const B70_LOCAL uint16_t* qt = xs + 4 * bt * kRow;
-      const B70_LOCAL uint16_t* kt = xs + kC * kRow + 4 * bt * kRow;
-      const B70_LOCAL uint16_t* ki = xs + kC * kRow + 4 * bi * kRow;
+      const CROCINFER_LOCAL uint16_t* qt = xs + 4 * bt * kRow;
+      const CROCINFER_LOCAL uint16_t* kt = xs + kC * kRow + 4 * bt * kRow;
+      const CROCINFER_LOCAL uint16_t* ki = xs + kC * kRow + 4 * bi * kRow;
 #pragma unroll 2
       for (int s = 0; s < 32; ++s) {
         const int e = ((s + bi) & 31) * 4;  // rotated per lane: no SLM bank conflicts
         float aq[4][4], ak[4][4], bk[4][4];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          const sycl::uint2 vq = *reinterpret_cast<const B70_LOCAL sycl::uint2*>(qt + r * kRow + e);
-          const sycl::uint2 vk = *reinterpret_cast<const B70_LOCAL sycl::uint2*>(kt + r * kRow + e);
-          const sycl::uint2 vi = *reinterpret_cast<const B70_LOCAL sycl::uint2*>(ki + r * kRow + e);
+          const sycl::uint2 vq = *reinterpret_cast<const CROCINFER_LOCAL sycl::uint2*>(qt + r * kRow + e);
+          const sycl::uint2 vk = *reinterpret_cast<const CROCINFER_LOCAL sycl::uint2*>(kt + r * kRow + e);
+          const sycl::uint2 vi = *reinterpret_cast<const CROCINFER_LOCAL sycl::uint2*>(ki + r * kRow + e);
           aq[r][0] = bf16_lo(vq[0]), aq[r][1] = bf16_hi(vq[0]), aq[r][2] = bf16_lo(vq[1]), aq[r][3] = bf16_hi(vq[1]);
           ak[r][0] = bf16_lo(vk[0]), ak[r][1] = bf16_hi(vk[0]), ak[r][2] = bf16_lo(vk[1]), ak[r][3] = bf16_hi(vk[1]);
           bk[r][0] = bf16_lo(vi[0]), bk[r][1] = bf16_hi(vi[0]), bk[r][2] = bf16_lo(vi[1]), bk[r][3] = bf16_hi(vi[1]);
@@ -250,7 +250,7 @@ struct IntraKernel {
     slm_barrier(it);  // the q tile is dead from here: L^T goes over it
 
     {  // P (zero above the diagonal) to global, L^T to SLM
-      B70_GLOBAL float* Pg = p.P + ch * kC * kC;
+      CROCINFER_GLOBAL float* Pg = p.P + ch * kC * kC;
 #pragma unroll
       for (int rt = 0; rt < 4; ++rt) {
         const int t = 4 * bt + rt;
@@ -265,11 +265,11 @@ struct IntraKernel {
             if (i < t) Lt[i * kC + t] = bv[t] * (dec * fk[t] * fk[i] * gk[rt * 4 + ri]);
           }
         }
-        B70_G4(Pg + t * kC + 4 * bi) = sycl::float4(pv[0], pv[1], pv[2], pv[3]);
+        CROCINFER_G4(Pg + t * kC + 4 * bi) = sycl::float4(pv[0], pv[1], pv[2], pv[3]);
       }
     }
     if (l < kC) {  // per-token factors for the scan
-      B70_GLOBAL float* sc = p.SC + ch * 4 * kC;
+      CROCINFER_GLOBAL float* sc = p.SC + ch * 4 * kC;
       sc[l] = gm[l] * fq[l];
       sc[kC + l] = sycl::native::exp(cv[kC - 1] - cv[l]) * fk[l];
       if (l == 0) sc[2 * kC] = gm[kC - 1];
@@ -280,7 +280,7 @@ struct IntraKernel {
     {
       const bool isu = l < kD;
       const int col = l % kD;
-      const B70_LOCAL uint16_t* src = xs + (isu ? 2 : 1) * kC * kRow + col;
+      const CROCINFER_LOCAL uint16_t* src = xs + (isu ? 2 : 1) * kC * kRow + col;
       float X[kC];
 #pragma unroll
       for (int t = 0; t < kC; ++t) {
@@ -291,13 +291,13 @@ struct IntraKernel {
       for (int t = 0; t < kC - 1; ++t) {  // right-looking: X_t is final, update every later row
 #pragma unroll
         for (int u = (t + 1) / 4 * 4; u < kC; u += 4) {
-          const sycl::float4 l4 = B70_CL4(Lt + t * kC + u);
+          const sycl::float4 l4 = CROCINFER_CL4(Lt + t * kC + u);
 #pragma unroll
           for (int x = 0; x < 4; ++x)
             if (u + x > t) X[u + x] -= l4[x] * X[t];
         }
       }
-      B70_GLOBAL float* dst = (isu ? p.U : p.W) + ch * kC * kD + col;
+      CROCINFER_GLOBAL float* dst = (isu ? p.U : p.W) + ch * kC * kD + col;
 #pragma unroll
       for (int t = 0; t < kC; ++t) dst[t * kD] = X[t];
     }
@@ -321,10 +321,10 @@ struct ScanKernel {
   }
 
   void operator()(sycl::nd_item<1> it) const {
-    B70_LOCAL float* sm = (B70_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
-    B70_LOCAL float* red = sm;
-    B70_LOCAL float* dsm = sm + kRedF;
-    B70_LOCAL float* osm = dsm + kC * kVS;
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* red = sm;
+    CROCINFER_LOCAL float* dsm = sm + kRedF;
+    CROCINFER_LOCAL float* osm = dsm + kC * kVS;
     auto sgp = it.get_sub_group();
     const int l = static_cast<int>(it.get_local_id(0));
     // sub-group id, not l / 16: the compiler must see that kb is uniform, so that the W / Q / K / P
@@ -335,29 +335,29 @@ struct ScanKernel {
     const int h = wg / (kD / kVS), v0 = (wg % (kD / kVS)) * kVS, kh = h / kHpk;
 
     float st[16];
-    B70_GLOBAL float* srow = p.state + (static_cast<size_t>(h) * kD + v0 + ln) * kD + kb;
+    CROCINFER_GLOBAL float* srow = p.state + (static_cast<size_t>(h) * kD + v0 + ln) * kD + kb;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const sycl::float4 v = B70_CG4(srow + 4 * j);
+      const sycl::float4 v = CROCINFER_CG4(srow + 4 * j);
       st[4 * j] = v[0], st[4 * j + 1] = v[1], st[4 * j + 2] = v[2], st[4 * j + 3] = v[3];
     }
 
     float wv[16], qv[16];  // W / Q rows k = kb + ln of the current 16-token block
     uint16_t kq[16];       // K rows of the current block of the state update
     {
-      const B70_GLOBAL float* W0 = p.W + static_cast<size_t>(h) * kC * kD + kb + ln;
-      const B70_GLOBAL uint16_t* Q0 = p.QK + static_cast<size_t>(kh) * 2 * kC * kD + kb + ln;
+      const CROCINFER_GLOBAL float* W0 = p.W + static_cast<size_t>(h) * kC * kD + kb + ln;
+      const CROCINFER_GLOBAL uint16_t* Q0 = p.QK + static_cast<size_t>(kh) * 2 * kC * kD + kb + ln;
 #pragma unroll
       for (int u = 0; u < 16; ++u) wv[u] = W0[u * kD], qv[u] = bf16_to_float(Q0[u * kD]);
     }
     for (int c = 0; c < p.NC; ++c) {
       const size_t ch = static_cast<size_t>(c) * p.Hv + h;
-      const B70_GLOBAL float* Ug = p.U + ch * kC * kD + v0;
-      const B70_GLOBAL float* Wg = p.W + ch * kC * kD + kb + ln;
-      const B70_GLOBAL float* Pg = p.P + ch * kC * kC;
-      const B70_GLOBAL float* sc = p.SC + ch * 4 * kC;
-      const B70_GLOBAL uint16_t* Qg = p.QK + (static_cast<size_t>(c) * p.Hk + kh) * 2 * kC * kD + kb + ln;
-      const B70_GLOBAL uint16_t* Kg = Qg + kC * kD;
+      const CROCINFER_GLOBAL float* Ug = p.U + ch * kC * kD + v0;
+      const CROCINFER_GLOBAL float* Wg = p.W + ch * kC * kD + kb + ln;
+      const CROCINFER_GLOBAL float* Pg = p.P + ch * kC * kC;
+      const CROCINFER_GLOBAL float* sc = p.SC + ch * 4 * kC;
+      const CROCINFER_GLOBAL uint16_t* Qg = p.QK + (static_cast<size_t>(c) * p.Hk + kh) * 2 * kC * kD + kb + ln;
+      const CROCINFER_GLOBAL uint16_t* Kg = Qg + kC * kD;
       const int t0 = c * kC, n = sycl::min(kC, p.T - t0);
 
       // Loads are issued well before their use (each global round trip is ~1 us, and only a few
@@ -451,8 +451,8 @@ struct ScanKernel {
           for (int u = 0; u < 16; ++u) kq[u] = Kg[(tb + 16 + u) * kD];
         } else if (c + 1 < p.NC) {
           const size_t nch = static_cast<size_t>(c + 1) * p.Hv + h;
-          const B70_GLOBAL float* Wn = p.W + nch * kC * kD + kb + ln;
-          const B70_GLOBAL uint16_t* Qn = p.QK + (static_cast<size_t>(c + 1) * p.Hk + kh) * 2 * kC * kD + kb + ln;
+          const CROCINFER_GLOBAL float* Wn = p.W + nch * kC * kD + kb + ln;
+          const CROCINFER_GLOBAL uint16_t* Qn = p.QK + (static_cast<size_t>(c + 1) * p.Hk + kh) * 2 * kC * kD + kb + ln;
 #pragma unroll
           for (int u = 0; u < 16; ++u) wv[u] = Wn[u * kD], qv[u] = bf16_to_float(Qn[u * kD]);
         }
@@ -466,7 +466,7 @@ struct ScanKernel {
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      B70_G4(srow + 4 * j) = sycl::float4(st[4 * j], st[4 * j + 1], st[4 * j + 2], st[4 * j + 3]);
+      CROCINFER_G4(srow + 4 * j) = sycl::float4(st[4 * j], st[4 * j + 1], st[4 * j + 2], st[4 * j + 3]);
   }
 };
 
@@ -486,14 +486,14 @@ struct NormKernel {
     const int ng = p.C / 8;
     if (gl < static_cast<size_t>(3 * ng)) {  // conv state rows = inputs T - 3 .. T - 1
       const int j = static_cast<int>(gl / ng), cg = static_cast<int>(gl % ng) * 8;
-      B70_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) =
+      CROCINFER_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) =
           ld16(p.qkv + static_cast<size_t>(p.T - 3 + j) * p.ld_qkv + cg);
     }
     const int pair = static_cast<int>(it.get_group(0)) * (kNormWg / 16) + sg;  // t * Hv + h
     if (pair >= p.T * p.Hv) return;
     const int t = pair / p.Hv, h = pair % p.Hv;
-    const B70_GLOBAL float* o = p.o_ws + static_cast<size_t>(pair) * kD + ln * 8;
-    const sycl::float4 o0 = B70_CG4(o), o1 = B70_CG4(o + 4);
+    const CROCINFER_GLOBAL float* o = p.o_ws + static_cast<size_t>(pair) * kD + ln * 8;
+    const sycl::float4 o0 = CROCINFER_CG4(o), o1 = CROCINFER_CG4(o + 4);
     const float ov[8] = {o0[0], o0[1], o0[2], o0[3], o1[0], o1[1], o1[2], o1[3]};
     float zf[8];
     unpack8(ld16(p.z + static_cast<size_t>(t) * p.ld_z + h * kD + ln * 8), zf);
@@ -508,7 +508,7 @@ struct NormKernel {
       const float w = bf16_to_float(p.norm_w[ln * 8 + i]);
       y[i] = rbf_s(w * rbf_s(ov[i] * rstd)) * fast_sigmoid(zf[i]);
     }
-    B70_GU4(p.out + static_cast<size_t>(t) * p.ld_out + h * kD + ln * 8) =
+    CROCINFER_GU4(p.out + static_cast<size_t>(t) * p.ld_out + h * kD + ln * 8) =
         sycl::uint4(pack2(y[0], y[1]), pack2(y[2], y[3]), pack2(y[4], y[5]), pack2(y[6], y[7]));
   }
 };
@@ -516,7 +516,7 @@ struct NormKernel {
 }  // namespace
 
 bool usable(const GdnShape& s, const GdnArgs& a) {
-  const char* e = std::getenv("B70_GDN_CHUNKED");  // "0": the recurrent kernel (read per call)
+  const char* e = std::getenv("CROCINFER_GDN_CHUNKED");  // "0": the recurrent kernel (read per call)
   const bool off = e && std::strcmp(e, "0") == 0;
   return !off && s.T > 8 && s.Hv == kHpk * s.Hk && !a.state_all && !a.conv_state_all && !a.debug_ts;
 }
@@ -557,7 +557,7 @@ sycl::event forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a, void* w
     cg.depends_on(e2);
     cg.parallel_for(sycl::nd_range<1>(nwg * kNormWg, kNormWg), NormKernel{p});
   });
-  if (std::getenv("B70_GDN_CHUNK_PROF")) {  // instrumentation: device time of each kernel (profiling queue)
+  if (std::getenv("CROCINFER_GDN_CHUNK_PROF")) {  // instrumentation: device time of each kernel (profiling queue)
     e3.wait();
     auto us = [](const sycl::event& e) {
       return (e.get_profiling_info<sycl::info::event_profiling::command_end>() -
@@ -568,4 +568,4 @@ sycl::event forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a, void* w
   return e3;
 }
 
-}  // namespace b70::gdn_chunk
+}  // namespace crocinfer::gdn_chunk

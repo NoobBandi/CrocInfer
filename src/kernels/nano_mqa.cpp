@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Nano sparse MQA + DSA indexer for one rank, see include/b70/nano_mqa.h.
+// Nano sparse MQA + DSA indexer for one rank, see include/crocinfer/nano_mqa.h.
 //
 // Kernels (all fixed geometry; positions read on the device in decode):
 //   append  one sub-group per (row, job): jobs K0 K1 V0 V1 (fp8 groups of 128, or the bf16 copy),
@@ -16,10 +16,10 @@
 //   list    one work-group per (row, bitmap chunk), offsets from the per-chunk counts of `bits`: the
 //           first `remaining` equal keys (lowest positions) join the keys above, written as an
 //           increasing position list (dense rows: 0..p).
-//   attn    split-K over the list in tiles of 32 keys (decode) or 64 (prefill, as b70::attention):
+//   attn    split-K over the list in tiles of 32 keys (decode) or 64 (prefill, as crocinfer::attention):
 //           scores against q in SLM, online softmax per head, P V from the tile's V rows in SLM
 //           (bf16: dequantized fp8 values are exact in bf16); a merge kernel combines the parts.
-#include "b70/nano_mqa.h"
+#include "crocinfer/nano_mqa.h"
 
 #include <algorithm>
 #include <cstring>
@@ -29,7 +29,7 @@
 #include "kcommon.h"
 #include "nano_mqa_impl.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using kc::G;
@@ -948,4 +948,4 @@ sycl::event nano_mqa_prefill(sycl::queue& q, const NanoMqaPrefill& d, std::vecto
   return e;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// BF16 row GEMV, see include/b70/gemv_bf16.h.
-#include "b70/gemv_bf16.h"
+// BF16 row GEMV, see include/crocinfer/gemv_bf16.h.
+#include "crocinfer/gemv_bf16.h"
 
 #include "dev_util.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kWg = 256;
@@ -167,4 +167,4 @@ sycl::event row_gemv(sycl::queue& q, const RowGemvDesc& d, float* part, uint32_t
   }
 }
 
-}  // namespace b70
+}  // namespace crocinfer

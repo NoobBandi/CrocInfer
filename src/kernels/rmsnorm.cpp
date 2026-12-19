@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-centred RMSNorm, see include/b70/rmsnorm.h.
+// Zero-centred RMSNorm, see include/crocinfer/rmsnorm.h.
 //
 // A work-group of 256 lanes covers 2048 elements of the flattened group list; L = min(group / 8, 256)
 // lanes share a group, each loading C = group / (8 L) chunks of 16 bytes. The sum of squares is
 // reduced through SLM (segmented tree), then every lane scales its own chunks.
-#include "b70/rmsnorm.h"
+#include "crocinfer/rmsnorm.h"
 
 #include "dev_util.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 constexpr int kWg = 256;
 constexpr int kMaxChunks = 4;  // group 8192 -> 4 chunks per lane
@@ -74,4 +74,4 @@ sycl::event rmsnorm(sycl::queue& q, const RmsNormDesc& d) {
   });
 }
 
-}  // namespace b70
+}  // namespace crocinfer

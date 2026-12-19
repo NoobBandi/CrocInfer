@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace b70::json {
+namespace crocinfer::json {
 
 Value Value::make_bool(bool b) {
   Value v;
@@ -410,4 +410,4 @@ std::string dump(const Value& v) {
   return o;
 }
 
-}  // namespace b70::json
+}  // namespace crocinfer::json

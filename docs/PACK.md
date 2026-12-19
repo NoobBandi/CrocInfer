@@ -1,6 +1,6 @@
-# b70 pack format and the Qwen4-35B-A3B tensor-parallel split
+# Pack format (.b70pack) and the Qwen4-35B-A3B tensor-parallel split
 
-`b70-pack` (src/tools/pack.cpp, rules in src/tools/pack_plan.cpp) turns the official
+`crocinfer-pack` (src/tools/pack.cpp, rules in src/tools/pack_plan.cpp) turns the official
 Qwen4-35B-A3B-FP8 safetensors checkpoint into three files:
 
 | file | content | tensors | bytes |
@@ -14,7 +14,7 @@ conversion happens at load time: every tensor is already in the layout its kerne
 
 ## Source inventory
 
-64361 tensors, 60.16 GB in 33 shards (`b70-pack --model DIR --inventory` lists every tensor;
+64361 tensors, 60.16 GB in 33 shards (`crocinfer-pack --model DIR --inventory` lists every tensor;
 `--plan` prints the full pack plan). Grouped:
 
 | group | tensors | GB | dtype / shapes |
@@ -41,7 +41,7 @@ records them in the metadata (`ple_layers`).
 
 ## Pack sizes by group
 
-From `b70-pack --plan` (tensor bytes; file sizes add < 1 MB of 4 KiB padding and directory):
+From `crocinfer-pack --plan` (tensor bytes; file sizes add < 1 MB of 4 KiB padding and directory):
 
 | category | rank0 GB | rank1 GB | host GB |
 |---|---:|---:|---:|
@@ -104,7 +104,7 @@ attention reads kv head h / 8 (`repeat_kv`), so contiguous halves keep every dep
 | tag | value | meaning | consumer |
 |---|---:|---|---|
 | `row_major` | 0 | source orientation, C order | norms, conv weights, embeddings, buffers, the n-gram table |
-| `kn` | 1 | nn.Linear weight transposed: W[K, N] row major, y = x @ W | BF16: gemv_kn (include/b70/gemv_kn.h); FP8 (`--dense-fp8`): gemv_small with `scale_per_col` |
+| `kn` | 1 | nn.Linear weight transposed: W[K, N] row major, y = x @ W | BF16: gemv_kn (include/crocinfer/gemv_kn.h); FP8 (`--dense-fp8`): gemv_small with `scale_per_col` |
 | `kn_block_scale` | 2 | F32 [K/128, N/128] scales of an FP8 KN weight | gemv_small `Desc::scale` (unused: the checkpoint has no block-FP8 dense weights) |
 | `ekn` | 3 | expert stack [E, K, N] row major | moe_decode `w13` [E, K, N2], `w2` [E, N2/2, H] |
 | `ekn_block_scale` | 4 | F32 [E, K/128, N/128] | moe_decode `s13`, `s2` |
@@ -119,7 +119,7 @@ The runtime picks the kernel per projection from the entry's dtype: BF16 `kn` ->
 ### Why KN for BF16 too (gemv_kn vs row_gemv)
 
 Every BF16 projection is stored KN. The alternative, the source orientation [N, K] read by `row_gemv`
-(include/b70/gemv_bf16.h, used by the HC and PLE layer kernels on checkpoint tensors), was measured
+(include/crocinfer/gemv_bf16.h, used by the HC and PLE layer kernels on checkpoint tensors), was measured
 against gemv_kn on the same bytes for every per-rank dense shape at M = 1, 4 and 8 (`test_gemv_kn
 bench`, card 1, weights streamed from DRAM, graph time per call): KN is faster on every shape at every
 M (1.2-2.7x; the gap grows with M because row_gemv's SIMT FMAs scale with M while gemv_kn's bf16 DPAS
@@ -155,7 +155,7 @@ skinny shapes (2048x16, 8192x4, 2048x1: 180 calls) cost ~0.4 ms per token at any
 
 ## Dense FP8 option (`--dense-fp8`)
 
-`b70-pack ... --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]` stores every BF16 KN
+`crocinfer-pack ... --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]` stores every BF16 KN
 projection that passes the filters as F8_E4M3 `kn` under its usual name plus `<name>_scale`, F32 [N],
 layout `kn_col_scale` (w[k, n] = fp8[k, n] * scale[n]), which is gemv_small's `scale_per_col` input.
 The conversion is checked bit for bit against torch's float8_e4m3fn cast by
@@ -185,7 +185,7 @@ unchanged: write it from the BF16 run or reuse it, `--ranks 0,1`).
 
 Bytes one rank reads per decode token (M = 1, main model; experts at 8 of 256 active, all four expert
 tensors scaled by 8/256; embed_tokens one row; norms and conv weights included; the n-gram table is
-read from host memory and not counted), from `b70-pack --plan`:
+read from host memory and not counted), from `crocinfer-pack --plan`:
 
 | part | BF16 pack MB | dense-FP8 pack MB |
 |---|---:|---:|
@@ -263,7 +263,7 @@ lets a reader detect a truncated file. The writer writes `<name>.partial`, fsync
 **Checksums**: CRC-32C (Castagnoli, reflected 0x82F63B78, init/xorout 0xFFFFFFFF;
 `crc32c("123456789") = 0xE3069283`), SSE4.2 instruction with a table fallback (src/io/crc32c.h). Opening a
 pack checks the header, directory and metadata CRCs and every entry's bounds, alignment and size;
-`PackFile::verify_all()` / `b70-pack --verify FILE...` re-checks every tensor's data CRC.
+`PackFile::verify_all()` / `crocinfer-pack --verify FILE...` re-checks every tensor's data CRC.
 
 **Metadata** JSON: `format` ("b70pack"), `version`, `packer`, `model` (source directory name), `rank`,
 `world`, `tensors`, `ple_layers`, `split` (a one-line description of the rules) and `config` (the source
@@ -273,9 +273,9 @@ config.json verbatim, so the runtime needs no other file for the dimensions).
 
 ```
 scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx && cmake --build build"
-B70_DOCKER_ARGS="-v $MODEL:/model:ro" scripts/run.sh build/b70-pack --model /model --plan       # dry run
-B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT:/out" scripts/run.sh "build/b70-pack --model /model --out /out && build/b70-pack --verify /out/*.b70pack"
-B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT8:/out" scripts/run.sh "build/b70-pack --model /model --out /out --ranks 0,1 --dense-fp8"
+CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro" scripts/run.sh build/crocinfer-pack --model /model --plan       # dry run
+CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT:/out" scripts/run.sh "build/crocinfer-pack --model /model --out /out && build/crocinfer-pack --verify /out/*.b70pack"
+CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT8:/out" scripts/run.sh "build/crocinfer-pack --model /model --out /out --ranks 0,1 --dense-fp8"
 tests/pack_check.py --synthetic                          # tiny random checkpoint, every tensor vs numpy
 tests/pack_check.py --synthetic --dense-fp8              # same with --dense-fp8: FP8 bytes and scales vs torch
 tests/pack_check.py --real $MODEL --pack-dir $OUT        # spot check of the real packs vs numpy (either kind)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Correctness (CPU fp64 reference) and timing of b70::gemv_mx8 on the NemoChonk Nano per-rank MXFP8
+// Correctness (CPU fp64 reference) and timing of crocinfer::gemv_mx8 on the NemoChonk Nano per-rank MXFP8
 // shapes, M = 1 .. 8, every epilogue; the XMX path (default for M >= 2) against the SIMT path and
 // the reference.
 //
@@ -21,7 +21,7 @@
 // Timing: device time of one call (event profiling), weights L2-cold: every call of a batch reads a
 // different copy of W / S from a 256 MB arena (L2 holds 16 .. 32 MB); x stays L2-resident.
 
-#include "b70/gemv_mx8.h"
+#include "crocinfer/gemv_mx8.h"
 
 #include <algorithm>
 #include <chrono>
@@ -99,8 +99,8 @@ struct Run {  // one shape's device buffers
   void* y;
 };
 
-b70::GemvMx8 desc(const Run& r, int M, Epi e, const uint8_t* w, const uint8_t* s) {
-  b70::GemvMx8 d;
+crocinfer::GemvMx8 desc(const Run& r, int M, Epi e, const uint8_t* w, const uint8_t* s) {
+  crocinfer::GemvMx8 d;
   d.M = M, d.K = r.K, d.N = r.N, d.x = r.x, d.ldx = r.K, d.w = w, d.s = s, d.y = r.y, d.ldy = r.ldy;
   d.y_bf16 = e == kBf16 || e == kAct;
   d.round_bf16 = e == kRound;
@@ -108,15 +108,15 @@ b70::GemvMx8 desc(const Run& r, int M, Epi e, const uint8_t* w, const uint8_t* s
   d.act_clamp = e == kAct ? kClamp : 0.f;
   return d;
 }
-b70::GemvMx8Config simt_cfg(const b70::GemvMx8& d) {  // the SIMT path's own choice (pre-XMX gemv_mx8_choose)
+crocinfer::GemvMx8Config simt_cfg(const crocinfer::GemvMx8& d) {  // the SIMT path's own choice (pre-XMX gemv_mx8_choose)
   if (d.K % 512 == 0 && static_cast<long>(d.N) * d.K < (8l << 20)) return {2, 2};
   return {2, 1};
 }
 
-std::vector<float> run_get(const Run& r, const b70::GemvMx8& d, const b70::GemvMx8Config& c) {
+std::vector<float> run_get(const Run& r, const crocinfer::GemvMx8& d, const crocinfer::GemvMx8Config& c) {
   const bool bf = d.y_bf16;
   r.q->memset(r.y, 0xFF, static_cast<size_t>(d.M) * r.ldy * (bf ? 2 : 4));
-  b70::gemv_mx8(*r.q, d, c).wait();
+  crocinfer::gemv_mx8(*r.q, d, c).wait();
   std::vector<float> out(static_cast<size_t>(d.M) * r.N);
   if (bf) {
     std::vector<uint16_t> h(static_cast<size_t>(d.M) * r.ldy);
@@ -150,7 +150,7 @@ double median(std::vector<double> v) {
 
 // Device time per call (us), each call of a batch on a different copy of W / S (L2-cold weights).
 double time_cfg(Gpu& g, const Run& r, uint8_t* arena, size_t stride, int ncopy, int M, Epi e,
-                const b70::GemvMx8Config& c, int reps) {
+                const crocinfer::GemvMx8Config& c, int reps) {
   const size_t wb = static_cast<size_t>(r.N) * r.K;
   const int R = std::min(ncopy, 48);
   std::vector<double> per;
@@ -160,7 +160,7 @@ double time_cfg(Gpu& g, const Run& r, uint8_t* arena, size_t stride, int ncopy, 
   do {
     for (int i = 0; i < R; ++i) {
       const uint8_t* cw = arena + static_cast<size_t>(i % ncopy) * stride;
-      b70::gemv_mx8(g.q, desc(r, M, e, cw, cw + wb), c);
+      crocinfer::gemv_mx8(g.q, desc(r, M, e, cw, cw + wb), c);
     }
     g.q.wait();
   } while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(20));
@@ -168,7 +168,7 @@ double time_cfg(Gpu& g, const Run& r, uint8_t* arena, size_t stride, int ncopy, 
     std::vector<sycl::event> ev;
     for (int i = 0; i < R; ++i) {
       const uint8_t* cw = arena + static_cast<size_t>((base + i) % ncopy) * stride;
-      ev.push_back(b70::gemv_mx8(g.q, desc(r, M, e, cw, cw + wb), c));
+      ev.push_back(crocinfer::gemv_mx8(g.q, desc(r, M, e, cw, cw + wb), c));
     }
     base += R;
     g.q.wait();
@@ -248,18 +248,18 @@ int main(int argc, char** argv) {
     if (sweep) {
       for (int M : {1, 2, 4, 8}) {
         double best = 1e30;
-        b70::GemvMx8Config bc;
+        crocinfer::GemvMx8Config bc;
         for (int nb : {1, 2})
           for (int kt : {32, 64, 128})
             for (int t = 1; t <= 32; ++t) {
-              b70::GemvMx8Config c;
+              crocinfer::GemvMx8Config c;
               c.xmx = true, c.nb = nb, c.kt = kt, c.sgs = t;
               const auto d = desc(r, M, sh.epi, r.w, r.s);
-              if (!b70::gemv_mx8_supported(d, c)) continue;
+              if (!crocinfer::gemv_mx8_supported(d, c)) continue;
               const double us = time_cfg(g, r, arena, stride, ncopy, M, sh.epi, c, 3);
               if (us < best) best = us, bc = c;
             }
-        const double base = time_cfg(g, r, arena, stride, ncopy, M, sh.epi, b70::gemv_mx8_choose(desc(r, M, sh.epi, r.w, r.s)), 3);
+        const double base = time_cfg(g, r, arena, stride, ncopy, M, sh.epi, crocinfer::gemv_mx8_choose(desc(r, M, sh.epi, r.w, r.s)), 3);
         std::printf("%-9s M=%d: best nb=%d kt=%d sgs=%d %.1f us (default %.1f us)\n", sh.name, M, bc.nb, bc.kt, bc.sgs, best, base);
       }
       sycl::free(r.w, g.q), sycl::free(r.x, g.q), sycl::free(r.add, g.q), sycl::free(r.y, g.q);
@@ -294,14 +294,14 @@ int main(int argc, char** argv) {
       std::vector<float> f32[2], pre[2];
       for (Epi e : epis) {
         const auto d = desc(r, M, e, r.w, r.s);
-        b70::GemvMx8Config cx = b70::gemv_mx8_choose(d);
+        crocinfer::GemvMx8Config cx = crocinfer::gemv_mx8_choose(d);
         if (!cx.xmx) {  // M = 1 defaults to SIMT: check the XMX path anyway
           cx.xmx = true, cx.nb = 1, cx.kt = 128, cx.sgs = 4;
         }
-        const b70::GemvMx8Config cs = simt_cfg(d);
-        const b70::GemvMx8Config cfg[2] = {cs, cx};
+        const crocinfer::GemvMx8Config cs = simt_cfg(d);
+        const crocinfer::GemvMx8Config cfg[2] = {cs, cx};
         for (int pth = 0; pth < 2; ++pth) {
-          if (!b70::gemv_mx8_supported(d, cfg[pth])) {
+          if (!crocinfer::gemv_mx8_supported(d, cfg[pth])) {
             std::printf("%s M=%d %s: unsupported config\n", sh.name, M, pth ? "xmx" : "simt");
             ok = false;
             continue;
@@ -351,7 +351,7 @@ int main(int argc, char** argv) {
       const auto d = desc(r, M, sh.epi, r.w, r.s);
       // simt, chosen, simt again: the first timing after the CPU-side checks can run on low clocks
       double ts = time_cfg(g, r, arena, stride, ncopy, M, sh.epi, simt_cfg(d), reps);
-      const auto cn = b70::gemv_mx8_choose(d);
+      const auto cn = crocinfer::gemv_mx8_choose(d);
       const double tn = time_cfg(g, r, arena, stride, ncopy, M, sh.epi, cn, reps);
       ts = std::min(ts, time_cfg(g, r, arena, stride, ncopy, M, sh.epi, simt_cfg(d), reps));
       table.push_back({sh.name, M, ts, tn});
@@ -395,10 +395,10 @@ int main(int argc, char** argv) {
       for (Epi e : {kF32, kBf16, kAdd, kAct, kRound}) {
         for (int M : {1, 3, 8}) {
           const auto d = desc(r, M, e, r.w, r.s);
-          b70::GemvMx8Config cx;
+          crocinfer::GemvMx8Config cx;
           cx.xmx = true, cx.nb = 1, cx.kt = 128, cx.sgs = 4;
           const auto ys = run_get(r, d, simt_cfg(d));
-          b70::GemvMx8Config cc = b70::gemv_mx8_choose(d);
+          crocinfer::GemvMx8Config cc = crocinfer::gemv_mx8_choose(d);
           if (!cc.xmx) cc = cx;
           const auto yx = run_get(r, d, cc);
           for (int m = 0; m < M; ++m)
@@ -419,7 +419,7 @@ int main(int argc, char** argv) {
       g.q.memcpy(r.w, w.data(), wb);
       g.q.memcpy(r.s, s.data(), sb).wait();
       auto* kn = sycl::malloc_device<uint16_t>(wb, g.q);
-      b70::mx8_to_kn_bf16(g.q, r.w, r.s, N - N % 64, K, kn, N - N % 64).wait();
+      crocinfer::mx8_to_kn_bf16(g.q, r.w, r.s, N - N % 64, K, kn, N - N % 64).wait();
       const int Nn = N - N % 64;
       std::vector<uint16_t> h(static_cast<size_t>(Nn) * K);
       g.q.memcpy(h.data(), kn, h.size() * 2).wait();

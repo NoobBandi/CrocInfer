@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Hyper-connection GatedResidual (b70::hc_forward / hc_mix / hc_combine / hc_combine_norm) against a CPU
+// Hyper-connection GatedResidual (crocinfer::hc_forward / hc_mix / hc_combine / hc_combine_norm) against a CPU
 // reference of Qwen4ExpTextGatedResidual with bf16 rounding at every HF tensor op, at the real shapes
 // (hc 4, hidden 2048, rank 256), M = 1..8, plus decode timing.
 //
 //   test_hyper_connection [iters]
-#include "b70/hyper_connection.h"
+#include "crocinfer/hyper_connection.h"
 
 #include "ref_util.h"
 
@@ -14,7 +14,7 @@ namespace {
 
 using ref::r;
 
-constexpr int W = b70::kHcWidth, H = b70::kHcHidden, R = b70::kHcRank, C = b70::kHcCount;
+constexpr int W = crocinfer::kHcWidth, H = crocinfer::kHcHidden, R = crocinfer::kHcRank, C = crocinfer::kHcCount;
 
 struct RefOut {
   std::vector<float> normed, mixed, inj;
@@ -78,12 +78,12 @@ int main(int argc, char** argv) {
   uint16_t* d_down = ref::to_dev(q, down);
   uint16_t* d_up = ref::to_dev(q, up);
   uint16_t* d_inject = ref::to_dev(q, inject);
-  b70::HcScratch s;
+  crocinfer::HcScratch s;
   s.normed = sycl::malloc_device<uint16_t>(8 * W, q);
   s.act = sycl::malloc_device<uint16_t>(8 * R, q);
-  s.part = sycl::malloc_device<float>(b70::hc_part_floats(), q);
-  s.counters = sycl::malloc_device<uint32_t>(b70::hc_counter_words(), q);
-  q.memset(s.counters, 0, b70::hc_counter_words() * 4).wait();
+  s.part = sycl::malloc_device<float>(crocinfer::hc_part_floats(), q);
+  s.counters = sycl::malloc_device<uint32_t>(crocinfer::hc_counter_words(), q);
+  q.memset(s.counters, 0, crocinfer::hc_counter_words() * 4).wait();
   uint16_t* d_h = sycl::malloc_device<uint16_t>(8 * W, q);
   uint16_t* d_y = sycl::malloc_device<uint16_t>(8 * H, q);
   uint16_t* d_mixed = sycl::malloc_device<uint16_t>(8 * H, q);
@@ -101,8 +101,8 @@ int main(int argc, char** argv) {
     std::printf("M=%d\n", M);
     for (int variant = 0; variant < 2; ++variant) {
       const bool with_inject = variant == 0;
-      b70::HcWeights w{d_nw, d_down, d_up, with_inject ? d_inject : nullptr};
-      b70::hc_forward(q, M, w, d_h, s, d_mixed, d_inj);
+      crocinfer::HcWeights w{d_nw, d_down, d_up, with_inject ? d_inject : nullptr};
+      crocinfer::hc_forward(q, M, w, d_h, s, d_mixed, d_inj);
       q.wait();
       RefOut o = ref_hc(M, hf, nwf, downf, upf, with_inject ? &injf : nullptr);
       auto gm = ref::from_dev(q, d_mixed, static_cast<size_t>(M) * H);
@@ -122,9 +122,9 @@ int main(int argc, char** argv) {
         // combine and combine+norm, fed with the reference injection so they are tested alone
         std::vector<float> injr = o.inj;
         q.memcpy(d_inj, injr.data(), injr.size() * 4).wait();
-        b70::hc_combine(q, M, d_h, d_y, d_inj, d_out).wait();
+        crocinfer::hc_combine(q, M, d_h, d_y, d_inj, d_out).wait();
         auto gc = ref::from_dev(q, d_out, static_cast<size_t>(M) * W);
-        b70::hc_combine_norm(q, M, d_h, d_y, d_inj, d_out, d_nw2, d_normed2).wait();
+        crocinfer::hc_combine_norm(q, M, d_h, d_y, d_inj, d_out, d_nw2, d_normed2).wait();
         auto gc2 = ref::from_dev(q, d_out, static_cast<size_t>(M) * W);
         auto gcn = ref::from_dev(q, d_normed2, static_cast<size_t>(M) * W);
         ref::Err ec, ec2, ecn;
@@ -150,13 +150,13 @@ int main(int argc, char** argv) {
       }
     }
     if (M == 1 || M == 2 || M == 4 || M == 8) {
-      b70::HcWeights w{d_nw, d_down, d_up, d_inject};
-      auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& ev) { b70::hc_forward(q, M, w, d_h, s, d_mixed, d_inj, &ev); });
+      crocinfer::HcWeights w{d_nw, d_down, d_up, d_inject};
+      auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& ev) { crocinfer::hc_forward(q, M, w, d_h, s, d_mixed, d_inj, &ev); });
       std::printf(" time hc_forward: norm %.1f + down/inject %.1f + up/mix %.1f = %.1f us (median kernels; span %.1f us), %.0f GB/s weights\n",
                   t.per_kernel[0], t.per_kernel[1], t.per_kernel[2], t.kernels_us, t.span_us,
                   (2.0 * R * W + 2.0 * C * W) * 2 / (t.kernels_us * 1e3));
       auto tc = ref::time_it(q, iters, [&](std::vector<sycl::event>& ev) {
-        ev.push_back(b70::hc_combine_norm(q, M, d_h, d_y, d_inj, d_out, d_nw2, d_normed2));
+        ev.push_back(crocinfer::hc_combine_norm(q, M, d_h, d_y, d_inj, d_out, d_nw2, d_normed2));
       });
       std::printf(" time hc_combine_norm %.1f us\n", tc.kernels_us);
     }

@@ -20,9 +20,9 @@
 #include <utility>
 #include <vector>
 
-#include "b70/vision.h"
+#include "crocinfer/vision.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 class Qwen4Vision {
  public:
@@ -90,4 +90,4 @@ class Qwen4Vision {
   Timing* timing_ = nullptr;
 };
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

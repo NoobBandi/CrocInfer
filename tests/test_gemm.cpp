@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prefill GEMM (include/b70/gemm.h) against a CPU reference (bf16 x, e4m3 x column scale or bf16 W,
+// Prefill GEMM (include/crocinfer/gemm.h) against a CPU reference (bf16 x, e4m3 x column scale or bf16 W,
 // fp64 sums), on the model's KN projection shapes; then timing.
 //   test_gemm [check|time [M]]
 #include <sycl/sycl.hpp>
@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-#include "b70/gemm.h"
-#include "b70/linear.h"
+#include "crocinfer/gemm.h"
+#include "crocinfer/linear.h"
 #include "test_util.h"
 
 using namespace tu;
@@ -81,13 +81,13 @@ int check(sycl::queue& q) {
       float* sc = s.fp8 ? upload(q, d.sc) : nullptr;
       float* outf = sycl::malloc_device<float>(static_cast<size_t>(M) * s.N, q);
       uint16_t* outb = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * s.N, q);
-      b70::gemm::Desc de;
+      crocinfer::gemm::Desc de;
       de.M = M, de.K = s.K, de.N = s.N, de.x = x, de.ldx = s.K, de.w = w, de.scale = sc, de.ldo = s.N;
-      de.ws = sycl::malloc_device(b70::gemm::workspace_bytes(M, s.K), q);
-      de.out = outf, de.out_mode = b70::gemm::kF32;
-      b70::gemm::run(q, de).wait();
-      de.out = outb, de.out_mode = b70::gemm::kBf16;
-      b70::gemm::run(q, de).wait();
+      de.ws = sycl::malloc_device(crocinfer::gemm::workspace_bytes(M, s.K), q);
+      de.out = outf, de.out_mode = crocinfer::gemm::kF32;
+      crocinfer::gemm::run(q, de).wait();
+      de.out = outb, de.out_mode = crocinfer::gemm::kBf16;
+      crocinfer::gemm::run(q, de).wait();
       const auto gf = download(q, outf, static_cast<size_t>(M) * s.N);
       const auto gb = download(q, outb, static_cast<size_t>(M) * s.N);
       // reference on a subset of rows (all columns)
@@ -126,9 +126,9 @@ int check(sycl::queue& q) {
     void* w = fp8 ? static_cast<void*>(upload(q, d.w8)) : static_cast<void*>(upload(q, d.w16));
     float* sc = fp8 ? upload(q, d.sc) : nullptr;
     float* out = sycl::malloc_device<float>(static_cast<size_t>(M) * 260, q);
-    b70::Linear l;
+    crocinfer::Linear l;
     l.K = s.K, l.N = s.N, l.w = w, l.scale = sc;
-    b70::linear(q, l, M, x, s.K, out + 256, 260, b70::LinOut::F32, b70::LinScratch{}).wait();
+    crocinfer::linear(q, l, M, x, s.K, out + 256, 260, crocinfer::LinOut::F32, crocinfer::LinScratch{}).wait();
     const auto got = download(q, out, static_cast<size_t>(M) * 260);
     Cmp c;
     for (int m = 0; m < M; ++m)
@@ -161,14 +161,14 @@ int timing(sycl::queue& q, int M) {
     void* w = s.fp8 ? static_cast<void*>(upload(q, d.w8)) : static_cast<void*>(upload(q, d.w16));
     float* sc = s.fp8 ? upload(q, d.sc) : nullptr;
     uint16_t* out = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * s.N, q);
-    b70::gemm::Desc de;
+    crocinfer::gemm::Desc de;
     de.M = M, de.K = s.K, de.N = s.N, de.x = x, de.ldx = s.K, de.w = w, de.scale = sc, de.ldo = s.N, de.out = out;
-    de.ws = sycl::malloc_device(b70::gemm::workspace_bytes(M, s.K), q);
+    de.ws = sycl::malloc_device(crocinfer::gemm::workspace_bytes(M, s.K), q);
     std::vector<double> us;
     for (int r = 0; r < 20; ++r) {
       // whole call: the FP8 pre-pass and the GEMM
       const auto t0 = std::chrono::steady_clock::now();
-      b70::gemm::run(q, de).wait();
+      crocinfer::gemm::run(q, de).wait();
       us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     }
     q.wait();
@@ -186,12 +186,12 @@ int timing(sycl::queue& q, int M) {
     uint16_t* x = upload(q, d.x);
     uint16_t* w = upload(q, d.w16);
     float* out = sycl::malloc_device<float>(static_cast<size_t>(M) * 4, q);
-    b70::Linear l;
+    crocinfer::Linear l;
     l.K = s.K, l.N = s.N, l.w = w;
     std::vector<double> us;
     for (int r = 0; r < 20; ++r) {
       const auto t0 = std::chrono::steady_clock::now();
-      b70::linear(q, l, M, x, s.K, out, 4, b70::LinOut::F32, b70::LinScratch{}).wait();
+      crocinfer::linear(q, l, M, x, s.K, out, 4, crocinfer::LinOut::F32, crocinfer::LinScratch{}).wait();
       us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     }
     const double t = median(us);

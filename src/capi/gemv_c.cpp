@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// C ABI over b70::gemv_small (include/b70/gemv_c.h).
-#include "b70/gemv_c.h"
+// C ABI over crocinfer::gemv_small (include/crocinfer/gemv_c.h).
+#include "crocinfer/gemv_c.h"
 
 #include <sycl/sycl.hpp>
 
@@ -11,13 +11,13 @@
 #include <string>
 #include <unordered_map>
 
-#include "b70/gemv_small.h"
+#include "crocinfer/gemv_small.h"
 
-#define B70_API extern "C" __attribute__((visibility("default")))
+#define CROCINFER_API extern "C" __attribute__((visibility("default")))
 
 namespace {
 
-namespace gs = b70::gemv_small;
+namespace gs = crocinfer::gemv_small;
 
 struct Entry {
   gs::Config c;
@@ -55,7 +55,7 @@ bool aligned(const void* p, uintptr_t a) { return (reinterpret_cast<uintptr_t>(p
 
 }  // namespace
 
-B70_API int b70_gemv_supported(int M, int K, int N, int scale_per_col) {
+CROCINFER_API int crocinfer_gemv_supported(int M, int K, int N, int scale_per_col) {
   try {
     const Entry* e = entry(M, K, N);
     return e && e->ok[scale_per_col ? 1 : 0] ? 1 : 0;
@@ -64,7 +64,7 @@ B70_API int b70_gemv_supported(int M, int K, int N, int scale_per_col) {
   }
 }
 
-B70_API size_t b70_gemv_scratch_bytes(int max_M, int K, int N) {
+CROCINFER_API size_t crocinfer_gemv_scratch_bytes(int max_M, int K, int N) {
   try {
     size_t b = 0;
     for (int m = 1; m <= max_M && m <= 8; ++m)
@@ -75,7 +75,7 @@ B70_API size_t b70_gemv_scratch_bytes(int max_M, int K, int N) {
   }
 }
 
-B70_API size_t b70_gemv_counter_bytes(int max_M, int K, int N) {
+CROCINFER_API size_t crocinfer_gemv_counter_bytes(int max_M, int K, int N) {
   try {
     size_t b = 0;
     for (int m = 1; m <= max_M && m <= 8; ++m)
@@ -86,23 +86,23 @@ B70_API size_t b70_gemv_counter_bytes(int max_M, int K, int N) {
   }
 }
 
-B70_API int b70_gemv(void* sycl_queue, int M, int K, int N, const void* x_bf16, int ldx, const void* w_fp8,
+CROCINFER_API int crocinfer_gemv(void* sycl_queue, int M, int K, int N, const void* x_bf16, int ldx, const void* w_fp8,
                      const float* scale, int scale_per_col, void* out, int ldo, int out_f32, void* scratch,
                      void* counters) {
   try {
     const Entry* e = entry(M, K, N);
-    if (!e || !e->ok[scale_per_col ? 1 : 0]) return B70_GEMV_UNSUPPORTED;
+    if (!e || !e->ok[scale_per_col ? 1 : 0]) return CROCINFER_GEMV_UNSUPPORTED;
     if (!sycl_queue || !x_bf16 || !w_fp8 || !scale || !out || !aligned(w_fp8, 64) || !aligned(x_bf16, 16) ||
         !aligned(out, 16) || !aligned(scale, 16) || ldx < K || ldo < N || ldx % 8 != 0 || ldo % 8 != 0 ||
         (e->scratch_floats && (!scratch || !aligned(scratch, 64))) ||
         (e->counter_words && (!counters || !aligned(counters, 64)))) {
-      g_err = "b70_gemv: null or misaligned pointer, or bad leading dimension";
-      return B70_GEMV_BAD_ARG;
+      g_err = "crocinfer_gemv: null or misaligned pointer, or bad leading dimension";
+      return CROCINFER_GEMV_BAD_ARG;
     }
     sycl::queue& q = *static_cast<sycl::queue*>(sycl_queue);
     if (!q.is_in_order()) {
-      g_err = "b70_gemv: the queue must be in order";
-      return B70_GEMV_BAD_ARG;
+      g_err = "crocinfer_gemv: the queue must be in order";
+      return CROCINFER_GEMV_BAD_ARG;
     }
     gs::Desc d;
     d.M = M;
@@ -117,17 +117,17 @@ B70_API int b70_gemv(void* sycl_queue, int M, int K, int N, const void* x_bf16, 
     d.out_f32 = out_f32 != 0;
     d.ldo = ldo;
     gs::run(q, d, e->c, static_cast<float*>(scratch), static_cast<uint32_t*>(counters));
-    return B70_GEMV_OK;
+    return CROCINFER_GEMV_OK;
   } catch (const std::exception& ex) {
     g_err = ex.what();
-    return B70_GEMV_ERROR;
+    return CROCINFER_GEMV_ERROR;
   } catch (...) {
-    g_err = "b70_gemv: unknown exception";
-    return B70_GEMV_ERROR;
+    g_err = "crocinfer_gemv: unknown exception";
+    return CROCINFER_GEMV_ERROR;
   }
 }
 
-B70_API const char* b70_gemv_describe(int M, int K, int N) {
+CROCINFER_API const char* crocinfer_gemv_describe(int M, int K, int N) {
   thread_local std::string s;
   try {
     const Entry* e = entry(M, K, N);
@@ -144,4 +144,4 @@ B70_API const char* b70_gemv_describe(int M, int K, int N) {
   }
 }
 
-B70_API const char* b70_gemv_last_error(void) { return g_err.c_str(); }
+CROCINFER_API const char* crocinfer_gemv_last_error(void) { return g_err.c_str(); }

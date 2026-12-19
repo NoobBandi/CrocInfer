@@ -18,7 +18,7 @@
 //   per query writes the selected block ids in increasing order. Ties at the threshold go to the
 //   lowest block ids (torch.topk leaves the tie order unspecified). No host synchronisation; all
 //   lengths come from pos[] on the device and the launch geometry is fixed, so a graph can replay it.
-// - the selection feeds b70::attention through AttnSelection {blocks, count}.
+// - the selection feeds crocinfer::attention through AttnSelection {blocks, count}.
 //
 // Layouts: raw keys bf16 [capacity][128] (row = position); pooled bf16 [capacity / 4][128]
 // (row = block). capacity <= 262144 (65536 blocks).
@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kQsaHeads = 4;
 constexpr int kQsaDim = 128;
@@ -105,4 +105,4 @@ size_t qsa_prefill_score_floats(int capacity);
 const char* qsa_prefill_check(const QsaPrefillDesc& d);
 sycl::event qsa_prefill(sycl::queue& q, const QsaPrefillDesc& d);
 
-}  // namespace b70
+}  // namespace crocinfer

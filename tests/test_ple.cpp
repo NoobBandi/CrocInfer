@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Per-Layer Embedding (b70::ple_forward) against a CPU reference of Qwen4ExpTextPLELayer.
+// Per-Layer Embedding (crocinfer::ple_forward) against a CPU reference of Qwen4ExpTextPLELayer.
 //   1. hash parameters derived like HF vs the values stored in the Qwen4-35B-A3B-FP8 checkpoint
 //      (layer_multipliers, ngram_heads_vocab_sizes / offsets, padded rows);
 //   2. n-gram ids (host reference and device kernel) vs ids printed by the HF module (torch, CPU)
@@ -11,7 +11,7 @@
 // plus decode timings (the table gather reads host memory over PCIe).
 //
 //   test_ple [iters]
-#include "b70/ple.h"
+#include "crocinfer/ple.h"
 
 #include "ref_util.h"
 
@@ -20,7 +20,7 @@
 namespace {
 
 using ref::r;
-constexpr int W = 8192, D = b70::kPleDim, NH = b70::kPleHeads, HD = b70::kPleHeadDim;
+constexpr int W = 8192, D = crocinfer::kPleDim, NH = crocinfer::kPleHeads, HD = crocinfer::kPleHeadDim;
 
 // HF Qwen4ExpTextNGramEmbedding ids (torch 2.15, transformers qwen4_exp), real config, ctx = eos eos
 const int32_t kEos = 248044;
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
   bool ok = true;
 
   // 1. parameters
-  const b70::PleHashParams real = b70::ple_hash_params(248320, 10000000, 512, 1234, 0, kEos);
+  const crocinfer::PleHashParams real = crocinfer::ple_hash_params(248320, 10000000, 512, 1234, 0, kEos);
   {
     bool good = real.rows == 160003584;
     for (int i = 0; i < 3; ++i) good &= real.mult[i] == kCkptMult[i];
@@ -84,16 +84,16 @@ int main(int argc, char** argv) {
   b.ids = sycl::malloc_device<int32_t>(8 * NH, q);
   b.ctx_next = sycl::malloc_device<int32_t>(2, q);
   b.h = sycl::malloc_device<uint16_t>(8 * W, q);
-  b.conv = sycl::malloc_device<uint16_t>(b70::kPleConvState * W, q);
+  b.conv = sycl::malloc_device<uint16_t>(crocinfer::kPleConvState * W, q);
   b.emb = sycl::malloc_device<uint16_t>(8 * D, q);
   b.kv = sycl::malloc_device<uint16_t>(8 * (W + D), q);
   b.gv = sycl::malloc_device<uint16_t>(8 * W, q);
   b.gvn = sycl::malloc_device<uint16_t>(8 * W, q);
-  b.part = sycl::malloc_device<float>(b70::ple_part_floats(), q);
-  b.ctr = sycl::malloc_device<uint32_t>(b70::ple_counter_words(), q);
-  q.memset(b.ctr, 0, b70::ple_counter_words() * 4).wait();
-  b70::PleState st{b.ctx, b.conv};
-  b70::PleScratch sc{b.ids, b.ctx_next, b.emb, b.kv, b.gv, b.gvn, b.part, b.ctr};
+  b.part = sycl::malloc_device<float>(crocinfer::ple_part_floats(), q);
+  b.ctr = sycl::malloc_device<uint32_t>(crocinfer::ple_counter_words(), q);
+  q.memset(b.ctr, 0, crocinfer::ple_counter_words() * 4).wait();
+  crocinfer::PleState st{b.ctx, b.conv};
+  crocinfer::PleScratch sc{b.ids, b.ctx_next, b.emb, b.kv, b.gv, b.gvn, b.part, b.ctr};
 
   // 2. n-gram ids vs HF
   {
@@ -106,18 +106,18 @@ int main(int argc, char** argv) {
     for (const S& s : seqs) {
       const int32_t ctx0[2] = {kEos, kEos};
       std::vector<int64_t> hid(static_cast<size_t>(s.n) * NH);
-      b70::ple_ngram_ids_host(real, ctx0, s.t, s.n, hid.data());
+      crocinfer::ple_ngram_ids_host(real, ctx0, s.t, s.n, hid.data());
       for (int t = 0; t < s.n; ++t)
         for (int hh = 0; hh < NH; ++hh) host_bad += hid[t * NH + hh] != s.ids[t][hh];
       // device, in two calls: first `split` tokens, then the rest with the handed-over context
       for (int split : {s.n, 2, 1}) {
         q.memcpy(b.ctx, ctx0, 8);
-        b70::PleWeights none{};
+        crocinfer::PleWeights none{};
         std::vector<int32_t> got;
         for (int start = 0; start < s.n; start += split) {
           const int M = std::min(split, s.n - start);
           q.memcpy(b.tok, s.t + start, M * 4).wait();
-          b70::ple_forward(q, M, b.tok, b.h, none, real, st, sc).wait();
+          crocinfer::ple_forward(q, M, b.tok, b.h, none, real, st, sc).wait();
           auto ids = ref::from_dev(q, b.ids, static_cast<size_t>(M) * NH);
           got.insert(got.end(), ids.begin(), ids.end());
           q.memcpy(b.ctx, b.ctx_next, 8).wait();
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
   }
 
   // 3. full layer, reduced n-gram vocabulary
-  const b70::PleHashParams small = b70::ple_hash_params(248320, 1000, 512, 1234, 0, kEos);
+  const crocinfer::PleHashParams small = crocinfer::ple_hash_params(248320, 1000, 512, 1234, 0, kEos);
   std::mt19937 g(5);
   std::vector<uint8_t> table(static_cast<size_t>(small.rows) * HD);
   for (auto& x : table) {
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
   auto vp = ref::randn_bf16(g, static_cast<size_t>(D) * D, 0.06f);
   auto nk = ref::randn_bf16(g, W, 0.2f), nq = ref::randn_bf16(g, W, 0.2f), nc = ref::randn_bf16(g, W, 0.2f);
   auto cw = ref::randn_bf16(g, static_cast<size_t>(W) * 4, 0.5f);
-  b70::PleWeights wts;
+  crocinfer::PleWeights wts;
   wts.table = h_table;
   wts.scale = scale;
   wts.key_proj = ref::to_dev(q, kp);
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
   std::vector<int64_t> rid(static_cast<size_t>(T) * NH);
   {
     const int32_t ctx0[2] = {kEos, kEos};
-    b70::ple_ngram_ids_host(small, ctx0, toks.data(), T, rid.data());
+    crocinfer::ple_ngram_ids_host(small, ctx0, toks.data(), T, rid.data());
     const auto kpf = ref::to_f(kp), vpf = ref::to_f(vp), nkf = ref::to_f(nk), nqf = ref::to_f(nq), ncf = ref::to_f(nc),
                cwf = ref::to_f(cw), hf = ref::to_f(h0);
     std::vector<float> gv(static_cast<size_t>(T) * W), gvn(static_cast<size_t>(T) * W);
@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
   {
     const int32_t ctx0[2] = {kEos, kEos};
     q.memcpy(b.ctx, ctx0, 8);
-    q.memset(b.conv, 0, static_cast<size_t>(b70::kPleConvState) * W * 2).wait();
+    q.memset(b.conv, 0, static_cast<size_t>(crocinfer::kPleConvState) * W * 2).wait();
     std::vector<uint16_t> got(static_cast<size_t>(T) * W);
     long id_bad = 0;
     const int steps[] = {8, 1, 3, 5, 8, 2, 7, 6};
@@ -222,10 +222,10 @@ int main(int argc, char** argv) {
     for (int M : steps) {
       q.memcpy(b.tok, toks.data() + t0, M * 4);
       q.memcpy(b.h, h0.data() + static_cast<size_t>(t0) * W, static_cast<size_t>(M) * W * 2).wait();
-      b70::ple_forward(q, M, b.tok, b.h, wts, small, st, sc).wait();
+      crocinfer::ple_forward(q, M, b.tok, b.h, wts, small, st, sc).wait();
       {  // the host gather must give the device gather's embedding bit for bit
         std::vector<uint16_t> he(static_cast<size_t>(M) * D);
-        b70::ple_gather_host(small, table.data(), scale, hctx, toks.data() + t0, M, he.data());
+        crocinfer::ple_gather_host(small, table.data(), scale, hctx, toks.data() + t0, M, he.data());
         auto de = ref::from_dev(q, b.emb, static_cast<size_t>(M) * D);
         for (size_t i = 0; i < he.size(); ++i) emb_bad += he[i] != de[i];
       }
@@ -247,26 +247,26 @@ int main(int argc, char** argv) {
   // prefill: the same sequence in two batched calls (17 + 23 tokens), state carried
   const int PM = 1024;  // rows of the prefill buffers (timing size)
   uint16_t* kv_kn = sycl::malloc_device<uint16_t>(static_cast<size_t>(D) * (W + D), q);
-  b70::ple_kv_kn(q, wts, kv_kn).wait();
-  b70::PleScratch psc = sc;
+  crocinfer::ple_kv_kn(q, wts, kv_kn).wait();
+  crocinfer::PleScratch psc = sc;
   psc.emb = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * D, q);
   psc.kv = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * (W + D), q);
   psc.gv = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
   psc.gvn = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
   uint16_t* ph = sycl::malloc_device<uint16_t>(static_cast<size_t>(PM) * W, q);
   {
-    q.memset(b.conv, 0, static_cast<size_t>(b70::kPleConvState) * W * 2).wait();
+    q.memset(b.conv, 0, static_cast<size_t>(crocinfer::kPleConvState) * W * 2).wait();
     std::vector<uint16_t> emb(static_cast<size_t>(T) * D);
     int32_t hctx[2] = {kEos, kEos};
-    b70::ple_gather_host(small, table.data(), scale, hctx, toks.data(), T, emb.data());
+    crocinfer::ple_gather_host(small, table.data(), scale, hctx, toks.data(), T, emb.data());
     std::vector<uint16_t> got(static_cast<size_t>(T) * W);
     std::string why;
     int t0 = 0;
     for (int M : {17, 23}) {
       q.memcpy(psc.emb, emb.data() + static_cast<size_t>(t0) * D, static_cast<size_t>(M) * D * 2);
       q.memcpy(ph, h0.data() + static_cast<size_t>(t0) * W, static_cast<size_t>(M) * W * 2).wait();
-      if (why.empty()) why = b70::ple_prefill_check(M, kv_kn, psc);
-      b70::ple_apply_prefill(q, M, ph, wts, kv_kn, st, psc).wait();
+      if (why.empty()) why = crocinfer::ple_prefill_check(M, kv_kn, psc);
+      crocinfer::ple_apply_prefill(q, M, ph, wts, kv_kn, st, psc).wait();
       auto o = ref::from_dev(q, ph, static_cast<size_t>(M) * W);
       std::copy(o.begin(), o.end(), got.begin() + static_cast<size_t>(t0) * W);
       t0 += M;
@@ -285,12 +285,12 @@ int main(int argc, char** argv) {
     q.memcpy(ph, rnd.data(), rnd.size() * 2);
     q.memcpy(psc.emb, rnd.data(), static_cast<size_t>(PM) * D * 2).wait();
     auto tp = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
-      b70::ple_apply_prefill(q, PM, ph, wts, kv_kn, st, psc, 1e-6f, &e);
+      crocinfer::ple_apply_prefill(q, PM, ph, wts, kv_kn, st, psc, 1e-6f, &e);
     });
     auto ts = ref::time_it(q, std::max(1, iters / 10), [&](std::vector<sycl::event>& e) {
       for (int m0 = 0; m0 < PM; m0 += 8) {
-        b70::PleScratch s8 = sc;
-        b70::ple_apply(q, 8, ph + static_cast<size_t>(m0) * W, wts, st, s8, false, 1e-6f, &e);
+        crocinfer::PleScratch s8 = sc;
+        crocinfer::ple_apply(q, 8, ph + static_cast<size_t>(m0) * W, wts, st, s8, false, 1e-6f, &e);
       }
     });
     std::printf("M=%d prefill: key|value GEMM %.1f + gate/norms %.1f + conv %.1f + state %.1f = %.1f us; "
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
   }
   for (int M : {1, 2, 4, 8}) {
     auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
-      b70::ple_forward(q, M, b.tok, b.h, wts, small, st, sc, 1e-6f, &e);
+      crocinfer::ple_forward(q, M, b.tok, b.h, wts, small, st, sc, 1e-6f, &e);
     });
     std::printf("M=%d time: hash+gather(host) %.1f + key|value proj %.1f + gate/norms %.1f + conv %.1f = %.1f us (span %.1f)\n",
                 M, t.per_kernel[0], t.per_kernel[1], t.per_kernel[2], t.per_kernel[3], t.kernels_us, t.span_us);

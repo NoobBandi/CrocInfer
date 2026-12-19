@@ -20,24 +20,24 @@
 //   test_persistent smallchain [M] [layers] [reps] [fused]
 //                                            the chain one kernel per op, eager and SYCL graph, with
 //                                            the runtime's GEMV tiles (deferred split-K and plain)
-//                                            and with b70::gemv_small for every GEMV
+//                                            and with crocinfer::gemv_small for every GEMV
 //   fused=2: dataflow (Program::set_dataflow): tile-level waits derived from the data, deferred input
-//            norms, B70_ADD_TILE-column residual adds (default 256), activations in ring buffers
+//            norms, CROCINFER_ADD_TILE-column residual adds (default 256), activations in ring buffers
 //   fused=1: RMSNorm folded into the following GEMVs and residual adds into the GEMV epilogue
 //            (12 instead of 18 tasks per layer)
 //   defer=1: deferred split-K reduction on every bf16 GEMV without fused residual; checked bit for
 //            bit (h, r) against the same tiles without defer
 //   wgs: work-group size 128 (default), 512 or 1024 (M <= 2); with 512/1024 pass nwg 32 (or 64) for
 //        one (two) work-groups per Xe-core, 0 = the co-resident maximum
-//   B70_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
-//   B70_TUNE_SHAPES="KxN,..." limits tune to these shapes
-//   B70_XMX=1 runs GEMVs as XMX (bf16 DPAS) tiles for M >= 4 (chain, stats, tune, plan)
-//   B70_L2_AHEAD=n prefetches the next n static-schedule items of every WG to L2 (chain, stats, tune)
+//   CROCINFER_TILES="KxN=BNxBK,..." overrides the tile choice per GEMV shape (chain, stats)
+//   CROCINFER_TUNE_SHAPES="KxN,..." limits tune to these shapes
+//   CROCINFER_XMX=1 runs GEMVs as XMX (bf16 DPAS) tiles for M >= 4 (chain, stats, tune, plan)
+//   CROCINFER_L2_AHEAD=n prefetches the next n static-schedule items of every WG to L2 (chain, stats, tune)
 //
 // All device spins are bounded (spin cap); a timeout is reported and GPU work stops.
 
-#include "b70/gemv_small.h"
-#include "b70/persistent.h"
+#include "crocinfer/gemv_small.h"
+#include "crocinfer/persistent.h"
 
 #include <algorithm>
 #include <chrono>
@@ -52,7 +52,7 @@
 #include <thread>
 #include <vector>
 
-namespace bp = b70::persistent;
+namespace bp = crocinfer::persistent;
 namespace syclex = sycl::ext::oneapi::experimental;
 
 namespace {
@@ -129,7 +129,7 @@ bool check_ctl(sycl::queue& q, void* state, const char* what) {
   if (c.error) {
     std::printf("!! %s: device error %u (task %u, wg %u, counter %u) -- stopping GPU work\n", what, c.error,
                 c.err_task, c.err_wg, c.err_value);
-    if (c.pad[0]) std::printf("   trace (B70_TRACE build): WGs arrived %u, exited %u\n", c.pad[0], c.pad[1]);
+    if (c.pad[0]) std::printf("   trace (CROCINFER_TRACE build): WGs arrived %u, exited %u\n", c.pad[0], c.pad[1]);
     return false;
   }
   return true;
@@ -156,10 +156,10 @@ int env_int(const char* name, int def) {
   const char* v = std::getenv(name);
   return v ? std::atoi(v) : def;
 }
-// B70_L2_AHEAD=n: static-schedule items per WG prefetched to L2 (LaunchOptions::l2_ahead).
-uint32_t l2_ahead_env() { return static_cast<uint32_t>(env_int("B70_L2_AHEAD", 0)); }
-// B70_XMX=1: XMX (bf16 DPAS) GEMV tiles for M >= 4 (Program::set_xmx).
-bool xmx_env() { return env_int("B70_XMX", 0) != 0; }  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
+// CROCINFER_L2_AHEAD=n: static-schedule items per WG prefetched to L2 (LaunchOptions::l2_ahead).
+uint32_t l2_ahead_env() { return static_cast<uint32_t>(env_int("CROCINFER_L2_AHEAD", 0)); }
+// CROCINFER_XMX=1: XMX (bf16 DPAS) GEMV tiles for M >= 4 (Program::set_xmx).
+bool xmx_env() { return env_int("CROCINFER_XMX", 0) != 0; }  // see `spin`: ~0.3 us per iteration -> ~20 ms, well below 200 ms
 
 // ---- info / spin / resident ------------------------------------------------------------------
 
@@ -348,7 +348,7 @@ struct Chain {
   int add_tile = 256;  // dataflow layout: residual add columns per tile
   bool defer = false;  // deferred split-K reduction on every bf16 GEMV without fused residual
   // GEMV tiles: explicit list in GEMV creation order (to rebuild a program with the tiles another
-  // finalize() chose), else per-shape overrides from B70_TILES="KxN=BNxBK,...", else automatic.
+  // finalize() chose), else per-shape overrides from CROCINFER_TILES="KxN=BNxBK,...", else automatic.
   const std::vector<std::pair<int, int>>* tile_list = nullptr;
   std::map<std::pair<int, int>, std::pair<int, int>> tile_env;
   ActLayout A;
@@ -792,8 +792,8 @@ struct ChainRig {
     c.layers = layers;
     c.fused = fused;
     c.defer = defer;
-    c.add_tile = env_int("B70_ADD_TILE", 256);
-    if (const char* e = std::getenv("B70_TILES")) {  // "KxN=BNxBK,..."
+    c.add_tile = env_int("CROCINFER_ADD_TILE", 256);
+    if (const char* e = std::getenv("CROCINFER_TILES")) {  // "KxN=BNxBK,..."
       std::string v(e);
       size_t pos = 0;
       while (pos < v.size()) {
@@ -834,7 +834,7 @@ struct ChainRig {
       return !cpu_gate || r.rel_l2 < 1e-2;
     };
     std::printf("  check %s:\n", what);
-    if (env_int("B70_CMP_ALL", 0) && c.fused == 2 && !c.defer) {  // debug: every intermediate of layer 0/1
+    if (env_int("CROCINFER_CMP_ALL", 0) && c.fused == 2 && !c.defer) {  // debug: every intermediate of layer 0/1
       struct R { const char* n; size_t off; int cols; } rs[] = {
           {"d0", c.A.dr[0], 256},  {"hs0", c.A.hsr[0], 8192}, {"h0", c.A.hr[0], 2048}, {"q0", c.A.qr[0], 6144},
           {"ba0", c.A.bar[0], 128}, {"o0", c.A.orr[0], 2048}, {"h1", c.A.hr[1], 2048},  {"d1", c.A.dr[1], 256},
@@ -880,7 +880,7 @@ int cmd_tune(Gpu& g, int M, int reps, int nwg_req, bool defer, int wgs) {
   std::vector<std::pair<int, int>> shapes = {{8192, 256}, {256, 8192}, {2048, 6144}, {2048, 4608}, {2048, 2048},
                                              {2048, 1024}, {2048, 640},  {2048, 256},  {2048, 128},  {512, 2048}};
   Bufs bb = alloc_bufs(g, 1 << 20, 1 << 20, size_t(16) << 22);
-  const char* only = std::getenv("B70_TUNE_SHAPES");  // e.g. "2048x128,2048x6144"
+  const char* only = std::getenv("CROCINFER_TUNE_SHAPES");  // e.g. "2048x128,2048x6144"
   for (auto [K, N] : shapes) {
     if (only) {
       char key[32];
@@ -967,7 +967,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   const int nwg = nwg_req > 0 ? std::min(nwg_req, std::min(nmax_s, nmax_d)) : std::min(nmax_s, nmax_d);
   ChainRig rig(g, M, layers, fused, defer);
   // Deferred: by default the GEMV tiles are the ones chosen without defer, so the difference to a
-  // defer=0 run is the split-K fixup alone (B70_DEFER_OWN_TILES=1: the defer cost model chooses).
+  // defer=0 run is the split-K fixup alone (CROCINFER_DEFER_OWN_TILES=1: the defer cost model chooses).
   // The same tiles without defer then give the CPU reference and the golden device result.
   auto tiles_of = [](const bp::Program& q) {
     std::vector<std::pair<int, int>> v;
@@ -990,7 +990,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   bp::Program p = make(false, nullptr);
   bp::Program pref = p;
   if (defer) {
-    const char* own = std::getenv("B70_DEFER_OWN_TILES");
+    const char* own = std::getenv("CROCINFER_DEFER_OWN_TILES");
     std::vector<std::pair<int, int>> tl = tiles_of(p);
     p = (own && std::atoi(own)) ? make(true, nullptr) : make(true, &tl);
     tl = tiles_of(p);
@@ -1047,7 +1047,7 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
   os.l2_ahead = l2_ahead_env();
   std::printf("work-groups of %d lanes, static schedule L2 lookahead %u items\n", wgs, os.l2_ahead);
   od.dynamic = true;
-  if (const char* r = std::getenv("B70_ORDINARY_LAUNCH"); r && std::atoi(r)) os.cooperative = od.cooperative = false;
+  if (const char* r = std::getenv("CROCINFER_ORDINARY_LAUNCH"); r && std::atoi(r)) os.cooperative = od.cooperative = false;
 
   if (stats_only) {
     // Wait time from spin iterations: calibrate one iteration first (one WG spinning alone; under
@@ -1227,10 +1227,10 @@ int cmd_chain(Gpu& g, int M, int layers, int reps, int nwg_req, bool stats_only,
 }  // namespace
 
 // The chain one kernel per op with the runtime's tiles against the same chain with every GEMV
-// launched by b70::gemv_small (gs::choose per shape). The runtime's rows are the baseline of the
+// launched by crocinfer::gemv_small (gs::choose per shape). The runtime's rows are the baseline of the
 // same session: deferred split-K (the 5.8 ms configuration for fused=0) and plain.
 int cmd_smallchain(Gpu& g, int M, int layers, int reps, int fused) {
-  namespace gs = b70::gemv_small;
+  namespace gs = crocinfer::gemv_small;
   const int wgs = 128;
   const int nwg = std::min(bp::max_resident_wgs(g.q, M, false, wgs), bp::max_resident_wgs(g.q, M, true, wgs));
   ChainRig rig(g, M, layers, fused, false);

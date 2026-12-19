@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace b70::fp8 {
+namespace crocinfer::fp8 {
 
 inline constexpr float kE4M3Max = 448.0f;
 
@@ -40,4 +40,4 @@ inline float e4m3_to_float(uint8_t b) {
   return (b & 0x80) ? -v : v;
 }
 
-}  // namespace b70::fp8
+}  // namespace crocinfer::fp8

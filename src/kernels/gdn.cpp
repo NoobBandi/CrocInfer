@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Gated DeltaNet core (conv1d + l2norm + gated delta rule + gated RMSNorm), see include/b70/gdn.h.
+// Gated DeltaNet core (conv1d + l2norm + gated delta rule + gated RMSNorm), see include/crocinfer/gdn.h.
 //
 // Work-group (key head kh, slice s of NS) owns state columns v0 .. v0 + VC (VC = 128 / NS) of
 // both value heads 2 kh and 2 kh + 1 that read key head kh: NCOL = 2 VC columns. Lane l owns
@@ -19,7 +19,7 @@
 //   E  state update token by token: S = e^{g_t} S + k_t d_t^T (the reference's order of operations)
 // All cross-lane sums go through SLM; 6 barriers per chunk. Token loops stay rolled.
 // Then one last-arriver step per key head: q / k conv state and the gated RMSNorm of both heads.
-#include "b70/gdn.h"
+#include "crocinfer/gdn.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -30,7 +30,7 @@
 #include "gdn_chunk.h"
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -42,27 +42,27 @@ constexpr int kCh = 8;    // tokens per chunk
 constexpr int kHpk = 2;   // value heads per key head (Qwen4: 32 / 16)
 
 struct GdnParams {  // pointers carry the global qualifier in device code (see kcommon.h)
-  const B70_GLOBAL uint16_t* qkv;
-  const B70_GLOBAL uint16_t* z;
-  const B70_GLOBAL uint16_t* a;
-  const B70_GLOBAL uint16_t* b;
-  const B70_GLOBAL uint16_t* conv_w;
-  const B70_GLOBAL uint16_t* A_log;
-  const B70_GLOBAL uint16_t* dt_bias;
-  const B70_GLOBAL uint16_t* norm_w;
-  B70_GLOBAL uint16_t* conv_state;
-  B70_GLOBAL float* state;
-  B70_GLOBAL uint16_t* out;
-  B70_GLOBAL float* state_all;
-  B70_GLOBAL uint16_t* conv_state_all;
-  B70_GLOBAL uint32_t* ctr;
-  B70_GLOBAL float* o_ws;
-  B70_GLOBAL float* ss_ws;
+  const CROCINFER_GLOBAL uint16_t* qkv;
+  const CROCINFER_GLOBAL uint16_t* z;
+  const CROCINFER_GLOBAL uint16_t* a;
+  const CROCINFER_GLOBAL uint16_t* b;
+  const CROCINFER_GLOBAL uint16_t* conv_w;
+  const CROCINFER_GLOBAL uint16_t* A_log;
+  const CROCINFER_GLOBAL uint16_t* dt_bias;
+  const CROCINFER_GLOBAL uint16_t* norm_w;
+  CROCINFER_GLOBAL uint16_t* conv_state;
+  CROCINFER_GLOBAL float* state;
+  CROCINFER_GLOBAL uint16_t* out;
+  CROCINFER_GLOBAL float* state_all;
+  CROCINFER_GLOBAL uint16_t* conv_state_all;
+  CROCINFER_GLOBAL uint32_t* ctr;
+  CROCINFER_GLOBAL float* o_ws;
+  CROCINFER_GLOBAL float* ss_ws;
   int ld_qkv, ld_z, ld_a, ld_b, ld_out;
   int T, Hk, Hv, NS, C;
   float eps;
-  B70_GLOBAL uint64_t* ts;
-  int dbg;  // B70_GDN_DBG: stop after stage 2 A ... 6 D; 9 no cross-group step; 14 no state traffic
+  CROCINFER_GLOBAL uint64_t* ts;
+  int dbg;  // CROCINFER_GDN_DBG: stop after stage 2 A ... 6 D; 9 no cross-group step; 14 no state traffic
 };
 
 // SLM float layout (offsets in floats). NCOL = state columns per work-group over both value heads.
@@ -134,7 +134,7 @@ struct GdnKernel {
   }
   inline sycl::uint4 conv_row_g(int tau, int cg) const {  // same, old state read from global memory
     // one load from a selected address: guarded loads make the compiler serialise them
-    const B70_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
+    const CROCINFER_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
                                              : p.qkv + static_cast<size_t>(tau) * p.ld_qkv + cg;
     return ld16(ptr);
   }
@@ -143,19 +143,19 @@ struct GdnKernel {
     const int ng = g1 - g0;
     for (int e = l; e < 3 * ng; e += kWg) {
       const int j = e / ng, gi = g0 + e % ng, cg = chan(gi * 8, kh, v0);
-      B70_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) = conv_row(p.T - 3 + j, gi, cg);
+      CROCINFER_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) = conv_row(p.T - 3 + j, gi, cg);
     }
     if (p.conv_state_all)
       for (int e = l; e < 3 * ng * p.T; e += kWg) {
         const int t = e / (3 * ng), j = (e / ng) % 3, gi = g0 + e % ng, cg = chan(gi * 8, kh, v0);
-        B70_GU4(p.conv_state_all + (static_cast<size_t>(t) * 3 + j) * p.C + cg) =
+        CROCINFER_GU4(p.conv_state_all + (static_cast<size_t>(t) * 3 + j) * p.C + cg) =
             conv_row(t - 2 + j, gi, cg);
       }
   }
 
   void operator()(sycl::nd_item<1> it) const {
     using S = Slm<NCOL>;
-    B70_LOCAL float* sm = (B70_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
     const int NS = p.NS;
     const int wg = static_cast<int>(it.get_group(0));
     const int kh = wg / NS, s = wg % NS;
@@ -213,17 +213,17 @@ struct GdnKernel {
     const sycl::uint4 hv0 = ld16(p.conv_state + static_cast<size_t>(he0 / NG) * p.C + chan((he0 % NG) * 8, kh, v0));
     const sycl::uint4 hv1 = ld16(p.conv_state + static_cast<size_t>(he1 / NG) * p.C + chan((he1 % NG) * 8, kh, v0));
     float st[NQ][4];
-    B70_GLOBAL float* srow = p.state + (static_cast<size_t>(h_l) * kD + v0 + col % VC) * kD;
+    CROCINFER_GLOBAL float* srow = p.state + (static_cast<size_t>(h_l) * kD + v0 + col % VC) * kD;
 #pragma unroll
     for (int j = 0; j < NQ; ++j) {
-      const sycl::float4 v = B70_CG4(srow + (kl + LPC * j) * 4);
+      const sycl::float4 v = CROCINFER_CG4(srow + (kl + LPC * j) * 4);
       st[j][0] = v[0], st[j][1] = v[1], st[j][2] = v[2], st[j][3] = v[3];
     }
     stamp(14);
     const float A = -sycl::native::exp(alog);
 
     const float inv_sqrt_d = 1.0f / sycl::sqrt(static_cast<float>(kD));
-    B70_LOCAL float* dst0 = lc0 < kD       ? sm + S::QR + lc0
+    CROCINFER_LOCAL float* dst0 = lc0 < kD       ? sm + S::QR + lc0
                             : lc0 < 2 * kD ? sm + S::KR + (lc0 - kD)
                                            : sm + S::VV + (lc0 - 2 * kD);
     const int ld = lc0 < 2 * kD ? kD : NCOL;
@@ -246,9 +246,9 @@ struct GdnKernel {
           y8[c] = rbf(y * fast_sigmoid(y));
         }
         if (conv_lane && ta + j < tb) {
-          B70_LOCAL float* dst = dst0 + (ta + j) * ld;
-          B70_L4(dst) = sycl::float4(y8[0], y8[1], y8[2], y8[3]);
-          B70_L4(dst + 4) = sycl::float4(y8[4], y8[5], y8[6], y8[7]);
+          CROCINFER_LOCAL float* dst = dst0 + (ta + j) * ld;
+          CROCINFER_L4(dst) = sycl::float4(y8[0], y8[1], y8[2], y8[3]);
+          CROCINFER_L4(dst + 4) = sycl::float4(y8[4], y8[5], y8[6], y8[7]);
         }
       }
       {
@@ -274,7 +274,7 @@ struct GdnKernel {
         for (int u = 0; u < 2; ++u) {
           const int vi = 2 * sg + u;
           if (vi < 2 * n) {
-            const B70_LOCAL float* x = sm + (vi < n ? S::QR + vi * kD : S::KR + (vi - n) * kD);
+            const CROCINFER_LOCAL float* x = sm + (vi < n ? S::QR + vi * kD : S::KR + (vi - n) * kD);
             float acc = 0.f;
 #pragma unroll
             for (int m = 0; m < 8; ++m) acc += x[ln + 16 * m] * x[ln + 16 * m];
@@ -289,8 +289,8 @@ struct GdnKernel {
         bool kq;
         gram_pair(di, gi2, gt, kq);
         if (gt < n) {
-          const B70_LOCAL float* x = sm + S::KR + gi2 * kD;
-          const B70_LOCAL float* y = sm + (kq ? S::QR : S::KR) + gt * kD;
+          const CROCINFER_LOCAL float* x = sm + S::KR + gi2 * kD;
+          const CROCINFER_LOCAL float* y = sm + (kq ? S::QR : S::KR) + gt * kD;
           float acc = 0.f;
 #pragma unroll
           for (int m = 0; m < 8; ++m) acc += x[ln + 16 * m] * y[ln + 16 * m];
@@ -303,8 +303,8 @@ struct GdnKernel {
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
           const int k = (kl + LPC * j) * 4;
-          const sycl::float4 kv = B70_CL4(sm + S::KR + t * kD + k);
-          const sycl::float4 qv = B70_CL4(sm + S::QR + t * kD + k);
+          const sycl::float4 kv = CROCINFER_CL4(sm + S::KR + t * kD + k);
+          const sycl::float4 qv = CROCINFER_CL4(sm + S::QR + t * kD + k);
           pa += st[j][0] * kv[0] + st[j][1] * kv[1] + st[j][2] * kv[2] + st[j][3] * kv[3];
           qa += st[j][0] * qv[0] + st[j][1] * qv[1] + st[j][2] * qv[2] + st[j][3] * qv[3];
         }
@@ -368,8 +368,8 @@ struct GdnKernel {
       // ---- D: per-column recurrence -----------------------------------------------------------
       if (l < NCOL) {
         const int c = l, hh = c / VC;
-        const B70_LOCAL float* kkd = sm + S::KKD + hh * 64;
-        const B70_LOCAL float* kqd = sm + S::KQD + hh * 64;
+        const CROCINFER_LOCAL float* kkd = sm + S::KKD + hh * 64;
+        const CROCINFER_LOCAL float* kqd = sm + S::KQD + hh * 64;
         float d[kCh];
 #pragma unroll
         for (int t = 0; t < kCh; ++t) {
@@ -403,15 +403,15 @@ struct GdnKernel {
         const float fk = sm[S::INV + kCh + t];
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
-          const sycl::float4 kv = B70_CL4(sm + S::KR + t * kD + (kl + LPC * j) * 4);
+          const sycl::float4 kv = CROCINFER_CL4(sm + S::KR + t * kD + (kl + LPC * j) * 4);
 #pragma unroll
           for (int e = 0; e < 4; ++e) st[j][e] = st[j][e] * at + (kv[e] * fk) * dv;
         }
         if (p.state_all) {
-          B70_GLOBAL float* dstp = p.state_all + static_cast<size_t>(t0 + t) * p.Hv * kD * kD + (srow - p.state);
+          CROCINFER_GLOBAL float* dstp = p.state_all + static_cast<size_t>(t0 + t) * p.Hv * kD * kD + (srow - p.state);
 #pragma unroll
           for (int j = 0; j < NQ; ++j)
-            B70_G4(dstp + (kl + LPC * j) * 4) = sycl::float4(st[j][0], st[j][1], st[j][2], st[j][3]);
+            CROCINFER_G4(dstp + (kl + LPC * j) * 4) = sycl::float4(st[j][0], st[j][1], st[j][2], st[j][3]);
         }
       }
       if (l < kHpk * kCh && l % kCh < n) {
@@ -449,7 +449,7 @@ struct GdnKernel {
             if (t < p.T) {
               o[e] = p.o_ws[(static_cast<size_t>(t) * p.Hv + h) * kD + l];
               zz[e] = bf16_to_float(p.z[static_cast<size_t>(t) * p.ld_z + h * kD + l]);
-              const B70_GLOBAL float* sp = p.ss_ws + (static_cast<size_t>(t) * p.Hv + h) * NSC;
+              const CROCINFER_GLOBAL float* sp = p.ss_ws + (static_cast<size_t>(t) * p.Hv + h) * NSC;
 #pragma unroll
               for (int q = 0; q < NSC; ++q) ss[e] += sp[q];
             }
@@ -470,7 +470,7 @@ struct GdnKernel {
     if (p.dbg == 14) return;
 #pragma unroll
     for (int j = 0; j < NQ; ++j)
-      B70_G4(srow + (kl + LPC * j) * 4) = sycl::float4(st[j][0], st[j][1], st[j][2], st[j][3]);
+      CROCINFER_G4(srow + (kl + LPC * j) * 4) = sycl::float4(st[j][0], st[j][1], st[j][2], st[j][3]);
   }
 };
 
@@ -517,7 +517,7 @@ sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a) {
   gp.T = s.T, gp.Hk = s.Hk, gp.Hv = s.Hv, gp.NS = s.NS, gp.C = gdn_channels(s);
   gp.eps = s.eps;
   gp.ts = G(a.debug_ts);
-  if (const char* e = std::getenv("B70_GDN_DBG")) gp.dbg = std::atoi(e);
+  if (const char* e = std::getenv("CROCINFER_GDN_DBG")) gp.dbg = std::atoi(e);
   switch (s.NS) {
     case 2: return launch<128>(q, gp);
     case 4: return launch<64>(q, gp);
@@ -526,9 +526,9 @@ sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a) {
   }
 }
 
-}  // namespace b70
+}  // namespace crocinfer
 
-namespace b70 {
+namespace crocinfer {
 
 // ---- decode path (T = 1..8: decode and speculative verify) -------------------------------------
 namespace {
@@ -587,7 +587,7 @@ sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int 
           const float yv = rbf(y * fast_sigmoid(y));
           u0 = u1, u1 = u2, u2 = xin;
           if (call && t + 1 < T) {  // conv state after token t (the last one is the live state)
-            B70_GLOBAL uint16_t* c = call + static_cast<size_t>(t) * 3 * C + ch;
+            CROCINFER_GLOBAL uint16_t* c = call + static_cast<size_t>(t) * 3 * C + ch;
             c[0] = u0, c[C] = u1, c[2 * C] = u2;
           }
           if (l < 2 * kD) sm[l] = yv;
@@ -643,18 +643,18 @@ sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int 
         const int gl = it.get_global_id(0);
         const int colg = gl / LPC, kl = gl % LPC;  // colg = h * 128 + v
         const int h = colg / kD, kh = h / 2;
-        B70_GLOBAL float* row = st + static_cast<size_t>(colg) * kD;
+        CROCINFER_GLOBAL float* row = st + static_cast<size_t>(colg) * kD;
         sycl::float4 sv[NQ];
 #pragma unroll
-        for (int j = 0; j < NQ; ++j) sv[j] = B70_CG4(row + (kl + LPC * j) * 4);
+        for (int j = 0; j < NQ; ++j) sv[j] = CROCINFER_CG4(row + (kl + LPC * j) * 4);
         auto sgp = it.get_sub_group();
         for (int t = 0; t < T; ++t) {
           sycl::float4 kv[NQ], qv[NQ];
 #pragma unroll
           for (int j = 0; j < NQ; ++j) {
             const int k = (kl + LPC * j) * 4;
-            kv[j] = B70_CG4(w + W.kn(t) + kh * kD + k);
-            qv[j] = B70_CG4(w + W.qn(t) + kh * kD + k);
+            kv[j] = CROCINFER_CG4(w + W.kn(t) + kh * kD + k);
+            qv[j] = CROCINFER_CG4(w + W.qn(t) + kh * kD + k);
           }
           const float eg = w[W.hp(t) + h * 4], beta = w[W.hp(t) + h * 4 + 1], kq = w[W.hp(t) + h * 4 + 2];
           const float vt = w[W.vv(t) + colg];
@@ -676,13 +676,13 @@ sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int 
 #pragma unroll
             for (int e = 0; e < 4; ++e) sv[j][e] = sv[j][e] * eg + kv[j][e] * d;
           if (sall && t + 1 < T) {  // state after token t (the last one is the live state)
-            B70_GLOBAL float* srow = sall + t * snap + static_cast<size_t>(colg) * kD;
+            CROCINFER_GLOBAL float* srow = sall + t * snap + static_cast<size_t>(colg) * kD;
 #pragma unroll
-            for (int j = 0; j < NQ; ++j) B70_G4(srow + (kl + LPC * j) * 4) = sv[j];
+            for (int j = 0; j < NQ; ++j) CROCINFER_G4(srow + (kl + LPC * j) * 4) = sv[j];
           }
         }
 #pragma unroll
-        for (int j = 0; j < NQ; ++j) B70_G4(row + (kl + LPC * j) * 4) = sv[j];
+        for (int j = 0; j < NQ; ++j) CROCINFER_G4(row + (kl + LPC * j) * 4) = sv[j];
       });
     };
     switch (lpc) {
@@ -711,4 +711,4 @@ sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int 
   });
 }
 
-}  // namespace b70
+}  // namespace crocinfer

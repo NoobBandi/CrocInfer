@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kHeadDim = 256;
 constexpr int kRopeDim = 64;   // 25% of 256; the indexer ropes the first 64 of its 128 too
@@ -107,4 +107,4 @@ struct AttnPrefillDesc {
 const char* attention_prefill_check(const AttnPrefillDesc& d);
 sycl::event attention_prefill(sycl::queue& q, const AttnPrefillDesc& d);
 
-}  // namespace b70
+}  // namespace crocinfer

@@ -14,14 +14,14 @@
 #include <string>
 #include <vector>
 
-#include "b70/gemm.h"
-#include "b70/vision.h"
+#include "crocinfer/gemm.h"
+#include "crocinfer/vision.h"
 #include "model/qwen4_vision.h"
 #include "oracle_io.h"
 #include "test_util.h"
 
 using namespace tu;
-namespace vz = b70::vision;
+namespace vz = crocinfer::vision;
 
 namespace {
 
@@ -127,7 +127,7 @@ int unit(sycl::queue& q) {
   }
 
   // --- GEMM epilogues: bias, gelu tanh / erf, residual (also through split-K: small M with a workspace)
-  for (int act : {b70::gemm::kActNone, b70::gemm::kGeluTanh, b70::gemm::kGeluErf})
+  for (int act : {crocinfer::gemm::kActNone, crocinfer::gemm::kGeluTanh, crocinfer::gemm::kGeluErf})
     for (int M : {8, 300}) {
       const int K = 1152, N = 4304;
       std::vector<uint16_t> x(static_cast<size_t>(M) * K), w(static_cast<size_t>(K) * N), bias(N), res(static_cast<size_t>(M) * N);
@@ -138,10 +138,10 @@ int unit(sycl::queue& q) {
       uint16_t *dx = upload(q, x), *dw = upload(q, w), *db = upload(q, bias), *dr = upload(q, res);
       uint16_t* dout = sycl::malloc_device<uint16_t>(res.size(), q);
       uint8_t* ws = sycl::malloc_device<uint8_t>(16 << 20, q);
-      b70::gemm::Desc d;
+      crocinfer::gemm::Desc d;
       d.M = M, d.K = K, d.N = N, d.x = dx, d.ldx = K, d.w = dw, d.out = dout, d.ldo = N, d.ws = ws, d.ws_bytes = 16 << 20;
-      d.bias = db, d.act = act, d.residual = act == b70::gemm::kActNone ? dr : nullptr, d.ldr = N;
-      b70::gemm::run(q, d).wait();
+      d.bias = db, d.act = act, d.residual = act == crocinfer::gemm::kActNone ? dr : nullptr, d.ldr = N;
+      crocinfer::gemm::run(q, d).wait();
       auto got = download(q, dout, res.size());
       Cmp c;
       for (int m = 0; m < M; ++m)
@@ -149,8 +149,8 @@ int unit(sycl::queue& q) {
           double a = 0;
           for (int k = 0; k < K; ++k) a += static_cast<double>(bf(x[m * K + k])) * bf(w[static_cast<size_t>(k) * N + n]);
           double y = rbf(static_cast<float>(a + bf(bias[n])));
-          if (act == b70::gemm::kGeluTanh) y = rbf(static_cast<float>(0.5 * y * (1 + std::tanh(std::sqrt(2 / M_PI) * (y + 0.044715 * y * y * y)))));
-          if (act == b70::gemm::kGeluErf) y = rbf(static_cast<float>(0.5 * y * (1 + std::erf(y / std::sqrt(2.0)))));
+          if (act == crocinfer::gemm::kGeluTanh) y = rbf(static_cast<float>(0.5 * y * (1 + std::tanh(std::sqrt(2 / M_PI) * (y + 0.044715 * y * y * y)))));
+          if (act == crocinfer::gemm::kGeluErf) y = rbf(static_cast<float>(0.5 * y * (1 + std::erf(y / std::sqrt(2.0)))));
           if (d.residual) y = rbf(static_cast<float>(y + bf(res[static_cast<size_t>(m) * N + n])));
           c.add(bf(got[static_cast<size_t>(m) * N + n]), y, 1e-3, 1.6e-2);
         }
@@ -379,7 +379,7 @@ int oracle_check(sycl::queue& q, const std::string& model, const std::string& du
     cs.push_back(std::move(c));
   }
   auto t0 = std::chrono::steady_clock::now();
-  b70::model::Qwen4Vision vis(q, model, static_cast<int>((maxn + 3) / 4 * 4));
+  crocinfer::model::Qwen4Vision vis(q, model, static_cast<int>((maxn + 3) / 4 * 4));
   std::printf("loaded: weights %.1f MB, workspace %.1f MB for %zu patches (%.1f s)\n", vis.weight_bytes() / 1e6,
               vis.workspace_bytes() / 1e6, maxn,
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -387,7 +387,7 @@ int oracle_check(sycl::queue& q, const std::string& model, const std::string& du
   for (auto& c : cs) {
     uint16_t* dp = sycl::malloc_device<uint16_t>(c.patches.size(), q);
     q.memcpy(dp, c.patches.data(), c.patches.size() * 2).wait();
-    const size_t mrows = static_cast<size_t>(b70::model::Qwen4Vision::merged_rows(c.grid));
+    const size_t mrows = static_cast<size_t>(crocinfer::model::Qwen4Vision::merged_rows(c.grid));
     uint16_t* dout = sycl::malloc_device<uint16_t>(mrows * vz::kOutHidden, q);
     const std::vector<std::string> taps = {"embed", "b00", "b13", "b26", "merger.norm"};
     std::vector<std::pair<std::string, uint16_t*>> tp;
@@ -416,7 +416,7 @@ int oracle_check(sycl::queue& q, const std::string& model, const std::string& du
       ok &= df.rel_rms < 5e-2;
     }
     // time
-    b70::model::Qwen4Vision::Timing tm;
+    crocinfer::model::Qwen4Vision::Timing tm;
     vis.set_timing(&tm);
     std::vector<double> tot, att;
     for (int r = 0; r < 5; ++r) {
@@ -436,7 +436,7 @@ int time_tower(sycl::queue& q, const std::string& model, const std::string& list
   for (const auto& s : split(list)) ns.push_back(std::stoi(s));
   int maxn = 0;
   for (int n : ns) maxn = std::max(maxn, n);
-  b70::model::Qwen4Vision vis(q, model, maxn);
+  crocinfer::model::Qwen4Vision vis(q, model, maxn);
   std::printf("weights %.1f MB, workspace %.1f MB for %d patches\n", vis.weight_bytes() / 1e6, vis.workspace_bytes() / 1e6, maxn);
   std::mt19937 g(3);
   std::uniform_real_distribution<float> u(-1.f, 1.f);
@@ -450,7 +450,7 @@ int time_tower(sycl::queue& q, const std::string& model, const std::string& list
     side -= side % 2;
     std::array<int, 3> grid{1, side, n / side};
     if (grid[2] % 2 || grid[1] * grid[2] != n) grid = {1, 2, n / 2};
-    b70::model::Qwen4Vision::Timing tm;
+    crocinfer::model::Qwen4Vision::Timing tm;
     vis.set_timing(&tm);
     std::vector<double> tot, att;
     for (int r = 0; r < 5; ++r) {

@@ -18,7 +18,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 mkdir -p "$DUMPS"
 
-exec docker run --rm --name "b70-vision-oracle-$$" \
+exec docker run --rm --name "crocinfer-vision-oracle-$$" \
   --entrypoint /opt/venv/bin/python \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONUNBUFFERED=1 \
   --memory "${MEM_LIMIT:-32g}" \

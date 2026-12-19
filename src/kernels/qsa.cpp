@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// QSA indexer, see include/b70/qsa.h.
+// QSA indexer, see include/crocinfer/qsa.h.
 //
 // Kernels (all with fixed geometry):
 //   prep    M x 5 work-groups of 16 lanes: q heads normed + roped, raw key appended to the cache.
@@ -12,14 +12,14 @@
 //           largest score and writes the new prefix / remaining count; it also re-zeroes the bins.
 //   select  one 1024-lane work-group per query: ordered compaction (two group scans) of the blocks
 //           above the threshold plus the lowest-id ties.
-#include "b70/qsa.h"
+#include "crocinfer/qsa.h"
 
 #include <algorithm>
 
-#include "b70/attention.h"
+#include "crocinfer/attention.h"
 #include "dev_util.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kScoreWgs = 64;
@@ -590,4 +590,4 @@ sycl::event qsa_prefill(sycl::queue& q, const QsaPrefillDesc& d) {
   return e;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

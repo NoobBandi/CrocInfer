@@ -23,7 +23,7 @@
 
 #include "io/pack_reader.h"
 
-namespace b70::rt {
+namespace crocinfer::rt {
 
 inline constexpr int kWorld = 2;
 
@@ -186,4 +186,4 @@ class CopyExchange {
   std::vector<std::array<bool, kWorld>> posted_;                    // [site][rank] since the last send
 };
 
-}  // namespace b70::rt
+}  // namespace crocinfer::rt

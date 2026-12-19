@@ -49,7 +49,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kNanoQHeads = 8;    // query heads per rank
 constexpr int kNanoHeadDim = 256;
@@ -152,4 +152,4 @@ struct NanoMqaScratchView {
 NanoMqaScratchView nano_mqa_decode_view(void* scratch, int capacity, int parts = 32);
 NanoMqaScratchView nano_mqa_prefill_view(void* scratch, int capacity, int max_rows, int rows_per_pass = 128);
 
-}  // namespace b70
+}  // namespace crocinfer

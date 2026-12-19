@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 // Continues a running CRC: crc32c(b, n2, crc32c(a, n1)) == crc32c(a ++ b). Start with crc = 0.
 uint32_t crc32c(const void* data, size_t n, uint32_t crc = 0);
@@ -21,4 +21,4 @@ uint32_t crc32c_parallel(const void* data, size_t n, int threads);
 // CRC of A ++ B from crc(A), crc(B) and len(B).
 uint32_t crc32c_combine(uint32_t crc_a, uint32_t crc_b, size_t len_b);
 
-}  // namespace b70
+}  // namespace crocinfer

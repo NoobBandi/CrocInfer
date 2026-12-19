@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70::gdp_decode / gdp_prefill (Gated DeltaProduct core of NemoChonk-Nano, include/b70/gdp.h)
+// crocinfer::gdp_decode / gdp_prefill (Gated DeltaProduct core of NemoChonk-Nano, include/crocinfer/gdp.h)
 // against a float64 CPU implementation of docs/NANO_ARCH.md section 5: the token recurrence with the
 // three Householder steps exactly as ref/nano/nano_ref.py gdp_recurrent, bf16 inputs.
 //
@@ -10,15 +10,15 @@
 //                                      blocks 0 and 4 for both TP = 2 ranks, inputs from the dumped
 //                                      pre-conv activations, weights from the checkpoint
 //   test_gdp time [iters]              decode per layer per rank (T = 1..8, device time and graph wall
-//                                      over 64 layer-sized states; B70_FLUSH=1 flushes L2 first,
-//                                      B70_H=24 times the whole layer on one card)
+//                                      over 64 layer-sized states; CROCINFER_FLUSH=1 flushes L2 first,
+//                                      CROCINFER_H=24 times the whole layer on one card)
 //   test_gdp ptime                     prefill tokens/s per layer per rank
 //
 // Metric: rel_rms = sqrt(sum (x - ref)^2 / sum ref^2). The bf16 output alone costs ~1.6e-3 (round to
 // nearest of 8 mantissa bits), so y also counts the values further than one bf16 ulp (+ 1e-4) from
 // the reference.
 
-#include "b70/gdp.h"
+#include "crocinfer/gdp.h"
 #include "oracle_io.h"
 #include "test_util.h"
 
@@ -51,7 +51,7 @@ struct CpuState {
   std::vector<double> S;       // [H][64][128]
 };
 
-int chans(int H) { return b70::gdp_channels(H); }
+int chans(int H) { return crocinfer::gdp_channels(H); }
 
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
@@ -247,10 +247,10 @@ struct GpuLayer {
     a = dev.alloc<uint16_t>(static_cast<size_t>(tmax) * H);
     bl = dev.alloc<uint16_t>(static_cast<size_t>(tmax) * H * NH);
     y = dev.alloc<uint16_t>(static_cast<size_t>(tmax) * H * DV);
-    state_all = dev.alloc<float>(static_cast<size_t>(b70::kGdpMaxDecodeT) * H * DV * DK);
-    conv_all = dev.alloc<uint16_t>(static_cast<size_t>(b70::kGdpMaxDecodeT) * 3 * C);
-    b70::GdpShape s{tmax, H};
-    ws = dev.alloc<char>(b70::gdp_prefill_workspace_bytes(s));
+    state_all = dev.alloc<float>(static_cast<size_t>(crocinfer::kGdpMaxDecodeT) * H * DV * DK);
+    conv_all = dev.alloc<uint16_t>(static_cast<size_t>(crocinfer::kGdpMaxDecodeT) * 3 * C);
+    crocinfer::GdpShape s{tmax, H};
+    ws = dev.alloc<char>(crocinfer::gdp_prefill_workspace_bytes(s));
   }
   // decode: snapshots on request; prefill otherwise
   void run(const Inputs& in, bool decode, bool snaps, double eps) {
@@ -259,14 +259,14 @@ struct GpuLayer {
     q.memcpy(gate, in.gate.data(), in.gate.size() * 2);
     q.memcpy(a, in.a.data(), in.a.size() * 2);
     q.memcpy(bl, in.bl.data(), in.bl.size() * 2).wait();
-    b70::GdpShape s{in.T, H, static_cast<float>(eps)};
-    b70::GdpArgs g{};
+    crocinfer::GdpShape s{in.T, H, static_cast<float>(eps)};
+    crocinfer::GdpArgs g{};
     g.qkv = qkv, g.ld_qkv = C, g.gate = gate, g.ld_gate = H * DV, g.a = a, g.ld_a = H, g.bl = bl, g.ld_bl = H * NH;
     g.conv_w = conv_w, g.A_log = A_log, g.dt_bias = dt_bias, g.o_norm = o_norm;
     g.state = state, g.conv_state = conv_state, g.y = y, g.ld_y = H * DV;
     if (snaps) g.state_all = state_all, g.conv_state_all = conv_all;
     g.workspace = ws;
-    (decode ? b70::gdp_decode(q, s, g) : b70::gdp_prefill(q, s, g)).wait();
+    (decode ? crocinfer::gdp_decode(q, s, g) : crocinfer::gdp_prefill(q, s, g)).wait();
   }
   std::vector<uint16_t> get_y(int T) { return dev.down(y, static_cast<size_t>(T) * H * DV); }
   std::vector<float> get_S() { return dev.down(state, static_cast<size_t>(H) * DV * DK); }
@@ -624,8 +624,8 @@ void l2_flush(sycl::queue& q) {
 
 int timing(sycl::queue& q, int iters) {
   namespace syclex = sycl::ext::oneapi::experimental;
-  const bool flush = std::getenv("B70_FLUSH") != nullptr;
-  const int H = std::getenv("B70_H") ? std::atoi(std::getenv("B70_H")) : 12, C = chans(H), L = 64;  // 64 x 393 KB: more than L2
+  const bool flush = std::getenv("CROCINFER_FLUSH") != nullptr;
+  const int H = std::getenv("CROCINFER_H") ? std::atoi(std::getenv("CROCINFER_H")) : 12, C = chans(H), L = 64;  // 64 x 393 KB: more than L2
   std::mt19937 g(7);
   Weights w = make_weights(H, g);
   Inputs in = make_inputs(H, 8, g);
@@ -641,7 +641,7 @@ int timing(sycl::queue& q, int iters) {
   auto* sall = dev.alloc<float>(static_cast<size_t>(8) * H * DV * DK);
   auto* call = dev.alloc<uint16_t>(static_cast<size_t>(8) * 3 * C);
   auto mk = [&](int i, bool snaps) {
-    b70::GdpArgs g{};
+    crocinfer::GdpArgs g{};
     g.qkv = qkv, g.ld_qkv = C, g.gate = gate, g.ld_gate = H * DV, g.a = a, g.ld_a = H, g.bl = bl, g.ld_bl = H * NH;
     g.conv_w = cw, g.A_log = al, g.dt_bias = dt, g.o_norm = nw, g.state = S[i], g.conv_state = cs[i], g.y = y, g.ld_y = H * DV;
     if (snaps) g.state_all = sall, g.conv_state_all = call;
@@ -651,14 +651,14 @@ int timing(sycl::queue& q, int iters) {
   std::printf("gdp_decode per layer per rank (H = 12, %d distinct layers%s), us:\n", L, flush ? ", L2 flushed before each" : "");
   std::printf("  T  snapshots  device(mean)  graph wall\n");
   for (int T = 1; T <= 8; ++T) {
-    b70::GdpShape s{T, H};
+    crocinfer::GdpShape s{T, H};
     const bool snaps = T > 1;
     // device time per call
     std::vector<sycl::event> ev;
     for (int it = 0; it < iters; ++it)
       for (int i = 0; i < L; ++i) {
         if (flush) l2_flush(q);
-        ev.push_back(b70::gdp_decode(q, s, mk(i, snaps)));
+        ev.push_back(crocinfer::gdp_decode(q, s, mk(i, snaps)));
       }
     q.wait();
     double dsum = 0;
@@ -669,7 +669,7 @@ int timing(sycl::queue& q, int iters) {
     for (int it = 0; it < iters; ++it)
       for (int i = 0; i < L; ++i) {
         if (flush) l2_flush(q);
-        b70::gdp_decode(q, s, mk(i, snaps));
+        crocinfer::gdp_decode(q, s, mk(i, snaps));
       }
     gr.end_recording(q);
     auto ex = gr.finalize();
@@ -692,10 +692,10 @@ int timing(sycl::queue& q, int iters) {
     std::printf("  %d  %-9s  %8.2f      %8.2f\n", T, snaps ? "yes" : "no", dsum / ev.size(), (us - flush_us) / (iters * L));
   }
   {  // T = 8 without snapshots, for the cost of the snapshot writes
-    b70::GdpShape s{8, H};
+    crocinfer::GdpShape s{8, H};
     std::vector<sycl::event> ev;
     for (int it = 0; it < iters; ++it)
-      for (int i = 0; i < L; ++i) ev.push_back(b70::gdp_decode(q, s, mk(i, false)));
+      for (int i = 0; i < L; ++i) ev.push_back(crocinfer::gdp_decode(q, s, mk(i, false)));
     q.wait();
     double dsum = 0;
     for (auto& e : ev) dsum += tu::event_us(e);
@@ -719,19 +719,19 @@ int ptiming(sycl::queue& q) {
     q.memcpy(L.gate, in.gate.data(), in.gate.size() * 2);
     q.memcpy(L.a, in.a.data(), in.a.size() * 2);
     q.memcpy(L.bl, in.bl.data(), in.bl.size() * 2).wait();
-    b70::GdpShape s{T, H};
-    b70::GdpArgs ga{};
+    crocinfer::GdpShape s{T, H};
+    crocinfer::GdpArgs ga{};
     ga.qkv = L.qkv, ga.ld_qkv = C, ga.gate = L.gate, ga.ld_gate = H * DV, ga.a = L.a, ga.ld_a = H, ga.bl = L.bl, ga.ld_bl = H * NH;
     ga.conv_w = L.conv_w, ga.A_log = L.A_log, ga.dt_bias = L.dt_bias, ga.o_norm = L.o_norm;
     ga.state = L.state, ga.conv_state = L.conv_state, ga.y = L.y, ga.ld_y = H * DV, ga.workspace = L.ws;
-    b70::gdp_prefill(q, s, ga).wait();
+    crocinfer::gdp_prefill(q, s, ga).wait();
     const int iters = T >= 4096 ? 5 : 20;
     auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) b70::gdp_prefill(q, s, ga);
+    for (int i = 0; i < iters; ++i) crocinfer::gdp_prefill(q, s, ga);
     q.wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
     std::printf("  T=%-6d %9.1f us  %8.0f tok/s   (workspace %.1f MB)\n", T, us, T / us * 1e6,
-                b70::gdp_prefill_workspace_bytes(s) / 1e6);
+                crocinfer::gdp_prefill_workspace_bytes(s) / 1e6);
   }
   return 0;
 }

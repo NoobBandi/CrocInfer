@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Per-Layer Embedding, see include/b70/ple.h.
+// Per-Layer Embedding, see include/crocinfer/ple.h.
 //
 // Kernels: ple_embed (one 128-lane work-group per token: 16 heads x 8 lanes; each lane hashes its
 // head and reads 16 bytes of the FP8 row straight from host USM), row_gemv for key | value in one
@@ -7,18 +7,18 @@
 // segmented sums), ple_conv (8 channels per lane, all M tokens, then the new conv state and the
 // n-gram context). Prefill (ple_apply_prefill): key | value on the bf16 DPAS GEMM, the same gate
 // kernel, the conv with one work-item per (token, 8 channels) and a separate state write.
-#include "b70/ple.h"
+#include "crocinfer/ple.h"
 
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
 
-#include "b70/gemm.h"
-#include "b70/gemv_bf16.h"
+#include "crocinfer/gemm.h"
+#include "crocinfer/gemv_bf16.h"
 #include "dev_util.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kW = 4 * kPleDim;  // 8192, hc_count * hidden
@@ -406,4 +406,4 @@ sycl::event ple_apply_prefill(sycl::queue& q, int M, uint16_t* h, const PleWeigh
   return e4;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

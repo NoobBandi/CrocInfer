@@ -16,7 +16,7 @@
 
 #include "io/json.h"
 
-namespace b70::serve {
+namespace crocinfer::serve {
 
 struct ToolCallOut {
   std::string name;
@@ -47,4 +47,4 @@ class ToolStream {
 // Every complete call in text (from its first <tool_call> on), for checks and non-streamed replies.
 std::vector<ToolCallOut> parse_tool_calls(const std::string& text, const json::Value& tools);
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

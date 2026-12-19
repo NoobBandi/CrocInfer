@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GDP prefill: the recurrence of include/b70/gdp.h in chunked WY / UT form over the expanded step
+// GDP prefill: the recurrence of include/crocinfer/gdp.h in chunked WY / UT form over the expanded step
 // sequence (token t = steps 3t, 3t+1, 3t+2; the decay sits on the first step, q on the last).
 //
 // A chunk is 16 tokens = 48 steps. With S0 the state before the chunk ([v][k]), step keys k_i
@@ -26,11 +26,11 @@
 
 #include <algorithm>
 
-#include "b70/gdp.h"
+#include "crocinfer/gdp.h"
 #include "gdp_common.h"
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -52,19 +52,19 @@ constexpr int kRecG = kRecP + kTC * kSC;   // [16]: [0] = e^(G_last)
 constexpr int kRec = kRecG + 16;
 
 struct GdpPfParams {
-  const B70_GLOBAL uint16_t* qkv;
-  const B70_GLOBAL uint16_t* gate;
-  const B70_GLOBAL uint16_t* a;
-  const B70_GLOBAL uint16_t* bl;
-  const B70_GLOBAL uint16_t* conv_w;
-  const B70_GLOBAL uint16_t* A_log;
-  const B70_GLOBAL uint16_t* dt_bias;
-  const B70_GLOBAL uint16_t* o_norm;
-  B70_GLOBAL float* state;
-  B70_GLOBAL uint16_t* conv_state;
-  B70_GLOBAL uint16_t* y;
-  B70_GLOBAL float* rec;  // [NC][H][kRec]
-  B70_GLOBAL float* o;    // [Tp][H][64]
+  const CROCINFER_GLOBAL uint16_t* qkv;
+  const CROCINFER_GLOBAL uint16_t* gate;
+  const CROCINFER_GLOBAL uint16_t* a;
+  const CROCINFER_GLOBAL uint16_t* bl;
+  const CROCINFER_GLOBAL uint16_t* conv_w;
+  const CROCINFER_GLOBAL uint16_t* A_log;
+  const CROCINFER_GLOBAL uint16_t* dt_bias;
+  const CROCINFER_GLOBAL uint16_t* o_norm;
+  CROCINFER_GLOBAL float* state;
+  CROCINFER_GLOBAL uint16_t* conv_state;
+  CROCINFER_GLOBAL uint16_t* y;
+  CROCINFER_GLOBAL float* rec;  // [NC][H][kRec]
+  CROCINFER_GLOBAL float* o;    // [Tp][H][64]
   int ld_qkv, ld_gate, ld_a, ld_bl, ld_y;
   int T, H, C;
   int t0, Tp, NC;  // this pass: first token, tokens, chunks
@@ -92,15 +92,15 @@ struct GdpIntraKernel {
   }
 
   void operator()(sycl::nd_item<1> it) const {
-    B70_LOCAL float* sm = (B70_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
     auto sgp = it.get_sub_group();
     const int l = static_cast<int>(it.get_local_id(0));
     const int sg = static_cast<int>(sgp.get_group_linear_id()), ln = static_cast<int>(sgp.get_local_linear_id());
     const int wg = static_cast<int>(it.get_group(0));
     const int H = p.H, cc = wg / H, h = wg % H;
     const int t0 = p.t0 + cc * kTC, n = sycl::min(kTC, p.T - t0);
-    B70_GLOBAL float* rec = p.rec + (static_cast<size_t>(cc) * H + h) * kRec;
-    B70_LOCAL float* E = sm + kIE;
+    CROCINFER_GLOBAL float* rec = p.rec + (static_cast<size_t>(cc) * H + h) * kRec;
+    CROCINFER_LOCAL float* E = sm + kIE;
 
     // ---- conv + silu: lane = (channel group of 8 of the head's 88, half of the chunk's tokens) --------
     constexpr int kGroups = kHeadCh / 8;
@@ -121,7 +121,7 @@ struct GdpIntraKernel {
 #pragma unroll
       for (int r = 0; r < 11; ++r) {  // rows past T re-read row T - 1 (their outputs are zeroed)
         const int tau = sycl::min(t0 + tb - 3 + r, p.T - 1);
-        const B70_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + ch
+        const CROCINFER_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + ch
                                                  : p.qkv + static_cast<size_t>(tau) * p.ld_qkv + ch;
         xr[r] = ld16(ptr);
       }
@@ -132,9 +132,9 @@ struct GdpIntraKernel {
         float y[8];
         conv8(wr, xr[j], xr[j + 1], xr[j + 2], xr[j + 3], y);
         const float keep = tb + j < n ? 1.f : 0.f;
-        B70_LOCAL float* d = sm + dst + (tb + j) * pitch;
-        B70_L4(d) = sycl::float4(y[0], y[1], y[2], y[3]) * keep;
-        B70_L4(d + 4) = sycl::float4(y[4], y[5], y[6], y[7]) * keep;
+        CROCINFER_LOCAL float* d = sm + dst + (tb + j) * pitch;
+        CROCINFER_L4(d) = sycl::float4(y[0], y[1], y[2], y[3]) * keep;
+        CROCINFER_L4(d + 4) = sycl::float4(y[4], y[5], y[6], y[7]) * keep;
       }
     } else if (l >= 192 && l < 192 + kTC) {  // g of token l - 192 (0 past T)
       const int tt = l - 192, tok = t0 + sycl::min(tt, n - 1);
@@ -151,19 +151,19 @@ struct GdpIntraKernel {
     // ---- l2 factors: 4 lanes per vector (16 q rows, then 48 k rows); the decay table ----------------
     {
       const int vec = l >> 2, part = l & 3;
-      B70_LOCAL float* x = sm + (vec < kTC ? kIQ + vec * kDk : kIK + (vec - kTC) * kDk) + part * 32;
+      CROCINFER_LOCAL float* x = sm + (vec < kTC ? kIQ + vec * kDk : kIK + (vec - kTC) * kDk) + part * 32;
       sycl::float4 v[8];
       float acc = 0.f;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        v[i] = B70_CL4(x + 4 * i);
+        v[i] = CROCINFER_CL4(x + 4 * i);
         acc += v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2] + v[i][3] * v[i][3];
       }
       acc += sycl::permute_group_by_xor(sgp, acc, 1);
       acc += sycl::permute_group_by_xor(sgp, acc, 2);
       const float f = sycl::rsqrt(acc + 1e-6f) * (vec < kTC ? 0.08838834764831845f : 1.f);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) B70_L4(x + 4 * i) = v[i] * f;
+      for (int i = 0; i < 8; ++i) CROCINFER_L4(x + 4 * i) = v[i] * f;
     }
     if (sg == kIWg / 16 - 1) {  // lane ln: start b = ln - 1 (b = -1: from the chunk start)
       const int b = ln - 1;
@@ -180,8 +180,8 @@ struct GdpIntraKernel {
     // ---- scan inputs: Q e^(G_t), K e^(G_last - G_i) ------------------------------------------------
     {
       const int row = l >> 2, part = l & 3;
-      const B70_LOCAL float* src;
-      B70_GLOBAL float* dst;
+      const CROCINFER_LOCAL float* src;
+      CROCINFER_GLOBAL float* dst;
       float f;
       if (row < kTC) {
         f = E[row * kE], src = sm + kIQ + row * kDk, dst = rec + kRecQ + row * kDk;
@@ -190,7 +190,7 @@ struct GdpIntraKernel {
         f = E[(kTC - 1) * kE + i / kN + 1], src = sm + kIK + i * kDk, dst = rec + kRecK + i * kDk;
       }
 #pragma unroll
-      for (int m = 0; m < 8; ++m) B70_G4(dst + part * 32 + 4 * m) = B70_CL4(src + part * 32 + 4 * m) * f;
+      for (int m = 0; m < 8; ++m) CROCINFER_G4(dst + part * 32 + 4 * m) = CROCINFER_CL4(src + part * 32 + 4 * m) * f;
     }
     // ---- Gram blocks of 4 x 4, two lanes per block (64 dims each): 78 blocks k_i.k_j (i >= j by
     // block), then the 48 blocks q_t.k_i (those wholly past step 3t+2 are zero) --------------------------
@@ -212,14 +212,14 @@ struct GdpIntraKernel {
 #pragma unroll
       for (int e = 0; e < 16; ++e) acc[e] = 0.f;
       if (valid) {
-        const B70_LOCAL float* A = sm + (kk ? kIK : kIQ) + ar * kDk;
-        const B70_LOCAL float* B = sm + kIK + bc * kDk;
+        const CROCINFER_LOCAL float* A = sm + (kk ? kIK : kIQ) + ar * kDk;
+        const CROCINFER_LOCAL float* B = sm + kIK + bc * kDk;
 #pragma unroll 4
         for (int s = 0; s < 16; ++s) {
           const int d = half * 64 + ((s + bidx) & 15) * 4;  // rotated per block: fewer bank conflicts
           sycl::float4 av[4], bv[4];
 #pragma unroll
-          for (int r = 0; r < 4; ++r) av[r] = B70_CL4(A + r * kDk + d), bv[r] = B70_CL4(B + r * kDk + d);
+          for (int r = 0; r < 4; ++r) av[r] = CROCINFER_CL4(A + r * kDk + d), bv[r] = CROCINFER_CL4(B + r * kDk + d);
 #pragma unroll
           for (int ri = 0; ri < 4; ++ri)
 #pragma unroll
@@ -247,7 +247,7 @@ struct GdpIntraKernel {
               const int j = bc + rj;
               pv[rj] = valid && j <= kN * i + 2 ? E[i * kE + j / kN + 1] * acc[ri * 4 + rj] : 0.f;
             }
-            B70_G4(rec + kRecP + i * kSC + bc) = sycl::float4(pv[0], pv[1], pv[2], pv[3]);
+            CROCINFER_G4(rec + kRecP + i * kSC + bc) = sycl::float4(pv[0], pv[1], pv[2], pv[3]);
           }
         }
       }
@@ -266,13 +266,13 @@ struct GdpIntraKernel {
       for (int t = 0; t < kSC - 1; ++t) {  // right-looking: X_t is final, update every later row
 #pragma unroll
         for (int u = (t + 1) / 4 * 4; u < kSC; u += 4) {
-          const sycl::float4 l4 = B70_CL4(sm + kIL + t * kSC + u);
+          const sycl::float4 l4 = CROCINFER_CL4(sm + kIL + t * kSC + u);
 #pragma unroll
           for (int x = 0; x < 4; ++x)
             if (u + x > t) X[u + x] -= l4[x] * X[t];
         }
       }
-      B70_GLOBAL float* dst = rec + (isu ? kRecU : kRecW) + col;
+      CROCINFER_GLOBAL float* dst = rec + (isu ? kRecU : kRecW) + col;
       const int pitch = isu ? kDv : kDk;
 #pragma unroll
       for (int i = 0; i < kSC; ++i) dst[i * pitch] = X[i];
@@ -302,7 +302,7 @@ struct GdpScanKernel {
   }
 
   void operator()(sycl::nd_item<1> it) const {
-    B70_LOCAL float* sm = (B70_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)slm.template get_multi_ptr<sycl::access::decorated::no>().get();
     auto sgp = it.get_sub_group();
     const int l = static_cast<int>(it.get_local_id(0));
     // sub-group id, not l / 16: the compiler must see that kb is uniform (scalar row loads)
@@ -311,20 +311,20 @@ struct GdpScanKernel {
     const int H = p.H, h = wg / (kDv / kVS), v0 = (wg % (kDv / kVS)) * kVS, kb = sg * 16;
 
     float st[16];
-    B70_GLOBAL float* srow = p.state + (static_cast<size_t>(h) * kDv + v0 + ln) * kDk + kb;
+    CROCINFER_GLOBAL float* srow = p.state + (static_cast<size_t>(h) * kDv + v0 + ln) * kDk + kb;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const sycl::float4 v = B70_CG4(srow + 4 * j);
+      const sycl::float4 v = CROCINFER_CG4(srow + 4 * j);
       st[4 * j] = v[0], st[4 * j + 1] = v[1], st[4 * j + 2] = v[2], st[4 * j + 3] = v[3];
     }
     float rv[16];  // rows of the next block (prefetched)
     {
-      const B70_GLOBAL float* R = p.rec + static_cast<size_t>(h) * kRec + kRecW + kb + ln;
+      const CROCINFER_GLOBAL float* R = p.rec + static_cast<size_t>(h) * kRec + kRecW + kb + ln;
 #pragma unroll
       for (int u = 0; u < 16; ++u) rv[u] = R[u * kDk];
     }
     for (int c = 0; c < p.NC; ++c) {
-      const B70_GLOBAL float* rec = p.rec + (static_cast<size_t>(c) * H + h) * kRec;
+      const CROCINFER_GLOBAL float* rec = p.rec + (static_cast<size_t>(c) * H + h) * kRec;
       const int tc = c * kTC, n = sycl::min(kTC, p.Tp - tc);
       // U of this lane's combine outputs, P rows of its two tokens: in flight during the products
       const int col = l & 15, r0 = l >> 4;
@@ -348,7 +348,7 @@ struct GdpScanKernel {
           for (int j = 0; j < 16; ++j) acc[u] += sycl::group_broadcast(sgp, rv[u], j) * st[j];
         }
         {  // next block: W rows, then Q rows, then the first K rows of the update
-          const B70_GLOBAL float* R = blk < 2 ? rec + kRecW + (16 * (blk + 1)) * kDk
+          const CROCINFER_GLOBAL float* R = blk < 2 ? rec + kRecW + (16 * (blk + 1)) * kDk
                                     : blk == 2 ? rec + kRecQ
                                                : rec + kRecK;
 #pragma unroll
@@ -392,7 +392,7 @@ struct GdpScanKernel {
 #pragma unroll
         for (int u = 0; u < 16; ++u) kv[u] = rv[u];
         {  // next K block, or the next chunk's first W block
-          const B70_GLOBAL float* R = blk < 2 ? rec + kRecK + (16 * (blk + 1)) * kDk
+          const CROCINFER_GLOBAL float* R = blk < 2 ? rec + kRecK + (16 * (blk + 1)) * kDk
                                               : p.rec + (static_cast<size_t>(sycl::min(c + 1, p.NC - 1)) * H + h) * kRec + kRecW;
 #pragma unroll
           for (int u = 0; u < 16; ++u) rv[u] = R[u * kDk + kb + ln];
@@ -407,7 +407,7 @@ struct GdpScanKernel {
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-      B70_G4(srow + 4 * j) = sycl::float4(st[4 * j], st[4 * j + 1], st[4 * j + 2], st[4 * j + 3]);
+      CROCINFER_G4(srow + 4 * j) = sycl::float4(st[4 * j], st[4 * j + 1], st[4 * j + 2], st[4 * j + 3]);
   }
 };
 
@@ -428,19 +428,19 @@ struct GdpNormKernel {
 #pragma unroll
       for (int j = 0; j < 3; ++j) {
         const int tau = p.T - 3 + j;
-        const B70_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
+        const CROCINFER_GLOBAL uint16_t* ptr = tau < 0 ? p.conv_state + static_cast<size_t>(3 + tau) * p.C + cg
                                                  : p.qkv + static_cast<size_t>(tau) * p.ld_qkv + cg;
         r[j] = ld16(ptr);
       }
 #pragma unroll
-      for (int j = 0; j < 3; ++j) B70_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) = r[j];
+      for (int j = 0; j < 3; ++j) CROCINFER_GU4(p.conv_state + static_cast<size_t>(j) * p.C + cg) = r[j];
     }
     const int npair = p.Tp * p.H;
     const int pr = static_cast<int>(gl / 8), part = static_cast<int>(gl % 8);
     const int pc = sycl::min(pr, npair - 1);
     const int tl = pc / p.H, h = pc % p.H, t = p.t0 + tl;
-    const B70_GLOBAL float* o = p.o + static_cast<size_t>(pc) * kDv + part * 8;
-    const sycl::float4 o0 = B70_CG4(o), o1 = B70_CG4(o + 4);
+    const CROCINFER_GLOBAL float* o = p.o + static_cast<size_t>(pc) * kDv + part * 8;
+    const sycl::float4 o0 = CROCINFER_CG4(o), o1 = CROCINFER_CG4(o + 4);
     float g8[8], w8[8], z[8];
     unpack8(ld16(p.gate + static_cast<size_t>(t) * p.ld_gate + h * kDv + part * 8), g8);
     unpack8(ld16(p.o_norm + h * kDv + part * 8), w8);
@@ -455,7 +455,7 @@ struct GdpNormKernel {
     for (int x = 1; x < 8; x <<= 1) ss += sycl::permute_group_by_xor(sgp, ss, x);
     const float r = sycl::rsqrt(ss * (1.0f / kDv) + p.eps);
     if (pr < npair)
-      B70_GU4(p.y + static_cast<size_t>(t) * p.ld_y + h * kDv + part * 8) =
+      CROCINFER_GU4(p.y + static_cast<size_t>(t) * p.ld_y + h * kDv + part * 8) =
           sycl::uint4(pack2(z[0] * r * w8[0], z[1] * r * w8[1]), pack2(z[2] * r * w8[2], z[3] * r * w8[3]),
                       pack2(z[4] * r * w8[4], z[5] * r * w8[5]), pack2(z[6] * r * w8[6], z[7] * r * w8[7]));
   }
@@ -507,4 +507,4 @@ sycl::event gdp_prefill(sycl::queue& q, const GdpShape& s, const GdpArgs& a) {
   return ev;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

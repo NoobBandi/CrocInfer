@@ -7,8 +7,8 @@
 //   test_lm_sample oracle [dir]   decode step 1 of the oracle (tests/oracle/export_cases.py output)
 //   test_lm_sample time [iters]   lm_head GEMV, candidates (greedy / sampling) and sample kernels
 
-#include "b70/gemv_nk.h"
-#include "b70/lm_sample.h"
+#include "crocinfer/gemv_nk.h"
+#include "crocinfer/lm_sample.h"
 #include "test_util.h"
 
 #include <cmath>
@@ -40,7 +40,7 @@ std::vector<int> sorted_ids(const float* lg) {
   return ord;
 }
 
-int ref_sample(const float* lg, const std::vector<int>& ord, const b70::LmSampleParams& p, int m, int* kept_n) {
+int ref_sample(const float* lg, const std::vector<int>& ord, const crocinfer::LmSampleParams& p, int m, int* kept_n) {
   if (p.greedy()) return ord[0];
   const float T = p.temperature;
   const float s0 = lg[ord[0]] / T;
@@ -93,25 +93,25 @@ struct Dev {
   uint32_t* fl;
   Dev(sycl::queue& qq, int m) : q(qq), M(m) {
     logits = sycl::malloc_device<float>(static_cast<size_t>(2) * M * NR, q);
-    rec = sycl::malloc_device<uint32_t>(static_cast<size_t>(2) * M * b70::kLmRecordWords, q);
-    ws = sycl::malloc_device(2 * b70::lm_candidates_workspace_bytes(M, NR), q);
+    rec = sycl::malloc_device<uint32_t>(static_cast<size_t>(2) * M * crocinfer::kLmRecordWords, q);
+    ws = sycl::malloc_device(2 * crocinfer::lm_candidates_workspace_bytes(M, NR), q);
     tok = sycl::malloc_device<int32_t>(M, q);
     fl = sycl::malloc_device<uint32_t>(M, q);
   }
   ~Dev() {
     sycl::free(logits, q), sycl::free(rec, q), sycl::free(ws, q), sycl::free(tok, q), sycl::free(fl, q);
   }
-  uint32_t* recr(int r) { return rec + static_cast<size_t>(r) * M * b70::kLmRecordWords; }
+  uint32_t* recr(int r) { return rec + static_cast<size_t>(r) * M * crocinfer::kLmRecordWords; }
   // Both ranks' candidates, then the sample on the pair of records.
-  void run(const b70::LmSampleParams& p, sycl::event* ev = nullptr) {
+  void run(const crocinfer::LmSampleParams& p, sycl::event* ev = nullptr) {
     for (int r = 0; r < 2; ++r) {
-      b70::LmCandArgs a{};
+      crocinfer::LmCandArgs a{};
       a.M = M, a.N = NR, a.logits = logits + static_cast<size_t>(r) * M * NR, a.ld = NR, a.id_base = r * NR;
       a.record = recr(r);
-      a.workspace = static_cast<char*>(ws) + r * b70::lm_candidates_workspace_bytes(M, NR);
-      b70::lm_candidates(q, a, p, ev ? ev + 2 * r : nullptr);
+      a.workspace = static_cast<char*>(ws) + r * crocinfer::lm_candidates_workspace_bytes(M, NR);
+      crocinfer::lm_candidates(q, a, p, ev ? ev + 2 * r : nullptr);
     }
-    sycl::event e = b70::lm_sample(q, M, recr(0), recr(1), p, tok, fl);
+    sycl::event e = crocinfer::lm_sample(q, M, recr(0), recr(1), p, tok, fl);
     if (ev) ev[4] = e;
     e.wait();
   }
@@ -145,11 +145,11 @@ int check(sycl::queue& q) {
   upload_logits(d, lg);
 
   // 1. records: each rank's top 64 (value desc, id asc), max, sum exp at T = 0.7
-  b70::LmSampleParams sp{};
+  crocinfer::LmSampleParams sp{};
   sp.temperature = 0.7f;
   sp.top_k = 0;  // the record carries the full-vocab sum only when top-k is disabled
   d.run(sp);
-  auto rec = tu::download(q, d.rec, static_cast<size_t>(2) * M * b70::kLmRecordWords);
+  auto rec = tu::download(q, d.rec, static_cast<size_t>(2) * M * crocinfer::kLmRecordWords);
   int rec_bad = 0;
   tu::Cmp csum;
   for (int r = 0; r < 2; ++r)
@@ -158,11 +158,11 @@ int check(sycl::queue& q) {
       std::vector<int> ord(NR);
       std::iota(ord.begin(), ord.end(), 0);
       std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return row[a] > row[b]; });
-      const uint32_t* rc = &rec[(static_cast<size_t>(r) * M + m) * b70::kLmRecordWords];
-      for (int j = 0; j < b70::kLmCand; ++j) {
+      const uint32_t* rc = &rec[(static_cast<size_t>(r) * M + m) * crocinfer::kLmRecordWords];
+      for (int j = 0; j < crocinfer::kLmCand; ++j) {
         float v;
         std::memcpy(&v, &rc[4 + j], 4);
-        rec_bad += v != row[ord[j]] || static_cast<int>(rc[4 + b70::kLmCand + j]) != r * NR + ord[j];
+        rec_bad += v != row[ord[j]] || static_cast<int>(rc[4 + crocinfer::kLmCand + j]) != r * NR + ord[j];
       }
       double s = 0;
       for (int i = 0; i < NR; ++i) s += std::exp((static_cast<double>(row[i]) - row[ord[0]]) / sp.temperature);
@@ -170,7 +170,7 @@ int check(sycl::queue& q) {
       std::memcpy(&gs, &rc[1], 4);
       csum.add(gs, s, 0, 1e-4);
     }
-  std::printf("records: %d mismatches in rank top-%d lists\n", rec_bad, b70::kLmCand);
+  std::printf("records: %d mismatches in rank top-%d lists\n", rec_bad, crocinfer::kLmCand);
   csum.print("rank sum exp");
   ok &= rec_bad == 0 && csum.ok();
 
@@ -189,7 +189,7 @@ int check(sycl::queue& q) {
   for (auto c : cases) {
     int bad = 0, n = 0, approx = 0, approx_needed = 0;
     for (uint64_t step = 0; step < 40; ++step) {
-      b70::LmSampleParams p{};
+      crocinfer::LmSampleParams p{};
       p.temperature = c.T, p.top_k = c.k, p.top_p = c.p, p.min_p = c.min_p, p.seed = 1234, p.step = step;
       d.run(p);
       auto tok = tu::download(q, d.tok, M);
@@ -198,7 +198,7 @@ int check(sycl::queue& q) {
         int kept = 0;
         const int ref = ref_sample(&lg[static_cast<size_t>(m) * V], ords[m], p, m, &kept);
         approx += fl[m] & 1u;
-        approx_needed += kept > 2 * b70::kLmCand - 8;  // kept set close to / past the candidates
+        approx_needed += kept > 2 * crocinfer::kLmCand - 8;  // kept set close to / past the candidates
         if (!(fl[m] & 1u)) bad += tok[m] != ref;
         ++n;
       }
@@ -213,7 +213,7 @@ int check(sycl::queue& q) {
     std::vector<int> cnt(V, 0);
     const int draws = 1500;
     for (int s = 0; s < draws / M; ++s) {
-      b70::LmSampleParams p{};
+      crocinfer::LmSampleParams p{};
       p.seed = 99, p.step = static_cast<uint64_t>(s), p.temperature = 3.0f, p.top_k = 20, p.top_p = 0.95f;
       d.run(p);
       auto tok = tu::download(q, d.tok, M);
@@ -279,7 +279,7 @@ int check(sycl::queue& q) {
       const int n = 2000;
       int acc = 0;
       for (int s = 0; s < n; ++s) {
-        b70::LmSampleParams p{};
+        crocinfer::LmSampleParams p{};
         p.seed = 7, p.step = static_cast<uint64_t>(s), p.temperature = temp, p.top_k = 20, p.top_p = 0.95f;
         p.draft = draft, p.n_draft = M - 1;
         d.run(p);
@@ -320,10 +320,10 @@ int oracle(sycl::queue& q, const std::string& dir) {
     auto e = tu::read_file<float>(dr + "exp_logits.bin", NR);
     std::copy(e.begin(), e.end(), exp_all.begin() + r * NR);
     auto* dw = tu::upload(q, w);
-    b70::GemvBf16 gd{};
+    crocinfer::GemvBf16 gd{};
     gd.M = 1, gd.K = 2048, gd.N = NR, gd.x = dx, gd.ldx = 2048, gd.w = dw, gd.y = d.logits + static_cast<size_t>(r) * NR;
     gd.ldy = NR, gd.round_bf16 = true;
-    b70::gemv_bf16(q, gd).wait();
+    crocinfer::gemv_bf16(q, gd).wait();
     sycl::free(dw, q);
   }
   auto lg = tu::download(q, d.logits, V);
@@ -335,21 +335,21 @@ int oracle(sycl::queue& q, const std::string& dir) {
   }
   std::printf("oracle lm_head decode1: logits bit-exact %zu / %d\n", exact, V);
   c.print("logits (bf16)");
-  b70::LmSampleParams g{};
+  crocinfer::LmSampleParams g{};
   g.temperature = 0.0f;
   d.run(g);
   const int tok = tu::download(q, d.tok, 1)[0];
-  b70::LmSampleParams s{};
+  crocinfer::LmSampleParams s{};
   s.temperature = 1.0f;
   d.run(s);
-  auto rec = tu::download(q, d.rec, static_cast<size_t>(2) * b70::kLmRecordWords);
+  auto rec = tu::download(q, d.rec, static_cast<size_t>(2) * crocinfer::kLmRecordWords);
   // merged top 20 of the two records (same order rule as the oracle: value desc, lower id first)
   std::vector<std::pair<float, int>> all;
   for (int r = 0; r < 2; ++r)
-    for (int j = 0; j < b70::kLmCand; ++j) {
+    for (int j = 0; j < crocinfer::kLmCand; ++j) {
       float v;
-      std::memcpy(&v, &rec[r * b70::kLmRecordWords + 4 + j], 4);
-      all.push_back({v, static_cast<int>(rec[r * b70::kLmRecordWords + 4 + b70::kLmCand + j])});
+      std::memcpy(&v, &rec[r * crocinfer::kLmRecordWords + 4 + j], 4);
+      all.push_back({v, static_cast<int>(rec[r * crocinfer::kLmRecordWords + 4 + crocinfer::kLmCand + j])});
     }
   std::stable_sort(all.begin(), all.end(), [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
   int top_bad = 0;
@@ -374,7 +374,7 @@ int timing(sycl::queue& q, int iters) {
     std::vector<double> tg, ts, tsm, tb;
     for (int it = 0; it < iters; ++it) {
       sycl::event ev[5];
-      b70::LmSampleParams p{};
+      crocinfer::LmSampleParams p{};
       p.temperature = 0.f;
       d.run(p, ev);
       tg.push_back(tu::event_us(ev[0]) + tu::event_us(ev[1]));

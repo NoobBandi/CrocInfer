@@ -38,7 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kGdpDk = 128;
 constexpr int kGdpDv = 64;
@@ -86,4 +86,4 @@ sycl::event gdp_decode(sycl::queue& q, const GdpShape& s, const GdpArgs& a);
 size_t gdp_prefill_workspace_bytes(const GdpShape& s);
 sycl::event gdp_prefill(sycl::queue& q, const GdpShape& s, const GdpArgs& a);
 
-}  // namespace b70
+}  // namespace crocinfer

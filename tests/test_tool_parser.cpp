@@ -11,7 +11,7 @@
 #include "io/json.h"
 #include "server/tool_parser.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 namespace {
 std::string calls_json(const std::vector<serve::ToolCallOut>& c) {

@@ -29,7 +29,7 @@
 #include "io/json.h"
 #include "tokenizer/tokenizer.h"
 
-namespace b70::tok {
+namespace crocinfer::tok {
 
 struct ToolCall {
   json::Value id;         // the call's "id" (null when absent), matched against tool results
@@ -81,4 +81,4 @@ bool py_isspace(uint32_t cp);
 std::string py_lstrip(const std::string& s);
 std::string py_rstrip(const std::string& s);
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

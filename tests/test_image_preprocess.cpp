@@ -23,7 +23,7 @@
 
 #include "vision/image_preprocess.h"
 
-using namespace b70::vision;
+using namespace crocinfer::vision;
 
 namespace {
 

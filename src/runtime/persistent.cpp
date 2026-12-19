@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Persistent megakernel runtime: see include/b70/persistent.h for the model.
+// Persistent megakernel runtime: see include/crocinfer/persistent.h for the model.
 //
 // Synchronisation recipe (Xe2, device memory only):
 //   producer: every lane `atomic_fence(release, device)` after its global stores, work-group
@@ -11,7 +11,7 @@
 // Weights are read only, so a GEMV tile issues its first weight loads *before* waiting for its
 // inputs: the DRAM latency of the next tile overlaps the dependency wait.
 
-#include "b70/persistent.h"
+#include "crocinfer/persistent.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -22,7 +22,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace b70::persistent {
+namespace crocinfer::persistent {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -34,12 +34,12 @@ using dev_atomic = sycl::atomic_ref<T, sycl::memory_order::relaxed, sycl::memory
 // Same-address atomics serialise in L2 at ~10 ns each, so a 256-tile task signalling one counter
 // costs ~2.5 us. A task therefore has kSub done sub-counters (unit u bumps u % kSub), each on its
 // own line, and a waiter checks all of them with one 16-lane gather.
-#ifndef B70_COUNTER_STRIDE
-#define B70_COUNTER_STRIDE 64  // uint32 between counters: 256 B = one L2 line (64 B: 2x slower barriers)
+#ifndef CROCINFER_COUNTER_STRIDE
+#define CROCINFER_COUNTER_STRIDE 64  // uint32 between counters: 256 B = one L2 line (64 B: 2x slower barriers)
 #endif
-constexpr int kLine = B70_COUNTER_STRIDE;
-#ifndef B70_POLL_BACKOFF
-#define B70_POLL_BACKOFF 8  // dependent SLM loads between two polls of a counter (0 = none)
+constexpr int kLine = CROCINFER_COUNTER_STRIDE;
+#ifndef CROCINFER_POLL_BACKOFF
+#define CROCINFER_POLL_BACKOFF 8  // dependent SLM loads between two polls of a counter (0 = none)
 #endif
 constexpr int kSub = 16;  // = sub-group size
 
@@ -208,11 +208,11 @@ inline bool spin_on(const sycl::sub_group& sg, const uint32_t* p, uint32_t targe
       return true;
     }
     ++i;
-#if B70_POLL_BACKOFF > 0
+#if CROCINFER_POLL_BACKOFF > 0
     // Back off between polls with a chain of dependent SLM loads (~20 ns each, almost no issue
     // slots), so idle pollers steal neither L2 bandwidth nor EU issue from working threads.
     uint32_t x = i & 63u;
-    for (int k = 0; k < B70_POLL_BACKOFF; ++k) x = (x + sycl::bit_cast<uint32_t>(slm[x])) & 63u;
+    for (int k = 0; k < CROCINFER_POLL_BACKOFF; ++k) x = (x + sycl::bit_cast<uint32_t>(slm[x])) & 63u;
 #ifdef __SYCL_DEVICE_ONLY__
     __asm__ volatile("" ::"rw"(x));  // keep the chain alive
 #endif
@@ -304,8 +304,8 @@ constexpr int kNPre(int M) { return M <= 1 ? 16 : 8; }
 
 // Timing experiments only (results become wrong): bit 1 skips the split-K fixup, bit 2 the x
 // loads, bit 4 the weight loads.
-#ifndef B70_DBG_SKIP
-#define B70_DBG_SKIP 0
+#ifndef CROCINFER_DBG_SKIP
+#define CROCINFER_DBG_SKIP 0
 #endif
 
 template <int NPRE, int WGS>
@@ -313,7 +313,7 @@ inline void gemv_prefetch(int lid, const Task& t, uint32_t tile, sycl::uint4* pr
   const GemvGeo g = gemv_geo<WGS>(lid, t, tile);
 #pragma unroll
   for (int i = 0; i < NPRE; ++i)  // never read past the tile
-    if (i < g.rpl) pre[i] = (B70_DBG_SKIP & 4) ? sycl::uint4(lid + i) : ld16(g.wl + i * g.rstep);
+    if (i < g.rpl) pre[i] = (CROCINFER_DBG_SKIP & 4) ? sycl::uint4(lid + i) : ld16(g.wl + i * g.rstep);
 }
 
 // L2 prefetch: a load without destination (one send, nothing waits for it), L1 uncached.
@@ -402,7 +402,7 @@ inline void norm_invs(const sycl::nd_item<1>& it, const Task& t, int m0, float* 
 // else only the last tile of its column block, which also reduces the partials in slice order.
 template <int M, int WGS>
 inline int gemv_finish(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, int nbi, int ks, uint32_t* cnt) {
-  if (ks == 1 || (t.flags & kTaskDefer) || (B70_DBG_SKIP & 1)) return static_cast<int>(tile);
+  if (ks == 1 || (t.flags & kTaskDefer) || (CROCINFER_DBG_SKIP & 1)) return static_cast<int>(tile);
   auto grp = it.get_group();
   const int lid = static_cast<int>(it.get_local_id(0));
   const int BN = t.bn, N = t.N, n0 = nbi * BN;
@@ -475,7 +475,7 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
     for (int e = lid; e < MB * BK; e += WGS) {
       const int kk = e % BK, mm = e / BK;
       const int k = g.ksi * BK + kk;
-      float xv = (B70_DBG_SKIP & 2) ? 0.5f * kk : op_load(t.x, m0 + mm, k);
+      float xv = (CROCINFER_DBG_SKIP & 2) ? 0.5f * kk : op_load(t.x, m0 + mm, k);
       if (has_norm) xv = round_bf16(xv * invs[mm * 4 + k / nd] * bf16_to_float(t.gamma[k]));
       if (ndefer) {
 #pragma unroll
@@ -484,7 +484,7 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
       }
       const float* srow = t.scale + static_cast<size_t>(k >> 7) * sN + (n0 >> 7);
       for (int cb = 0; cb < ncb; ++cb)
-        slm[(cb * MB + mm) * BK + kk] = (B70_DBG_SKIP & 2) ? xv : xv * srow[cb] * 256.0f;
+        slm[(cb * MB + mm) * BK + kk] = (CROCINFER_DBG_SKIP & 2) ? xv : xv * srow[cb] * 256.0f;
     }
     float* sqp = invs + 32;  // deferred norm: per sub-group sums [WGS / 16][MB]
     if (ndefer) {
@@ -531,7 +531,7 @@ int gemv_tile(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, float* s
 #pragma unroll
       for (int i = 0; i < PF; ++i) {
         if (kGuard && ch * PF + i >= g.rpl) break;
-        v[i] = (B70_DBG_SKIP & 4) ? sycl::uint4(lid + i + ch) : ld16(p + i * g.rstep);
+        v[i] = (CROCINFER_DBG_SKIP & 4) ? sycl::uint4(lid + i + ch) : ld16(p + i * g.rstep);
       }
     };
 #pragma unroll
@@ -811,11 +811,11 @@ inline int execute(const sycl::nd_item<1>& it, const Task& t, uint32_t tile, flo
 
 // GRF mode: 128 registers (8 threads per vector engine, 256 resident WGs) or 256 registers
 // (4 threads, 128 WGs). M >= 3 spills ~100 registers in 128-GRF mode.
-#ifndef B70_LARGE_GRF_FROM_M
-#define B70_LARGE_GRF_FROM_M 3
+#ifndef CROCINFER_LARGE_GRF_FROM_M
+#define CROCINFER_LARGE_GRF_FROM_M 3
 #endif
 // A 1024-lane group fills a whole Xe-core (64 threads) and needs 128 registers.
-constexpr unsigned kGrf(int M, int WGS) { return WGS < 1024 && M >= B70_LARGE_GRF_FROM_M ? 256u : 128u; }
+constexpr unsigned kGrf(int M, int WGS) { return WGS < 1024 && M >= CROCINFER_LARGE_GRF_FROM_M ? 256u : 128u; }
 
 // ---- persistent kernel ---------------------------------------------------------------------
 
@@ -870,7 +870,7 @@ struct PersistentKernel {
     uint32_t nitems = 0, spins = 0, stalls = 0;
     if constexpr (!DYN)
       for (uint32_t d = 0; d < a.l2_ahead && pos + d < end; ++d) prefetch_item_l2(lid, a.sched[pos + d]);
-#ifdef B70_TRACE
+#ifdef CROCINFER_TRACE
     if (leader) dev_atomic<uint32_t>(a.ctl->pad[0]).fetch_add(1u);  // arrived
 #endif
     for (;;) {
@@ -939,7 +939,7 @@ struct PersistentKernel {
       }
       ++nitems;
     }
-#ifdef B70_TRACE
+#ifdef CROCINFER_TRACE
     if (leader) {
       dev_atomic<uint32_t>(a.ctl->pad[1]).fetch_add(1u);  // exited
       dev_atomic<uint32_t>(a.ctl->pad[2 + (wg & 7)]).fetch_add(nitems);
@@ -1227,25 +1227,25 @@ bool xmx_tile_ok(int K, int N, int bn, int bk, int wgs) {
 // Rough cost model (ns) to pick a GEMV tile for nwg work-groups: waves of tiles, each paying a
 // fixed latency plus its bytes at the per-WG share of DRAM bandwidth, plus the split-K fixup.
 // A deferred split-K GEMV has no fixup; instead each consumer load sums ks fp32 slices from L2,
-// charged B70_DEFER_PART_NS per slice (a guess until measured; tile overrides bypass the model).
-#ifndef B70_WG_BW
-#define B70_WG_BW 48.0
+// charged CROCINFER_DEFER_PART_NS per slice (a guess until measured; tile overrides bypass the model).
+#ifndef CROCINFER_WG_BW
+#define CROCINFER_WG_BW 48.0
 #endif
-#ifndef B70_DEFER_PART_NS
-#define B70_DEFER_PART_NS 60.0
+#ifndef CROCINFER_DEFER_PART_NS
+#define CROCINFER_DEFER_PART_NS 60.0
 #endif
 double gemv_cost(int M, int K, int N, int bn, int bk, int nwg, bool defer, int wgs) {
   const double tiles = static_cast<double>(N / bn) * (K / bk);
   const double waves = std::ceil(tiles / nwg);
   double bw_wg = 585.0 / std::min<double>(nwg, tiles);  // bytes per ns per WG
   // One work-group cannot pull the whole device bandwidth: wide groups are capped at
-  // B70_WG_BW bytes/ns per 1024 lanes (a guess until tune measures it; 128-lane groups keep the
+  // CROCINFER_WG_BW bytes/ns per 1024 lanes (a guess until tune measures it; 128-lane groups keep the
   // uncapped phase 1a model so their tile choice stays comparable).
-  if (wgs > kWg) bw_wg = std::min(bw_wg, B70_WG_BW * wgs / 1024.0);
+  if (wgs > kWg) bw_wg = std::min(bw_wg, CROCINFER_WG_BW * wgs / 1024.0);
   const double t_tile = 700.0 + static_cast<double>(bn) * bk / bw_wg + 40.0 * std::ceil(bk / (wgs / (bn / 16)) / 8.0);
   const int ks = K / bk;
   double fix = 0.0;
-  if (ks > 1) fix = defer ? B70_DEFER_PART_NS * ks : 900.0 + ks * (bn * 4.0 * M) / 64.0;
+  if (ks > 1) fix = defer ? CROCINFER_DEFER_PART_NS * ks : 900.0 + ks * (bn * 4.0 * M) / 64.0;
   return waves * t_tile + fix;
 }
 }  // namespace
@@ -1752,4 +1752,4 @@ sycl::event spin_probe(sycl::queue& q, Control* ctl, uint32_t* counter, uint32_t
   });
 }
 
-}  // namespace b70::persistent
+}  // namespace crocinfer::persistent

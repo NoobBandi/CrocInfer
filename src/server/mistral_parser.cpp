@@ -20,7 +20,7 @@
 
 #include "tokenizer/chat_template.h"
 
-namespace b70::serve {
+namespace crocinfer::serve {
 namespace {
 
 std::string py_strip(const std::string& s) { return tok::py_rstrip(tok::py_lstrip(s)); }
@@ -1362,4 +1362,4 @@ std::string MistralOutput::finish_reason(const std::string& engine_reason) const
   return engine_reason;
 }
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

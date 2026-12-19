@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace b70::http {
+namespace crocinfer::http {
 
 const char* status_text(int status) {
   switch (status) {
@@ -206,4 +206,4 @@ void Server::serve(int fd) {
   handler_(req, res);
 }
 
-}  // namespace b70::http
+}  // namespace crocinfer::http

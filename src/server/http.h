@@ -11,7 +11,7 @@
 #include <map>
 #include <string>
 
-namespace b70::http {
+namespace crocinfer::http {
 
 struct Request {
   std::string method, path, query;     // path without the query string
@@ -58,4 +58,4 @@ class Server {
 
 const char* status_text(int status);
 
-}  // namespace b70::http
+}  // namespace crocinfer::http

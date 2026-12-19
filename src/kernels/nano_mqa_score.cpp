@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// DSA indexer scores of the Nano sparse MQA (see include/b70/nano_mqa.h, nano_mqa_impl.h), ESIMD.
+// DSA indexer scores of the Nano sparse MQA (see include/crocinfer/nano_mqa.h, nano_mqa_impl.h), ESIMD.
 //
 // One thread per (row group, key slice): a row group is NB N-blocks of 4 rows x 4 heads = 16 DPAS
 // columns each. The thread walks tiles of 16 keys (grid stride over the visible keys):
@@ -12,9 +12,9 @@
 #include <sycl/ext/intel/esimd.hpp>
 
 #include "nano_mqa_impl.h"
-#include "b70/nano_mqa.h"
+#include "crocinfer/nano_mqa.h"
 
-namespace b70::nano {
+namespace crocinfer::nano {
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -193,4 +193,4 @@ sycl::event submit_scores(sycl::queue& q, const ScoreLaunch& s) {
   return q.parallel_for(nr, NanoScoreKernel<1, 4>{p});
 }
 
-}  // namespace b70::nano
+}  // namespace crocinfer::nano

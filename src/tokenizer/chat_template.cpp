@@ -12,7 +12,7 @@
 
 #include "tokenizer/pretokenize.h"
 
-namespace b70::tok {
+namespace crocinfer::tok {
 namespace {
 
 constexpr const char* kImStart = "<|im_start|>";
@@ -445,4 +445,4 @@ std::vector<ChatMessage> messages_from_json(const json::Value& v, std::vector<st
   return out;
 }
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

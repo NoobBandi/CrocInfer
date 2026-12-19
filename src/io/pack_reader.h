@@ -13,7 +13,7 @@
 
 #include "io/pack_format.h"
 
-namespace b70::io {
+namespace crocinfer::io {
 
 struct PackTensor {
   std::string name;
@@ -73,4 +73,4 @@ class PackFile {
 // (stem nano-95b-a7b or qwen4-35b-a3b). Throws naming the missing files and the packs that are there.
 void require_pack_set(const std::string& dir, const std::string& stem);
 
-}  // namespace b70::io
+}  // namespace crocinfer::io

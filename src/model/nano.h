@@ -35,10 +35,10 @@
 #include <string>
 #include <vector>
 
-#include "b70/lm_sample.h"
+#include "crocinfer/lm_sample.h"
 #include "runtime/cluster.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 struct NanoDims {
   static constexpr int kBlocks = 40;
@@ -198,4 +198,4 @@ class Nano {
   double load_s_ = 0;
 };
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

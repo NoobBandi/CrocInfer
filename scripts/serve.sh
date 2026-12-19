@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# scripts/serve.sh: start the OpenAI-compatible server (b70-serve) in the build image on both cards.
+# scripts/serve.sh: start the OpenAI-compatible server (crocinfer-serve) in the build image on both cards.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/serve.sh --model CKPT_DIR --packs PACK_DIR [options] [-- b70-serve args...]
+Usage: scripts/serve.sh --model CKPT_DIR --packs PACK_DIR [options] [-- crocinfer-serve args...]
 
-Starts b70-serve inside the build image on two Arc Pro B70 cards. The model type comes from the
+Starts crocinfer-serve inside the build image on two Arc Pro B70 cards. The model type comes from the
 checkpoint directory (config.json: Qwen4-35B-A3B; params.json + tekken.json: NemoChonk Nano).
 
 Required:
@@ -18,21 +18,21 @@ Required:
 Options:
   --port N         port to listen on (default 8000)
   --host ADDR      address to bind (default 127.0.0.1; the server has no authentication)
-  --capacity N     context length in tokens, a multiple of 64 (b70-serve default 8192;
+  --capacity N     context length in tokens, a multiple of 64 (crocinfer-serve default 8192;
                    at most 263168 for NemoChonk Nano, 262144 for Qwen4)
-  --name NAME      container name (default b70-serve)
-  --bin DIR        build directory or install prefix (cmake --install) holding b70-serve
+  --name NAME      container name (default crocinfer-serve)
+  --bin DIR        build directory or install prefix (cmake --install) holding crocinfer-serve
                    (default: the repository's build/)
   --detach         run in the background; returns once GET /health answers
   --timeout SEC    with --detach: how long to wait for /health (default 900)
   -h, --help       show this help
 
-Everything after "--" goes to b70-serve unchanged (e.g. -- --spec 0 --served-model-name foo).
+Everything after "--" goes to crocinfer-serve unchanged (e.g. -- --spec 0 --served-model-name foo).
 
 Environment:
   CARDS            Level Zero indices of the two cards (default 0,1)
-  B70_IMAGE        build image (default b70-engine-dev:2026.1-26.35, see docker/build-image.sh)
-  B70_DOCKER_ARGS  extra docker run arguments
+  CROCINFER_IMAGE        build image (default crocinfer-dev:2026.1-26.35, see docker/build-image.sh)
+  CROCINFER_DOCKER_ARGS  extra docker run arguments
 
 In the foreground, Ctrl-C (or SIGTERM to this script) stops the server. Detached:
   docker logs -f NAME     follow the log
@@ -40,7 +40,7 @@ In the foreground, Ctrl-C (or SIGTERM to this script) stops the server. Detached
 EOF
 }
 
-model="" packs="" port=8000 host=127.0.0.1 capacity="" name=b70-serve bin="$REPO/build"
+model="" packs="" port=8000 host=127.0.0.1 capacity="" name=crocinfer-serve bin="$REPO/build"
 detach=0 timeout=900 extra=()
 need() { [[ $# -ge 2 && -n "$2" ]] || die "$1 needs a value (see --help)"; }
 while [[ $# -gt 0 ]]; do
@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
     --timeout) need "$@"; timeout="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; extra=("$@"); break ;;
-    *) die "unknown option $1 (see --help; b70-serve options go after --)" ;;
+    *) die "unknown option $1 (see --help; crocinfer-serve options go after --)" ;;
   esac
 done
 [[ -n "$model" && -n "$packs" ]] || { usage >&2; exit 2; }
@@ -67,7 +67,7 @@ done
 model="$(abspath "$model")"
 packs="$(abspath "$packs")"
 bin="$(abspath "$bin")"
-find_binary "$bin" b70-serve
+find_binary "$bin" crocinfer-serve
 require_image
 gpu_docker_args 0,1
 if docker container inspect "$name" >/dev/null 2>&1; then
@@ -79,12 +79,12 @@ serve_args=(--packs /packs --model /model --host "$host" --port "$port")
 [[ -n "$capacity" ]] && serve_args+=(--capacity "$capacity")
 serve_args+=("${extra[@]}")
 
-# --init: tini as PID 1 forwards SIGINT / SIGTERM to b70-serve, which then shuts down cleanly.
-# shellcheck disable=SC2086  # B70_DOCKER_ARGS is split into words on purpose
+# --init: tini as PID 1 forwards SIGINT / SIGTERM to crocinfer-serve, which then shuts down cleanly.
+# shellcheck disable=SC2086  # CROCINFER_DOCKER_ARGS is split into words on purpose
 run=(docker run --init --name "$name" --network host --stop-timeout 30 "${GPU_ARGS[@]}"
-     -u "$(id -u):$(id -g)" -e HOME=/tmp ${B70_DOCKER_ARGS:-}
+     -u "$(id -u):$(id -g)" -e HOME=/tmp ${CROCINFER_DOCKER_ARGS:-}
      -v "$bin":/engine:ro -v "$model":/model:ro -v "$packs":/packs:ro
-     --entrypoint bash "$IMAGE" -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec "$@"' b70-serve
+     --entrypoint bash "$IMAGE" -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec "$@"' crocinfer-serve
      "$BIN_IN_CONTAINER" "${serve_args[@]}")
 
 if [[ $detach == 0 ]]; then

@@ -9,13 +9,13 @@
 #include <stdexcept>
 #include <thread>
 
-#include "b70/gemm.h"
+#include "crocinfer/gemm.h"
 #include "io/safetensors.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 namespace {
 
-using namespace b70::vision;
+using namespace crocinfer::vision;
 
 constexpr size_t kAlign = 256;
 size_t align_up(size_t v, size_t a = kAlign) { return (v + a - 1) / a * a; }
@@ -313,4 +313,4 @@ sycl::event Qwen4Vision::encode(sycl::queue& q, const uint16_t* patches,
   return last;
 }
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

@@ -12,7 +12,7 @@
 
 #include "tokenizer/tokenizer.h"
 
-namespace b70::serve {
+namespace crocinfer::serve {
 
 class StopFilter {
  public:
@@ -50,4 +50,4 @@ class OutputParser {
   tok::StreamDecoder reasoning_, content_;  // whole characters; bad bytes as Python's errors="replace" 
 };
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

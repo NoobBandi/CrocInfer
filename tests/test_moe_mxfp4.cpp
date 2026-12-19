@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Correctness (against a CPU reference with the same rounding points) and device timing of
-// b70::moe_mxfp4_decode. Shapes default to NemoChonk Nano per card at TP=2: E=512, K=768 (latent),
+// crocinfer::moe_mxfp4_decode. Shapes default to NemoChonk Nano per card at TP=2: E=512, K=768 (latent),
 // I=2048 (half of 4096), top-10.
 //
 //   test_moe_mxfp4 [M] [iters]
 
-#include "b70/moe_mxfp4.h"
+#include "crocinfer/moe_mxfp4.h"
 
 #include <algorithm>
 #include <chrono>
@@ -47,8 +47,8 @@ float elem(const uint8_t* w, const uint8_t* sc, int c) {
 int main(int argc, char** argv) {
   const int M = argc > 1 ? std::atoi(argv[1]) : 1;
   const int iters = argc > 2 ? std::atoi(argv[2]) : 200;
-  b70::MoeMxfp4Shape s{M, 768, 2048, 512, 10, 16.0f};
-  if (!b70::moe_mxfp4_supported(s)) {
+  crocinfer::MoeMxfp4Shape s{M, 768, 2048, 512, 10, 16.0f};
+  if (!crocinfer::moe_mxfp4_supported(s)) {
     std::printf("shape not supported\n");
     return 1;
   }
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   auto* dids = sycl::malloc_device<int32_t>(R, q);
   auto* dtw = sycl::malloc_device<float>(R, q);
   auto* dout = sycl::malloc_device<float>(static_cast<size_t>(M) * K, q);
-  auto* ws = reinterpret_cast<float*>(sycl::malloc_device<uint8_t>(b70::moe_mxfp4_workspace_bytes(s), q));
+  auto* ws = reinterpret_cast<float*>(sycl::malloc_device<uint8_t>(crocinfer::moe_mxfp4_workspace_bytes(s), q));
   q.memcpy(dw1, w1.data(), w1.size());
   q.memcpy(dw2, w2.data(), w2.size());
   q.memcpy(ds1, s1.data(), s1.size());
@@ -115,8 +115,8 @@ int main(int argc, char** argv) {
   q.memcpy(dx, x.data(), x.size() * 2);
   q.memcpy(dids, ids.data(), R * 4);
   q.memcpy(dtw, tw.data(), R * 4).wait();
-  b70::MoeMxfp4Args a{dout, dx, dw1, ds1, dw2, ds2, dtw, dids, ws};
-  b70::moe_mxfp4_decode(q, s, a).wait();
+  crocinfer::MoeMxfp4Args a{dout, dx, dw1, ds1, dw2, ds2, dtw, dids, ws};
+  crocinfer::moe_mxfp4_decode(q, s, a).wait();
   std::vector<float> got(static_cast<size_t>(M) * K);
   q.memcpy(got.data(), dout, got.size() * 4).wait();
   double num = 0, den = 0, maxd = 0;
@@ -132,13 +132,13 @@ int main(int argc, char** argv) {
   for (auto& v : all_ids) v = static_cast<int32_t>(g() % E);
   auto* dall = sycl::malloc_device<int32_t>(all_ids.size(), q);
   q.memcpy(dall, all_ids.data(), all_ids.size() * 4).wait();
-  for (int i = 0; i < 10; ++i) b70::moe_mxfp4_decode(q, s, a);
+  for (int i = 0; i < 10; ++i) crocinfer::moe_mxfp4_decode(q, s, a);
   q.wait();
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < iters; ++i) {
-    b70::MoeMxfp4Args ai = a;
+    crocinfer::MoeMxfp4Args ai = a;
     ai.topk_ids = dall + static_cast<size_t>(i) * R;
-    b70::moe_mxfp4_decode(q, s, ai);
+    crocinfer::moe_mxfp4_decode(q, s, ai);
   }
   q.wait();
   const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;

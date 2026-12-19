@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <string>
 
-namespace b70::gemm {
+namespace crocinfer::gemm {
 
 enum Out : int { kBf16 = 0, kF32 = 1, kF32Round = 2 };  // kF32Round: bf16-rounded values stored as fp32
 // Optional activation of the bf16 epilogue, applied to the rounded projection (as a bf16 tensor would be)
@@ -62,4 +62,4 @@ size_t workspace_bytes(int M, int K);
 std::string check(const Desc& d);
 sycl::event run(sycl::queue& q, const Desc& d);
 
-}  // namespace b70::gemm
+}  // namespace crocinfer::gemm

@@ -17,7 +17,7 @@
 // differs (the epilogue rounding points are the same). A work-group of sgs sub-groups splits K, summed
 // through SLM in sub-group order: deterministic, no scratch, no atomics. Needs w and x 64-byte
 // aligned, s 4-byte aligned, ldx % 8 == 0, K % (kt * sgs) == 0, and the link option
-// -spirv-ext=+SPV_INTEL_subgroup_matrix_multiply_accumulate (set on b70_sycl in CMakeLists.txt).
+// -spirv-ext=+SPV_INTEL_subgroup_matrix_multiply_accumulate (set on crocinfer_sycl in CMakeLists.txt).
 //
 // Core-layer contract: raw device pointers, shapes and a sycl::queue; no allocation inside.
 #pragma once
@@ -26,7 +26,7 @@
 
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct GemvMx8 {
   int M = 1, K = 0, N = 0;          // SIMT path: K % (256 * KSW) == 0; XMX path: K % (kt * sgs) == 0
@@ -70,4 +70,4 @@ sycl::event mx8_to_kn_bf16(sycl::queue& q, const uint8_t* w, const uint8_t* s, i
 // rounded to nearest even. K % 32 == 0. `in` must not overlap w or s.
 sycl::event kn_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int ldi, int K, int N, uint8_t* w, uint8_t* s);
 
-}  // namespace b70
+}  // namespace crocinfer

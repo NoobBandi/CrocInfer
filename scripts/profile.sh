@@ -4,7 +4,7 @@
 # (intel/pti-gpu), summarised per section by scripts/profile_sections.py.
 #
 #   UNITRACE_DIR  directory holding the unitrace binary and libunitrace_tool.so (required)
-#   B70_PACKS     pack directory (required)
+#   CROCINFER_PACKS     pack directory (required)
 #   PROFILE_OUT   output directory (default: prof/ in this repo, git-ignored)
 #
 # The graph replays run on the legacy Level Zero adapter (SYCL_UR_USE_LEVEL_ZERO_V2=0): under the
@@ -15,13 +15,13 @@ set -euo pipefail
 STEPS="${1:-30}"
 ROWS="${2:-1}"  # tokens per step (M > 1: the cost of a speculative verify step)
 : "${UNITRACE_DIR:?set UNITRACE_DIR to the unitrace build directory}"
-: "${B70_PACKS:?set B70_PACKS to the pack directory}"
+: "${CROCINFER_PACKS:?set CROCINFER_PACKS to the pack directory}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${PROFILE_OUT:-$REPO/prof}"
 mkdir -p "$OUT"
-rm -f "$OUT"/b70-run.*.json
-CARDS="${CARDS:-0,1}" B70_DOCKER_ARGS="-e SYCL_UR_USE_LEVEL_ZERO_V2=0 -v $B70_PACKS:/packs:ro -v $UNITRACE_DIR:/ut:ro -v $OUT:/out ${B70_DOCKER_ARGS:-}" \
-  "$REPO/scripts/run.sh" "cd /out && /ut/unitrace --chrome-kernel-logging --chrome-no-thread-on-device -o /out/timeline.json /src/build/b70-run --packs /packs --decode-bench $STEPS --decode-m $ROWS"
-TL="$(ls -t "$OUT"/b70-run.*.json | head -1)"
+rm -f "$OUT"/crocinfer-run.*.json
+CARDS="${CARDS:-0,1}" CROCINFER_DOCKER_ARGS="-e SYCL_UR_USE_LEVEL_ZERO_V2=0 -v $CROCINFER_PACKS:/packs:ro -v $UNITRACE_DIR:/ut:ro -v $OUT:/out ${CROCINFER_DOCKER_ARGS:-}" \
+  "$REPO/scripts/run.sh" "cd /out && /ut/unitrace --chrome-kernel-logging --chrome-no-thread-on-device -o /out/timeline.json /src/build/crocinfer-run --packs /packs --decode-bench $STEPS --decode-m $ROWS"
+TL="$(ls -t "$OUT"/crocinfer-run.*.json | head -1)"
 echo "timeline: $TL"
 python3 "$REPO/scripts/profile_sections.py" "$TL" 20

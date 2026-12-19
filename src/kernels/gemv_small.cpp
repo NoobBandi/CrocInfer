@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Small-shape decode GEMV, see include/b70/gemv_small.h.
-#include "b70/gemv_small.h"
+// Small-shape decode GEMV, see include/crocinfer/gemv_small.h.
+#include "crocinfer/gemv_small.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace b70::gemv_small {
+namespace crocinfer::gemv_small {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -76,8 +76,8 @@ struct KParams {
   int ldx, ldo, ldr, out_f32, out_round;
   int K, N, bn, nb, ks, nd, reduce, scol;
   float eps;
-  uint64_t* ts;  // B70_GS_DBG & 16: per work-group phase timestamps [nwg][8] (sub-group clock)
-  int dbg;  // timing experiments (B70_GS_DBG): 1 loads only, 2 no work-group reduction, 4 no cross-WG step
+  uint64_t* ts;  // CROCINFER_GS_DBG & 16: per work-group phase timestamps [nwg][8] (sub-group clock)
+  int dbg;  // timing experiments (CROCINFER_GS_DBG): 1 loads only, 2 no work-group reduction, 4 no cross-WG step
 };
 
 inline void store_out(const KParams& p, int m, int n, float v) {
@@ -999,7 +999,7 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   kp.scol = d.scale_per_col ? 1 : 0;
   kp.eps = d.norm_eps;
   static const int dbg = [] {
-    const char* v = std::getenv("B70_GS_DBG");
+    const char* v = std::getenv("CROCINFER_GS_DBG");
     return v ? std::atoi(v) : 0;
   }();
   kp.dbg = dbg;
@@ -1072,4 +1072,4 @@ sycl::event load_only(sycl::queue& q, const uint8_t* p, size_t bytes, const floa
   }
 }
 
-}  // namespace b70::gemv_small
+}  // namespace crocinfer::gemv_small

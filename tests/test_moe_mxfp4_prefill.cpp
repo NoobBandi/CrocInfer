@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70::moe_mxfp4_prefill against b70::moe_mxfp4_decode (M = 1..8) and a CPU reference with the same
+// crocinfer::moe_mxfp4_prefill against crocinfer::moe_mxfp4_decode (M = 1..8) and a CPU reference with the same
 // rounding points (sampled tokens at every M), determinism and chunk invariance, then timing with
 // uniform and skewed routing. Shapes: NemoChonk Nano per card at TP=2 (E=512, K=768, I=2048, top-10).
 //
@@ -10,7 +10,7 @@
 //
 //   test_moe_mxfp4_prefill [iters]
 
-#include "b70/moe_mxfp4.h"
+#include "crocinfer/moe_mxfp4.h"
 
 #include <algorithm>
 #include <chrono>
@@ -165,8 +165,8 @@ struct Run {
 };
 
 Run run_prefill(Dev& d, const Routing& r, int M, bool exact, int chunk, int iters = 0) {
-  b70::MoeMxfp4Shape s{M, K, I, E, T, 16.0f};
-  d.ensure_ws(b70::moe_mxfp4_prefill_workspace_bytes(s, chunk));
+  crocinfer::MoeMxfp4Shape s{M, K, I, E, T, 16.0f};
+  d.ensure_ws(crocinfer::moe_mxfp4_prefill_workspace_bytes(s, chunk));
   auto* dx = sycl::malloc_device<uint16_t>(r.x.size(), d.q);
   auto* dids = sycl::malloc_device<int32_t>(r.ids.size(), d.q);
   auto* dtw = sycl::malloc_device<float>(r.tw.size(), d.q);
@@ -175,17 +175,17 @@ Run run_prefill(Dev& d, const Routing& r, int M, bool exact, int chunk, int iter
   d.q.memcpy(dids, r.ids.data(), r.ids.size() * 4);
   d.q.memcpy(dtw, r.tw.data(), r.tw.size() * 4);
   d.q.memset(dout, 0xFF, static_cast<size_t>(M) * K * 4).wait();  // NaN: every element must be written
-  b70::MoeMxfp4Args a{dout, dx, d.w1, exact ? d.s1x : d.s1, d.w2, d.s2, dtw, dids, reinterpret_cast<float*>(d.ws)};
-  b70::moe_mxfp4_prefill(d.q, s, a, chunk).wait();
+  crocinfer::MoeMxfp4Args a{dout, dx, d.w1, exact ? d.s1x : d.s1, d.w2, d.s2, dtw, dids, reinterpret_cast<float*>(d.ws)};
+  crocinfer::moe_mxfp4_prefill(d.q, s, a, chunk).wait();
   Run res;
   res.out.resize(static_cast<size_t>(M) * K);
   d.q.memcpy(res.out.data(), dout, res.out.size() * 4).wait();
   if (iters > 0) {
-    for (int i = 0; i < 2; ++i) b70::moe_mxfp4_prefill(d.q, s, a, chunk);
+    for (int i = 0; i < 2; ++i) crocinfer::moe_mxfp4_prefill(d.q, s, a, chunk);
     d.q.wait();
     std::vector<std::vector<sycl::event>> evs(iters);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) b70::moe_mxfp4_prefill(d.q, s, a, chunk, &evs[i]);
+    for (int i = 0; i < iters; ++i) crocinfer::moe_mxfp4_prefill(d.q, s, a, chunk, &evs[i]);
     d.q.wait();
     const double wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
     // per-kernel device time (summed over launches of the same position in the sequence)
@@ -222,8 +222,8 @@ Run run_prefill(Dev& d, const Routing& r, int M, bool exact, int chunk, int iter
 }
 
 std::vector<float> run_decode(Dev& d, const Routing& r, int M, bool exact) {
-  b70::MoeMxfp4Shape s{M, K, I, E, T, 16.0f};
-  if (!d.ws_dec) d.ws_dec = sycl::malloc_device<uint8_t>(b70::moe_mxfp4_workspace_bytes({8, K, I, E, T, 16.0f}), d.q);
+  crocinfer::MoeMxfp4Shape s{M, K, I, E, T, 16.0f};
+  if (!d.ws_dec) d.ws_dec = sycl::malloc_device<uint8_t>(crocinfer::moe_mxfp4_workspace_bytes({8, K, I, E, T, 16.0f}), d.q);
   auto* dx = sycl::malloc_device<uint16_t>(r.x.size(), d.q);
   auto* dids = sycl::malloc_device<int32_t>(r.ids.size(), d.q);
   auto* dtw = sycl::malloc_device<float>(r.tw.size(), d.q);
@@ -231,8 +231,8 @@ std::vector<float> run_decode(Dev& d, const Routing& r, int M, bool exact) {
   d.q.memcpy(dx, r.x.data(), static_cast<size_t>(M) * K * 2);
   d.q.memcpy(dids, r.ids.data(), static_cast<size_t>(M) * T * 4);
   d.q.memcpy(dtw, r.tw.data(), static_cast<size_t>(M) * T * 4).wait();
-  b70::MoeMxfp4Args a{dout, dx, d.w1, exact ? d.s1x : d.s1, d.w2, d.s2, dtw, dids, reinterpret_cast<float*>(d.ws_dec)};
-  b70::moe_mxfp4_decode(d.q, s, a).wait();
+  crocinfer::MoeMxfp4Args a{dout, dx, d.w1, exact ? d.s1x : d.s1, d.w2, d.s2, dtw, dids, reinterpret_cast<float*>(d.ws_dec)};
+  crocinfer::moe_mxfp4_decode(d.q, s, a).wait();
   std::vector<float> out(static_cast<size_t>(M) * K);
   d.q.memcpy(out.data(), dout, out.size() * 4).wait();
   sycl::free(dx, d.q);
@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < W.s2.size(); i += 1009) W.s2[i] = 0;
 
   Dev d;
-  if (!b70::moe_mxfp4_prefill_supported({1, K, I, E, T, 16.0f})) {
+  if (!crocinfer::moe_mxfp4_prefill_supported({1, K, I, E, T, 16.0f})) {
     std::printf("shape not supported\n");
     return 1;
   }
@@ -345,8 +345,8 @@ int main(int argc, char** argv) {
                     wbytes * touched / E / t.us / 1e3, flop / t.us / 1e6);
         if (M >= 4096 && !skew) {
           std::printf("  M=%d chunk 4096 (workspace %.0f MB vs %.0f MB):\n", M,
-                      b70::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}, 4096) / 1e6,
-                      b70::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}) / 1e6);
+                      crocinfer::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}, 4096) / 1e6,
+                      crocinfer::moe_mxfp4_prefill_workspace_bytes({M, K, I, E, T, 16.0f}) / 1e6);
           run_prefill(d, r, M, false, 4096, iters);
         }
       }

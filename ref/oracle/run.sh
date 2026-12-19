@@ -24,7 +24,7 @@ if [[ -z ${DUMPS:-} ]]; then
 fi
 mkdir -p "$DUMPS"
 
-exec docker run --rm --name "b70-oracle-$$" \
+exec docker run --rm --name "crocinfer-oracle-$$" \
   --entrypoint /opt/venv/bin/python \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONUNBUFFERED=1 \
   --memory "${MEM_LIMIT:-96g}" \

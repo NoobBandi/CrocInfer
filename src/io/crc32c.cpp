@@ -10,7 +10,7 @@
 #include <nmmintrin.h>
 #endif
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr uint32_t kPoly = 0x82F63B78u;
@@ -158,4 +158,4 @@ uint32_t crc32c_parallel(const void* data, size_t n, int threads) {
   return c;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

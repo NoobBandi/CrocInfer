@@ -8,7 +8,7 @@
 
 #include "tokenizer/chat_template.h"
 
-namespace b70::serve {
+namespace crocinfer::serve {
 namespace {
 
 constexpr std::string_view kOpen = "<tool_call>", kClose = "</tool_call>";
@@ -239,4 +239,4 @@ ToolParse ToolStream::finish() {
   return r;
 }
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

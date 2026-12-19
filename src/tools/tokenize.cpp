@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-tokenize: command-line front end of the C++ tokenizer, used by tests/tokenizer_check.py.
+// crocinfer-tokenize: command-line front end of the C++ tokenizer, used by tests/tokenizer_check.py.
 //
-//   b70-tokenize MODEL_DIR encode IN.jsonl   lines {"text": str, "allow_special": bool} -> [ids...]
-//   b70-tokenize MODEL_DIR decode IN.jsonl   lines {"ids": [...]} -> {"text": decode, "stream": streamed decode}
-//   b70-tokenize MODEL_DIR chat IN.jsonl     lines {"messages": [...], "options": {...}} -> {"text": str, "ids": [...]}
+//   crocinfer-tokenize MODEL_DIR encode IN.jsonl   lines {"text": str, "allow_special": bool} -> [ids...]
+//   crocinfer-tokenize MODEL_DIR decode IN.jsonl   lines {"ids": [...]} -> {"text": decode, "stream": streamed decode}
+//   crocinfer-tokenize MODEL_DIR chat IN.jsonl     lines {"messages": [...], "options": {...}} -> {"text": str, "ids": [...]}
 //                                            (tekken.json dirs: the Mistral renderer; "options" holds the
 //                                            request fields, "image_sizes" maps an image URL to [w, h])
-//   b70-tokenize MODEL_DIR text "some text"  prints the ids (allow_special = true)
+//   crocinfer-tokenize MODEL_DIR text "some text"  prints the ids (allow_special = true)
 //
 // Output goes to stdout, one JSON line per input line; a line that fails yields {"error": "..."}.
 #include <chrono>
@@ -22,7 +22,7 @@
 #include "tokenizer/pretokenize.h"
 #include "tokenizer/tokenizer.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 namespace {
 
@@ -50,7 +50,7 @@ tok::ChatOptions options_from_json(const json::Value* o) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: b70-tokenize MODEL_DIR (encode|decode|chat) IN.jsonl | MODEL_DIR text STRING\n");
+    std::fprintf(stderr, "usage: crocinfer-tokenize MODEL_DIR (encode|decode|chat) IN.jsonl | MODEL_DIR text STRING\n");
     return 2;
   }
   try {
@@ -120,14 +120,14 @@ int main(int argc, char** argv) {
       std::fwrite(out.data(), 1, out.size(), stdout);
       std::fputc('\n', stdout);
     }
-    std::fprintf(stderr, "b70-tokenize: unicode %s, vocab %d, load %.2f s, %zu lines", tok::unicode_version(), t.vocab_size(),
+    std::fprintf(stderr, "crocinfer-tokenize: unicode %s, vocab %d, load %.2f s, %zu lines", tok::unicode_version(), t.vocab_size(),
                  load_s, lines);
     if (mode == "encode" && work_s > 0)
       std::fprintf(stderr, ", %zu bytes -> %zu tokens, %.1f MB/s", bytes, tokens, bytes / work_s / 1e6);
     std::fprintf(stderr, "\n");
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "b70-tokenize: %s\n", e.what());
+    std::fprintf(stderr, "crocinfer-tokenize: %s\n", e.what());
     return 1;
   }
 }

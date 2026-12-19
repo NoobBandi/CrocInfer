@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kHcCount = 4;
 constexpr int kHcHidden = 2048;
@@ -63,4 +63,4 @@ sycl::event hc_combine(sycl::queue& q, int M, const uint16_t* h, const uint16_t*
 sycl::event hc_combine_norm(sycl::queue& q, int M, const uint16_t* h, const uint16_t* y, const float* inj,
                             uint16_t* out, const uint16_t* next_norm_w, uint16_t* normed, float eps = 1e-6f);
 
-}  // namespace b70
+}  // namespace crocinfer

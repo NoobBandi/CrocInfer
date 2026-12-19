@@ -9,14 +9,14 @@
 //     the CPU from the dumped mixer input (they are not in this kernel set); checked are q_rope,
 //     k_rope, the caches, the gated attention output, indexer q, raw keys, block scores and the
 //     selection (everything below 2048 tokens).
-// Paths come from the environment: B70_DUMPS = one prompt directory, B70_MODEL = checkpoint dir.
+// Paths come from the environment: CROCINFER_DUMPS = one prompt directory, CROCINFER_MODEL = checkpoint dir.
 //
-//   B70_DOCKER_ARGS="-v $MODEL:/model:ro -v $DUMPS:/dumps:ro" \
-//     scripts/run.sh "B70_MODEL=/model B70_DUMPS=/dumps/en ./build/test_oracle_layers"
-#include "b70/attention.h"
-#include "b70/hyper_connection.h"
-#include "b70/ple.h"
-#include "b70/qsa.h"
+//   CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro -v $DUMPS:/dumps:ro" \
+//     scripts/run.sh "CROCINFER_MODEL=/model CROCINFER_DUMPS=/dumps/en ./build/test_oracle_layers"
+#include "crocinfer/attention.h"
+#include "crocinfer/hyper_connection.h"
+#include "crocinfer/ple.h"
+#include "crocinfer/qsa.h"
 
 #include "oracle_io.h"
 #include "ref_util.h"
@@ -30,7 +30,7 @@ namespace {
 
 using oracle::Array;
 using ref::r;
-constexpr int W = b70::kHcWidth, H = b70::kHcHidden;
+constexpr int W = crocinfer::kHcWidth, H = crocinfer::kHcHidden;
 const std::string kPre = "model.language_model.";
 
 std::string g_dumps;
@@ -84,10 +84,10 @@ struct Steps {
 }  // namespace
 
 int main() {
-  const char* dumps = std::getenv("B70_DUMPS");
-  const char* model = std::getenv("B70_MODEL");
+  const char* dumps = std::getenv("CROCINFER_DUMPS");
+  const char* model = std::getenv("CROCINFER_MODEL");
   if (!dumps || !model) {
-    std::printf("set B70_DUMPS (a prompt directory of the oracle dumps) and B70_MODEL (checkpoint dir); skipped\n");
+    std::printf("set CROCINFER_DUMPS (a prompt directory of the oracle dumps) and CROCINFER_MODEL (checkpoint dir); skipped\n");
     return 0;
   }
   g_dumps = dumps;
@@ -121,12 +121,12 @@ int main() {
 
   // ---- A. hyper-connections ------------------------------------------------------------------
   {
-    b70::HcScratch hs;
+    crocinfer::HcScratch hs;
     hs.normed = sycl::malloc_device<uint16_t>(8 * W, q);
     hs.act = sycl::malloc_device<uint16_t>(8 * 256, q);
-    hs.part = sycl::malloc_device<float>(b70::hc_part_floats(), q);
-    hs.counters = sycl::malloc_device<uint32_t>(b70::hc_counter_words(), q);
-    q.memset(hs.counters, 0, b70::hc_counter_words() * 4).wait();
+    hs.part = sycl::malloc_device<float>(crocinfer::hc_part_floats(), q);
+    hs.counters = sycl::malloc_device<uint32_t>(crocinfer::hc_counter_words(), q);
+    q.memset(hs.counters, 0, crocinfer::hc_counter_words() * 4).wait();
     uint16_t *d_nw = sycl::malloc_device<uint16_t>(W, q), *d_dn = sycl::malloc_device<uint16_t>(256 * W, q),
              *d_up = sycl::malloc_device<uint16_t>(256 * W, q), *d_ij = sycl::malloc_device<uint16_t>(4 * W, q);
     uint16_t *d_x = sycl::malloc_device<uint16_t>(8 * W, q), *d_y = sycl::malloc_device<uint16_t>(8 * H, q),
@@ -143,11 +143,11 @@ int main() {
       q.memcpy(d_up, ck.bf16(wname + ".input_mix_weight_up.weight").data(), 256 * W * 2);
       if (inject) q.memcpy(d_ij, ck.bf16(wname + ".block_inject_weight.weight").data(), 4 * W * 2);
       q.wait();
-      b70::HcWeights w{d_nw, d_dn, d_up, inject ? d_ij : nullptr};
+      crocinfer::HcWeights w{d_nw, d_dn, d_up, inject ? d_ij : nullptr};
       for (int r0 = 0; r0 < rows; r0 += 8) {
         const int M = std::min(8, rows - r0);
         q.memcpy(d_x, x.data() + static_cast<size_t>(r0) * W, static_cast<size_t>(M) * W * 2).wait();
-        b70::hc_forward(q, M, w, d_x, hs, d_mixed, d_inj).wait();
+        crocinfer::hc_forward(q, M, w, d_x, hs, d_mixed, d_inj).wait();
         auto sub = [&](const std::vector<uint16_t>& v, int n) {
           return std::vector<uint16_t>(v.begin() + static_cast<size_t>(r0) * n, v.begin() + static_cast<size_t>(r0 + M) * n);
         };
@@ -163,7 +163,7 @@ int main() {
           for (int i = 0; i < M * 4; ++i) injw[i] = ref::bf((*inj_want)[static_cast<size_t>(r0) * 4 + i]);
           q.memcpy(d_inj, injw.data(), injw.size() * 4);
           q.memcpy(d_y, mixer_out->data() + static_cast<size_t>(r0) * H, static_cast<size_t>(M) * H * 2).wait();
-          b70::hc_combine(q, M, d_x, d_y, d_inj, d_out).wait();
+          crocinfer::hc_combine(q, M, d_x, d_y, d_inj, d_out).wait();
           t.add_bf16(tag + " combine", ref::from_dev(q, d_out, static_cast<size_t>(M) * W), sub(*comb_want, W));
         }
       }
@@ -200,11 +200,11 @@ int main() {
   // ---- B. PLE (layer 1) ------------------------------------------------------------------------
   {
     const int32_t eos = 248044;
-    const b70::PleHashParams hp = b70::ple_hash_params(248320, 10000000, 512, 1234, 0, eos);
+    const crocinfer::PleHashParams hp = crocinfer::ple_hash_params(248320, 10000000, 512, 1234, 0, eos);
     const std::string pw = kPre + "layers.1.ple.";
     auto scale16 = ck.bf16(pw + "ple_embedding.ngram_embedding.weight_scale");
     const float scale = ref::bf(scale16[0]);
-    b70::PleWeights w;
+    crocinfer::PleWeights w;
     w.scale = scale;
     w.key_proj = ref::to_dev(q, ck.bf16(pw + "key_proj.weight"));
     w.value_proj = ref::to_dev(q, ck.bf16(pw + "value_proj.weight"));
@@ -212,17 +212,17 @@ int main() {
     w.norm_query = ref::to_dev(q, ck.bf16(pw + "norm_query.weight"));
     w.norm_conv = ref::to_dev(q, ck.bf16(pw + "norm_conv.weight"));
     w.conv_w = ref::to_dev(q, ck.bf16(pw + "conv1d.weight"));
-    b70::PleState ps{sycl::malloc_device<int32_t>(2, q), sycl::malloc_device<uint16_t>(9 * W, q)};
-    b70::PleScratch sc;
+    crocinfer::PleState ps{sycl::malloc_device<int32_t>(2, q), sycl::malloc_device<uint16_t>(9 * W, q)};
+    crocinfer::PleScratch sc;
     sc.ids = sycl::malloc_device<int32_t>(8 * 16, q);
     sc.ctx_next = sycl::malloc_device<int32_t>(2, q);
     sc.emb = sycl::malloc_device<uint16_t>(8 * 2048, q);
     sc.kv = sycl::malloc_device<uint16_t>(8 * (W + 2048), q);
     sc.gv = sycl::malloc_device<uint16_t>(8 * W, q);
     sc.gvn = sycl::malloc_device<uint16_t>(8 * W, q);
-    sc.part = sycl::malloc_device<float>(b70::ple_part_floats(), q);
-    sc.counters = sycl::malloc_device<uint32_t>(b70::ple_counter_words(), q);
-    q.memset(sc.counters, 0, b70::ple_counter_words() * 4);
+    sc.part = sycl::malloc_device<float>(crocinfer::ple_part_floats(), q);
+    sc.counters = sycl::malloc_device<uint32_t>(crocinfer::ple_counter_words(), q);
+    q.memset(sc.counters, 0, crocinfer::ple_counter_words() * 4);
     q.memset(ps.conv, 0, 9 * W * 2);
     const int32_t ctx0[2] = {eos, eos};
     q.memcpy(ps.ctx, ctx0, 8).wait();
@@ -247,8 +247,8 @@ int main() {
       for (int r0 = 0; r0 < rows; r0 += 8) {
         const int M = std::min(8, rows - r0);
         q.memcpy(d_tok, toks.data() + r0, M * 4).wait();
-        b70::PleWeights none{};
-        b70::ple_forward(q, M, d_tok, d_h, none, hp, ps, sc).wait();  // ids only
+        crocinfer::PleWeights none{};
+        crocinfer::ple_forward(q, M, d_tok, d_h, none, hp, ps, sc).wait();  // ids only
         q.memcpy(ps.ctx, sc.ctx_next, 8).wait();
         auto ids = ref::from_dev(q, sc.ids, static_cast<size_t>(M) * 16);
         std::vector<uint16_t> emb(static_cast<size_t>(M) * 2048);
@@ -268,7 +268,7 @@ int main() {
         if (!chain) continue;
         q.memcpy(sc.emb, emb.data(), emb.size() * 2);
         q.memcpy(d_h, hin.data() + static_cast<size_t>(r0) * W, static_cast<size_t>(M) * W * 2).wait();
-        b70::ple_apply(q, M, d_h, w, ps, sc, false).wait();
+        crocinfer::ple_apply(q, M, d_h, w, ps, sc, false).wait();
         std::vector<uint16_t> want_h(static_cast<size_t>(M) * W),
             wgv(want_gv.begin() + static_cast<size_t>(r0) * W, want_gv.begin() + static_cast<size_t>(r0 + M) * W);
         for (size_t k = 0; k < want_h.size(); ++k)
@@ -292,7 +292,7 @@ int main() {
     uint16_t* d_iqn = ref::to_dev(q, ck.bf16(aw + "indexer.q_layernorm.weight"));
     uint16_t* d_ikn = ref::to_dev(q, ck.bf16(aw + "indexer.k_layernorm.weight"));
     const int cap = 4096;
-    auto rope = b70::rope_table_bf16(cap);
+    auto rope = crocinfer::rope_table_bf16(cap);
     uint16_t* d_rope = ref::to_dev(q, rope);
     // dumped RoPE tables vs ours
     long rope_bad = 0;
@@ -312,22 +312,22 @@ int main() {
              *d_v = sycl::malloc_device<uint16_t>(64 * 256, q), *d_q = sycl::malloc_device<uint16_t>(64 * 2048, q),
              *d_o = sycl::malloc_device<uint16_t>(64 * 2048, q);
     int32_t* d_pos = sycl::malloc_device<int32_t>(64, q);
-    float* d_scr = sycl::malloc_device<float>(b70::attn_scratch_floats(64, 8), q);
-    uint32_t* d_actr = sycl::malloc_device<uint32_t>(b70::attn_counter_words(64), q);
-    q.memset(d_actr, 0, b70::attn_counter_words(64) * 4).wait();
+    float* d_scr = sycl::malloc_device<float>(crocinfer::attn_scratch_floats(64, 8), q);
+    uint32_t* d_actr = sycl::malloc_device<uint32_t>(crocinfer::attn_counter_words(64), q);
+    q.memset(d_actr, 0, crocinfer::attn_counter_words(64) * 4).wait();
     // indexer state
     uint16_t *d_ikeys = sycl::malloc_device<uint16_t>(static_cast<size_t>(cap) * 128, q),
              *d_pool = sycl::malloc_device<uint16_t>(static_cast<size_t>(cap / 4) * 128, q),
              *d_qk = sycl::malloc_device<uint16_t>(8 * 640, q), *d_iq = sycl::malloc_device<uint16_t>(8 * 512, q);
     float* d_sc = sycl::malloc_device<float>(static_cast<size_t>(8) * (cap / 4), q);
-    uint32_t *d_hist = sycl::malloc_device<uint32_t>(b70::qsa_hist_words(), q),
-             *d_qctr = sycl::malloc_device<uint32_t>(b70::qsa_counter_words(), q);
+    uint32_t *d_hist = sycl::malloc_device<uint32_t>(crocinfer::qsa_hist_words(), q),
+             *d_qctr = sycl::malloc_device<uint32_t>(crocinfer::qsa_counter_words(), q);
     int32_t *d_state = sycl::malloc_device<int32_t>(32, q), *d_sel = sycl::malloc_device<int32_t>(8 * 512, q),
             *d_cnt = sycl::malloc_device<int32_t>(8, q);
-    q.memset(d_hist, 0, b70::qsa_hist_words() * 4);
-    q.memset(d_qctr, 0, b70::qsa_counter_words() * 4).wait();
+    q.memset(d_hist, 0, crocinfer::qsa_hist_words() * 4);
+    q.memset(d_qctr, 0, crocinfer::qsa_counter_words() * 4).wait();
     auto qdesc = [&](int M) {
-      b70::QsaDesc d;
+      crocinfer::QsaDesc d;
       d.M = M;
       d.pos = d_pos;
       d.qk = d_qk;
@@ -371,7 +371,7 @@ int main() {
         }
         q.memcpy(d_pos, rp.data(), M * 4);
         q.memcpy(d_qk, rq.data(), rq.size() * 2).wait();
-        b70::qsa_select(q, qdesc(M)).wait();
+        crocinfer::qsa_select(q, qdesc(M)).wait();
       }
       const auto iq = bf16_of(npy(s, "L03.indexer.q"));
       const auto bs = npy(s, "L03.indexer.block_scores");
@@ -381,7 +381,7 @@ int main() {
         const int M = std::min(8, rows - r0);
         q.memcpy(d_pos, pos.data() + r0, M * 4);
         q.memcpy(d_qk, qk.data() + static_cast<size_t>(r0) * 640, static_cast<size_t>(M) * 640 * 2).wait();
-        b70::qsa_select(q, qdesc(M)).wait();
+        crocinfer::qsa_select(q, qdesc(M)).wait();
         t.add_bf16("indexer q", ref::from_dev(q, d_iq, static_cast<size_t>(M) * 512),
                    std::vector<uint16_t>(iq.begin() + static_cast<size_t>(r0) * 512, iq.begin() + static_cast<size_t>(r0 + M) * 512));
         auto gs = ref::from_dev(q, d_sc, static_cast<size_t>(M) * (cap / 4));
@@ -412,7 +412,7 @@ int main() {
         q.memcpy(d_qg, qgr.data(), qgr.size() * 2);
         q.memcpy(d_k, kr16.data(), kr16.size() * 2);
         q.memcpy(d_v, vr16.data(), vr16.size() * 2).wait();
-        b70::AttnPrepDesc pd;
+        crocinfer::AttnPrepDesc pd;
         pd.M = rows;
         pd.pos = d_pos;
         pd.qg = d_qg;
@@ -427,8 +427,8 @@ int main() {
         pd.q_out = d_q;
         pd.k_cache = d_kc;
         pd.v_cache = d_vc;
-        b70::attn_prep(q, pd).wait();
-        b70::AttnDesc ad;
+        crocinfer::attn_prep(q, pd).wait();
+        crocinfer::AttnDesc ad;
         ad.M = rows;
         ad.pos = d_pos;
         ad.q = d_q;
@@ -436,13 +436,13 @@ int main() {
         ad.ldg = 4096;
         ad.k_cache = d_kc;
         ad.v_cache = d_vc;
-        b70::AttnSelection sel{d_sel, d_cnt, 512};
+        crocinfer::AttnSelection sel{d_sel, d_cnt, 512};
         ad.sel = rows == 1 ? &sel : nullptr;  // decode: through the (all-selecting) QSA output
         ad.out = d_o;
         ad.parts = 8;
         ad.scratch = d_scr;
         ad.counters = d_actr;
-        b70::attention(q, ad).wait();
+        crocinfer::attention(q, ad).wait();
         // q_rope [16, L, 256]: heads 8rk..8rk+7
         auto gq = ref::from_dev(q, d_q, static_cast<size_t>(rows) * 2048);
         std::vector<uint16_t> wqv(gq.size());

@@ -21,7 +21,7 @@
 
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct GemvBf16 {
   int M = 1, K = 2048, N = 0;      // K % (128 * KSW) == 0
@@ -45,4 +45,4 @@ bool gemv_bf16_supported(const GemvBf16& d, const GemvBf16Config& c);
 sycl::event gemv_bf16(sycl::queue& q, const GemvBf16& d, const GemvBf16Config& c);
 inline sycl::event gemv_bf16(sycl::queue& q, const GemvBf16& d) { return gemv_bf16(q, d, gemv_bf16_choose(d)); }
 
-}  // namespace b70
+}  // namespace crocinfer

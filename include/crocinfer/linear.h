@@ -15,10 +15,10 @@
 #include <cstdint>
 #include <string>
 
-#include "b70/gemv_kn.h"
-#include "b70/gemv_small.h"
+#include "crocinfer/gemv_kn.h"
+#include "crocinfer/gemv_small.h"
 
-namespace b70 {
+namespace crocinfer {
 
 enum class LinOut : int { Bf16 = 0, F32 = 1, F32Round = 2 };  // F32Round: bf16-rounded values in fp32
 
@@ -51,4 +51,4 @@ size_t linear_counter_words(const Linear& l);
 sycl::event linear(sycl::queue& q, const Linear& l, int M, const uint16_t* x, int ldx, void* out, int ldo, LinOut mode,
                    const LinScratch& s);
 
-}  // namespace b70
+}  // namespace crocinfer

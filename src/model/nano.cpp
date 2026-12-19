@@ -8,17 +8,17 @@
 #include <functional>
 #include <stdexcept>
 
-#include "b70/gdp.h"
-#include "b70/gemm.h"
-#include "b70/gemv_kn.h"
-#include "b70/gemv_mx8.h"
-#include "b70/gemv_nk.h"
-#include "b70/lm_sample.h"
-#include "b70/moe_mxfp4.h"
-#include "b70/nano_mqa.h"
-#include "b70/nano_glue.h"
+#include "crocinfer/gdp.h"
+#include "crocinfer/gemm.h"
+#include "crocinfer/gemv_kn.h"
+#include "crocinfer/gemv_mx8.h"
+#include "crocinfer/gemv_nk.h"
+#include "crocinfer/lm_sample.h"
+#include "crocinfer/moe_mxfp4.h"
+#include "crocinfer/nano_mqa.h"
+#include "crocinfer/nano_glue.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 namespace {
 
 using D = NanoDims;
@@ -1114,4 +1114,4 @@ void Nano::submit_mtp(int M, MtpIn in, int src_row, int pos0, bool) {
   pr.flush();
 }
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

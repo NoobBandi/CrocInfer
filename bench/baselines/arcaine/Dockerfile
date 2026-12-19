@@ -2,7 +2,7 @@
 # Throwaway build image for Arcaine (github.com/SearchSavior/Arcaine).
 # Base: our pinned B70 toolchain image; adds oneDNN built from source with
 # SYCL CPU+GPU runtimes (as Arcaine's .devops/Dockerfile does) under /opt/onednn.
-FROM b70-engine-dev:2026.1-26.35-20261205
+FROM crocinfer-dev:2026.1-26.35-20261205
 ARG ONEDNN_VERSION=v3.13.3
 # Base image ENV already exports the oneAPI paths; sourcing setvars.sh under set -e exits early.
 RUN set -eux; \

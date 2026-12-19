@@ -14,7 +14,7 @@
 
 #include "io/crc32c.h"
 
-namespace b70::pack {
+namespace crocinfer::pack {
 
 const char* layout_name(Layout l) {
   switch (l) {
@@ -38,9 +38,9 @@ const char* split_name(Split s) {
   return "?";
 }
 
-}  // namespace b70::pack
+}  // namespace crocinfer::pack
 
-namespace b70::io {
+namespace crocinfer::io {
 
 int64_t PackTensor::numel() const {
   int64_t n = 1;
@@ -148,7 +148,7 @@ bool PackFile::verify(const PackTensor& t, int threads) const {
 void require_pack_set(const std::string& dir, const std::string& stem) {
   namespace fs = std::filesystem;
   const std::string expected = stem + ".{rank0,rank1,host}.b70pack";
-  const std::string make = "; make them with b70-pack --model CKPT_DIR --out " + dir + " (scripts/pack.sh)";
+  const std::string make = "; make them with crocinfer-pack --model CKPT_DIR --out " + dir + " (scripts/pack.sh)";
   std::error_code ec;
   if (!fs::is_directory(dir, ec))
     throw std::runtime_error("pack directory " + dir + " not found (expected " + expected + " in it)" + make);
@@ -175,4 +175,4 @@ std::vector<std::string> PackFile::verify_all(int threads) const {
   return bad;
 }
 
-}  // namespace b70::io
+}  // namespace crocinfer::io

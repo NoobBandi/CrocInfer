@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace b70::dev {
+namespace crocinfer::dev {
 
 inline float bf16_to_float(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
 inline float bf16_lo(uint32_t w) { return sycl::bit_cast<float>(w << 16); }
@@ -99,4 +99,4 @@ inline float seg_sum(const sycl::nd_item<1>& it, float* slm, float v, int seg) {
   return r;
 }
 
-}  // namespace b70::dev
+}  // namespace crocinfer::dev

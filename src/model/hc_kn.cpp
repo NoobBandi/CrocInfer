@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "model/hc_kn.h"
 
-#include "b70/hyper_connection.h"
-#include "b70/rmsnorm.h"
+#include "crocinfer/hyper_connection.h"
+#include "crocinfer/rmsnorm.h"
 #include "kernels/dev_util.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 namespace {
 constexpr int kRank = kHcRank;      // 256
@@ -72,4 +72,4 @@ sycl::event hc_kn_forward(sycl::queue& q, int M, const HcKn& w, const uint16_t* 
   return hc_kn_mix(q, M, w, s, ls, mixed, inj, ev);
 }
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

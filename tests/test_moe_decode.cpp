@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Correctness (against a CPU fp32 reference) and device timing of b70::moe_decode.
+// Correctness (against a CPU fp32 reference) and device timing of crocinfer::moe_decode.
 // Shapes default to Qwen4-35B-A3B per card at TP=2: E=256, K=H=2048, N2=512, top-8.
 //
 //   test_moe_decode [M] [iters] [xscale 0|1]
 
-#include "b70/moe_decode.h"
+#include "crocinfer/moe_decode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -51,8 +51,8 @@ int main(int argc, char** argv) {
   // experts on the device (routing draws from all of them; expert e holds the data of e % 256): a
   // large count spreads the weights like a whole model's (40 layers x 402 MB per card)
   const int E_dev = argc > 4 ? std::atoi(argv[4]) : 256;
-  b70::MoeDecodeShape s{M, 2048, 512, 2048, E_dev, 8};
-  if (!b70::moe_decode_supported(s)) {
+  crocinfer::MoeDecodeShape s{M, 2048, 512, 2048, E_dev, 8};
+  if (!crocinfer::moe_decode_supported(s)) {
     std::printf("shape not supported\n");
     return 1;
   }
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
   auto* d_ids = sycl::malloc_device<int32_t>(ids.size(), q);
   auto* d_wts = sycl::malloc_device<float>(wts.size(), q);
   auto* d_out = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * H, q);
-  auto* d_ws = static_cast<float*>(sycl::malloc_device(b70::moe_decode_workspace_bytes(s), q));
+  auto* d_ws = static_cast<float*>(sycl::malloc_device(crocinfer::moe_decode_workspace_bytes(s), q));
   if (!d_w13 || !d_w2 || !d_ws) {
     std::printf("device allocation failed\n");
     return 1;
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
   q.wait();
 
   auto args_for = [&](int si) {
-    b70::MoeDecodeArgs a{};
+    crocinfer::MoeDecodeArgs a{};
     a.out = d_out;
     a.x = use_xs ? static_cast<const void*>(d_x8) : static_cast<const void*>(d_x16);
     a.x_scale = use_xs ? d_xs : nullptr;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
   };
 
   // correctness on set 0
-  b70::moe_decode(q, s, args_for(0)).wait();
+  crocinfer::moe_decode(q, s, args_for(0)).wait();
   std::vector<uint16_t> out(static_cast<size_t>(M) * H);
   q.memcpy(out.data(), d_out, out.size() * 2).wait();
   double num = 0, den = 0;
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
       gr.begin_recording(q);
       for (int i = 0; i < n; ++i) {
         flush();
-        if (with_moe) b70::moe_decode(q, s, args_for(i % sets));
+        if (with_moe) crocinfer::moe_decode(q, s, args_for(i % sets));
       }
       gr.end_recording(q);
       auto ex = gr.finalize();
@@ -220,10 +220,10 @@ int main(int argc, char** argv) {
   }
 
   // timing: per-kernel device time from profiling events, different routing every iteration
-  for (int w = 0; w < 10; ++w) b70::moe_decode(q, s, args_for(w % sets));
+  for (int w = 0; w < 10; ++w) crocinfer::moe_decode(q, s, args_for(w % sets));
   q.wait();
   std::vector<sycl::event> evs(static_cast<size_t>(iters) * 3);
-  for (int i = 0; i < iters; ++i) b70::moe_decode(q, s, args_for(i % sets), &evs[static_cast<size_t>(i) * 3]);
+  for (int i = 0; i < iters; ++i) crocinfer::moe_decode(q, s, args_for(i % sets), &evs[static_cast<size_t>(i) * 3]);
   q.wait();
   double tk[3] = {0, 0, 0};
   for (int i = 0; i < iters; ++i)

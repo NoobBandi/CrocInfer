@@ -33,10 +33,10 @@
 #include <string>
 #include <vector>
 
-#include "b70/lm_sample.h"
+#include "crocinfer/lm_sample.h"
 #include "runtime/cluster.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 struct Qwen4Dims {
   static constexpr int kLayers = 40;
@@ -174,7 +174,7 @@ class Qwen4 {
   void set_layer_hook(LayerHook h) { hook_ = std::move(h); }
   void set_probe_hook(ProbeHook h) { probe_ = std::move(h); }
   // prefill micro-batches: paired (two in flight) and the rows per micro-batch below which a pass
-  // stays whole (also B70_PF_PAIR / B70_PF_MIN_SPLIT)
+  // stays whole (also CROCINFER_PF_PAIR / CROCINFER_PF_MIN_SPLIT)
   void set_prefill_pairing(bool pair, int min_split) { pf_pair_ = pair, pf_min_split_ = min_split < 1 ? 1 : min_split; }
   // Checks only: replaces the router's choice for a layer. `logits` [M][256] are this step's router
   // logits (bf16-rounded, as fp32). Fill ids/weights [M][8] and return true to use them.
@@ -276,4 +276,4 @@ class Qwen4 {
   void pf_moe(Rank* R, int l, int b);
 };
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

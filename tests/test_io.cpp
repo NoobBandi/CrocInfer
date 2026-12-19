@@ -18,7 +18,7 @@
 #include "io/json.h"
 #include "io/safetensors.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 static int g_fail = 0;
 #define CHECK(c)                                                       \
@@ -73,7 +73,7 @@ static void test_crc() {
 
 static void test_safetensors() {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / ("b70_test_io_" + std::to_string(::getpid()));
+  const fs::path dir = fs::temp_directory_path() / ("crocinfer_test_io_" + std::to_string(::getpid()));
   fs::create_directories(dir);
   // Two tensors: a BF16 [2, 3] and an I64 [2].
   std::string header = R"({"__metadata__":{"format":"pt"},"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[0,12]},)"

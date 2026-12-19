@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU reference of the Nano sparse MQA + DSA indexer with the served FP8 numerics (see
-// include/b70/nano_mqa.h), written independently of the kernels: e4m3 by nearest-value search over
+// include/crocinfer/nano_mqa.h), written independently of the kernels: e4m3 by nearest-value search over
 // the code table (ties to the even code), scales by exact power-of-two search, scores and attention
 // in double. Shared by test_nano_mqa (random inputs) and its dump mode.
 #pragma once
@@ -12,13 +12,13 @@
 #include <numeric>
 #include <vector>
 
-#include "b70/nano_mqa.h"
+#include "crocinfer/nano_mqa.h"
 #include "test_util.h"
 
 namespace nref {
 
-constexpr int HD = b70::kNanoHeadDim, QH = b70::kNanoQHeads, IH = b70::kNanoIdxHeads, ID = b70::kNanoIdxDim;
-constexpr int TOPK = b70::kNanoTopK;
+constexpr int HD = crocinfer::kNanoHeadDim, QH = crocinfer::kNanoQHeads, IH = crocinfer::kNanoIdxHeads, ID = crocinfer::kNanoIdxDim;
+constexpr int TOPK = crocinfer::kNanoTopK;
 
 struct E4m3Table {
   float val[127];  // codes 0x00 .. 0x7E, increasing
@@ -93,11 +93,11 @@ struct Cache {
   void init(int capacity, bool fp8) {
     cap = capacity;
     kv8 = fp8;
-    kv.assign(static_cast<size_t>(cap) * (fp8 ? b70::kNanoKvRowFp8 : b70::kNanoKvRowBf16), 0);
+    kv.assign(static_cast<size_t>(cap) * (fp8 ? crocinfer::kNanoKvRowFp8 : crocinfer::kNanoKvRowBf16), 0);
     ik.assign(static_cast<size_t>(cap) * ID, 0);
     iks.assign(cap, 0.f);
   }
-  size_t row_bytes() const { return kv8 ? b70::kNanoKvRowFp8 : b70::kNanoKvRowBf16; }
+  size_t row_bytes() const { return kv8 ? crocinfer::kNanoKvRowFp8 : crocinfer::kNanoKvRowBf16; }
   // dequantized K (v = false) or V (v = true) of position s
   void kv_row(int s, bool v, double* out) const {
     const uint8_t* r = kv.data() + static_cast<size_t>(s) * row_bytes();

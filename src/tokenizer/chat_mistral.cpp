@@ -15,7 +15,7 @@
 #include "tokenizer/chat_template.h"
 #include "tokenizer/pretokenize.h"
 
-namespace b70::tok {
+namespace crocinfer::tok {
 namespace {
 
 [[noreturn]] void bad(const std::string& what) { throw std::invalid_argument(what); }
@@ -1029,4 +1029,4 @@ std::vector<int32_t> MistralChat::tokens(const MistralPrompt& p, const std::vect
   return ids;
 }
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

@@ -11,13 +11,13 @@
 // load (narrower loads reach half the bandwidth), accumulate in registers and reduce once at the
 // end through SLM (no sub-group shuffles), and decode e4m3 with the fp16 bit trick.
 
-#include "b70/moe_decode.h"
+#include "crocinfer/moe_decode.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kWg = 128;  // work-items per work-group (8 sub-groups of 16)
@@ -305,13 +305,13 @@ constexpr int kPlanWords = 1 + kMaxRows + kMaxRows * 8;  // nu, uexp[64], rowof[
 
 template <int M>
 struct GateUpDedup {
-  const B70_GLOBAL uint16_t* xb;
-  const B70_GLOBAL uint8_t* xf;
-  const B70_GLOBAL float* xs;
-  const B70_GLOBAL uint8_t* w13;
-  const B70_GLOBAL float* s13;
-  B70_GLOBAL float* h;
-  const B70_GLOBAL int32_t* plan;
+  const CROCINFER_GLOBAL uint16_t* xb;
+  const CROCINFER_GLOBAL uint8_t* xf;
+  const CROCINFER_GLOBAL float* xs;
+  const CROCINFER_GLOBAL uint8_t* w13;
+  const CROCINFER_GLOBAL float* s13;
+  CROCINFER_GLOBAL float* h;
+  const CROCINFER_GLOBAL int32_t* plan;
   int K, N2, R, KS1, bk1, LR, S1;
   sycl::local_accessor<float, 1> slm;  // [S1][16][LR]
   sycl::local_accessor<float, 1> xsl;  // [bk1][M]
@@ -330,7 +330,7 @@ struct GateUpDedup {
     for (int m = 0; m < M; ++m) rows[m] = plan[1 + kMaxRows + u * 8 + m];
     const int lid = static_cast<int>(it.get_local_id(0));
     const int c = lid % LR, sidx = lid / LR;
-    const B70_GLOBAL uint8_t* wrow = w13 + static_cast<size_t>(e) * K * N2 + c * 16;
+    const CROCINFER_GLOBAL uint8_t* wrow = w13 + static_cast<size_t>(e) * K * N2 + c * 16;
     float acc[M][16];
 #pragma unroll
     for (int m = 0; m < M; ++m)
@@ -349,7 +349,7 @@ struct GateUpDedup {
 #pragma unroll
       for (int uu = 0; uu < U; ++uu) {
         const int k = ks * bk1 + sycl::min(kk0 + uu * S1, bk1 - 1);
-        v[uu] = *reinterpret_cast<const B70_GLOBAL sycl::uint4*>(wrow + static_cast<size_t>(k) * N2);
+        v[uu] = *reinterpret_cast<const CROCINFER_GLOBAL sycl::uint4*>(wrow + static_cast<size_t>(k) * N2);
       }
 #pragma unroll
       for (int uu = 0; uu < U; ++uu) {
@@ -367,14 +367,14 @@ struct GateUpDedup {
       }
     }
     const int kb = (ks * bk1) / 128;
-    const B70_GLOBAL float* srow = s13 + (static_cast<size_t>(e) * (K / 128) + kb) * (N2 / 128);
+    const CROCINFER_GLOBAL float* srow = s13 + (static_cast<size_t>(e) * (K / 128) + kb) * (N2 / 128);
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       if (rows[m] < 0) continue;  // uniform
 #pragma unroll
       for (int j = 0; j < 16; ++j) slm[(sidx * 16 + j) * LR + c] = acc[m][j];
       sycl::group_barrier(it.get_group());
-      B70_GLOBAL float* hrow = h + (static_cast<size_t>(ks) * R + rows[m]) * N2;
+      CROCINFER_GLOBAL float* hrow = h + (static_cast<size_t>(ks) * R + rows[m]) * N2;
       for (int f = lid; f < N2; f += kWg) {
         float sum = 0.f;
         for (int si = 0; si < S1; ++si) sum += slm[si * N2 + f];
@@ -388,12 +388,12 @@ struct GateUpDedup {
 
 template <int M>
 struct DownDedup {
-  const B70_GLOBAL float* h;
-  const B70_GLOBAL uint8_t* w2;
-  const B70_GLOBAL float* s2;
-  const B70_GLOBAL float* tw;
-  const B70_GLOBAL int32_t* plan;
-  B70_GLOBAL float* p;
+  const CROCINFER_GLOBAL float* h;
+  const CROCINFER_GLOBAL uint8_t* w2;
+  const CROCINFER_GLOBAL float* s2;
+  const CROCINFER_GLOBAL float* tw;
+  const CROCINFER_GLOBAL int32_t* plan;
+  CROCINFER_GLOBAL float* p;
   int I, H, R, KS1, KS2, NH, bk2, G, LR, N2;
   sycl::local_accessor<float, 1> red;  // [G][bk2][2]
   sycl::local_accessor<float, 1> act;  // [M][bk2]
@@ -424,7 +424,7 @@ struct DownDedup {
       }
       float g = 0.f, uu = 0.f;
       for (int pp = pg; pp < KS1; pp += G) {
-        const B70_GLOBAL float* hrow = h + (static_cast<size_t>(pp) * R + rows[m]) * N2;
+        const CROCINFER_GLOBAL float* hrow = h + (static_cast<size_t>(pp) * R + rows[m]) * N2;
         g += hrow[pg_pos];
         uu += hrow[pu_pos];
       }
@@ -444,7 +444,7 @@ struct DownDedup {
     }
     sycl::group_barrier(it.get_group());
     const int n0 = nh * 16 * kWg + lid * 16;
-    const B70_GLOBAL uint8_t* wbase = w2 + static_cast<size_t>(e) * I * H + n0;
+    const CROCINFER_GLOBAL uint8_t* wbase = w2 + static_cast<size_t>(e) * I * H + n0;
     float acc[M][16];
 #pragma unroll
     for (int m = 0; m < M; ++m)
@@ -452,7 +452,7 @@ struct DownDedup {
       for (int j = 0; j < 16; ++j) acc[m][j] = 0.f;
 #pragma unroll 4
     for (int k2 = 0; k2 < bk2; ++k2) {
-      const sycl::uint4 v = *reinterpret_cast<const B70_GLOBAL sycl::uint4*>(wbase + static_cast<size_t>(ks * bk2 + k2) * H);
+      const sycl::uint4 v = *reinterpret_cast<const CROCINFER_GLOBAL sycl::uint4*>(wbase + static_cast<size_t>(ks * bk2 + k2) * H);
       float w[16];
       decode16(v, w);
 #pragma unroll
@@ -468,10 +468,10 @@ struct DownDedup {
     for (int m = 0; m < M; ++m) {
       if (rows[m] < 0) continue;
       const float mul = sc * 256.0f * tw[rows[m]];
-      B70_GLOBAL float* prow = p + (static_cast<size_t>(rows[m]) * KS2 + ks) * H + n0;
+      CROCINFER_GLOBAL float* prow = p + (static_cast<size_t>(rows[m]) * KS2 + ks) * H + n0;
 #pragma unroll
       for (int j = 0; j < 16; j += 4)
-        *reinterpret_cast<B70_GLOBAL sycl::float4*>(prow + j) =
+        *reinterpret_cast<CROCINFER_GLOBAL sycl::float4*>(prow + j) =
             sycl::float4(acc[m][j] * mul, acc[m][j + 1] * mul, acc[m][j + 2] * mul, acc[m][j + 3] * mul);
     }
   }
@@ -566,4 +566,4 @@ sycl::event moe_decode_dedup(sycl::queue& q, const MoeDecodeShape& s, const MoeD
   return ev[3];
 }
 
-}  // namespace b70
+}  // namespace crocinfer

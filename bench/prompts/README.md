@@ -3,7 +3,7 @@
 
 The decode speeds in the top-level README were measured on these prompts. Each file holds one user
 message (the trailing newline is not part of it). `scripts/bench.sh` runs them with the settings
-below; `b70-run --bench-prompts DIR` runs them directly.
+below; `crocinfer-run --bench-prompts DIR` runs them directly.
 
 ```sh
 scripts/bench.sh --model $CKPT --packs $PACKS                 # either model, both cards
@@ -27,7 +27,7 @@ scripts/bench.sh --model $CKPT --packs $PACKS                 # either model, bo
 - Command (what `scripts/bench.sh` runs):
 
   ```sh
-  build/b70-run --packs /packs --model /model --capacity 33792 --bench-prompts bench/prompts/nano \
+  build/crocinfer-run --packs /packs --model /model --capacity 33792 --bench-prompts bench/prompts/nano \
     --system 'You are a helpful assistant.' --reasoning-effort low --greedy --ignore-eos \
     --max-new 256 --spec 0,1,2,3 --prefill-bench 1024,8192,32768
   ```
@@ -40,7 +40,7 @@ scripts/bench.sh --model $CKPT --packs $PACKS                 # either model, bo
 | `zh.txt` | 請用繁體中文寫一篇很長的故事，主角是一位在燈塔工作的守塔人，某天撿到一個漂流瓶。 |
 | `code.txt` | Write a complete Python implementation of a red-black tree with insert, delete and search, with comments. |
 
-These are the prompts `b70-run --spec-bench` has built in.
+These are the prompts `crocinfer-run --spec-bench` has built in.
 
 - Chat rendering: the checkpoint's chat template, no system message, reasoning effort `off`
   (the template's own system line and an empty `<think></think>`).
@@ -51,14 +51,14 @@ These are the prompts `b70-run --spec-bench` has built in.
 - Command:
 
   ```sh
-  B70_PF_BENCH_SPLITS=160 build/b70-run --packs /packs --model /model --capacity 33792 \
+  CROCINFER_PF_BENCH_SPLITS=160 build/crocinfer-run --packs /packs --model /model --capacity 33792 \
     --bench-prompts bench/prompts/qwen4 --max-new 300 --spec 0,1,2,3,7 --prefill-bench 1024,8192,32768
   ```
 
 ## Prefill
 
 `--prefill-bench` times `prefill()` of a prompt of N tokens: the tokens of `prefill.txt` (an English text written for this),
-repeated. For Nano the MTP layer's cache rows are written as well, as `b70-serve` does when it
+repeated. For Nano the MTP layer's cache rows are written as well, as `crocinfer-serve` does when it
 speculates; best of two runs. For Qwen4: best of three runs, at the default micro-batch split.
 
 ## Reference results

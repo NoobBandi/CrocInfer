@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# b70-engine build image: Intel oneAPI DPC++ 2026.1 + Intel GPU user-space
+# CrocInfer build image: Intel oneAPI DPC++ 2026.1 + Intel GPU user-space
 # runtime 26.35.39758.10 for Arc Pro B70 (Battlemage G31, Xe2).
 #
 # Everything here comes from official public sources and is pinned:
@@ -31,8 +31,8 @@ ARG IGC_BUILD=22716
 ARG GMM_VER=22.10.0
 ARG L0_VER=1.32.0
 
-LABEL org.opencontainers.image.title="b70-engine-dev" \
-      org.opencontainers.image.description="Build image for b70-engine: oneAPI DPC++ 2026.1 + Intel GPU runtime 26.35 (Battlemage/Xe2)" \
+LABEL org.opencontainers.image.title="crocinfer-dev" \
+      org.opencontainers.image.description="Build image for CrocInfer: oneAPI DPC++ 2026.1 + Intel GPU runtime 26.35 (Battlemage/Xe2)" \
       org.opencontainers.image.base.name="docker.io/intel/oneapi:2026.1.0-devel-ubuntu26.04" \
       org.opencontainers.image.base.digest="sha256:45de6b5bf2083179b420f01bd68781da218d6b72dcba7f1e35aa0c108526f819"
 

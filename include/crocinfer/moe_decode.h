@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct MoeDecodeShape {
   int M;     // tokens (1..8)
@@ -53,4 +53,4 @@ size_t moe_decode_dedup_workspace_bytes(const MoeDecodeShape& s);
 sycl::event moe_decode_dedup(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a,
                              sycl::event* ev_parts = nullptr /* optional [4] */);
 
-}  // namespace b70
+}  // namespace crocinfer

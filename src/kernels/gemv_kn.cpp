@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Decode GEMV with BF16 weights, see include/b70/gemv_kn.h.
-#include "b70/gemv_kn.h"
+// Decode GEMV with BF16 weights, see include/crocinfer/gemv_kn.h.
+#include "crocinfer/gemv_kn.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace b70::gemv_kn {
+namespace crocinfer::gemv_kn {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -710,4 +710,4 @@ sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, 
   });
 }
 
-}  // namespace b70::gemv_kn
+}  // namespace crocinfer::gemv_kn

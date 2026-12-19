@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-run for NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on both cards. run.cpp's main() hands over
+// crocinfer-run for NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on both cards. run.cpp's main() hands over
 // here when --model holds params.json + tekken.json (no config.json), or, without --model, when
 // --packs holds the Nano packs.
 //
-//   b70-run --packs DIR --model DIR [--prompt TEXT | --prompt-file FILE] [--system TEXT]
+//   crocinfer-run --packs DIR --model DIR [--prompt TEXT | --prompt-file FILE] [--system TEXT]
 //           [--reasoning-effort low|high|max] [--max-new 1024] [--spec 2] [--ignore-eos]
 //           [--temperature 1] [--top-p 1] [--min-p 0.005] [--seed 1] [--greedy] [--print-prompt]
 //       A chat turn: the prompt is one user message (after an optional system message) rendered
@@ -11,13 +11,13 @@
 //       answer separately, then a result line (prefill and decode speed). --spec D: MTP drafts per
 //       cycle (0..3; 0 = plain decoding). A list (--spec 0,1,2,3) runs the prompt once per value.
 //       --print-prompt prints the prompt's token ids and exits without loading the model.
-//   b70-run --packs DIR --model DIR --bench-prompts DIR [options above]
+//   crocinfer-run --packs DIR --model DIR --bench-prompts DIR [options above]
 //       The same for every DIR/{en,zh,code}.txt (the file's text is the user message).
-//   b70-run --packs DIR [--model DIR] --decode-bench N [--decode-m 1]
+//   crocinfer-run --packs DIR [--model DIR] --decode-bench N [--decode-m 1]
 //       N plain decode steps of M rows after an 8-step warm-up, no text.
-//   b70-run --packs DIR --model DIR --prefill-bench 1024,8192,32768 [--text-file bench/prompts/prefill.txt]
+//   crocinfer-run --packs DIR --model DIR --prefill-bench 1024,8192,32768 [--text-file bench/prompts/prefill.txt]
 //       prefill() of a prompt of N tokens (the text file's tokens, repeated), best of two runs; with
-//       --spec > 0 (the default) the MTP layer's cache rows are written too, as b70-serve does.
+//       --spec > 0 (the default) the MTP layer's cache rows are written too, as crocinfer-serve does.
 //       Runs before --bench-prompts when both are given.
 //   Common: --capacity 8192 (a multiple of 64; prompt + output must fit), --prefill-chunk 1024.
 //
@@ -43,7 +43,7 @@
 #include "tokenizer/chat_mistral.h"
 #include "tokenizer/tokenizer.h"
 
-namespace b70::tools {
+namespace crocinfer::tools {
 
 namespace {
 
@@ -406,4 +406,4 @@ int run_nano(int argc, char** argv) {
   return 0;
 }
 
-}  // namespace b70::tools
+}  // namespace crocinfer::tools

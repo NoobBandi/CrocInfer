@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Build the b70-engine development image.
+# Build the CrocInfer development image.
 #
-#   docker/build-image.sh            -> b70-engine-dev:2026.1-26.35-<YYYYMMDD>
-#                                       and b70-engine-dev:2026.1-26.35 (the tag scripts/*.sh use)
-#   docker/build-image.sh mytag      -> b70-engine-dev:mytag only
+#   docker/build-image.sh            -> crocinfer-dev:2026.1-26.35-<YYYYMMDD>
+#                                       and crocinfer-dev:2026.1-26.35 (the tag scripts/*.sh use)
+#   docker/build-image.sh mytag      -> crocinfer-dev:mytag only
 #   IMAGE=foo/bar docker/build-image.sh  (override the repository name)
 #
 # 2026.1-26.35 is the oneAPI DPC++ release and the GPU runtime (compute-runtime) series the
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-image="${IMAGE:-b70-engine-dev}"
+image="${IMAGE:-crocinfer-dev}"
 stable="2026.1-26.35"
 if [[ $# -gt 0 ]]; then
   tag="$1"
@@ -36,7 +36,7 @@ docker run --rm "${image}:${tag}" bash -c '
   echo "ninja $(ninja --version)"
 '
 docker image ls "${image}"
-if [[ "${image}:${tag}" != "b70-engine-dev:${stable}" && "${tags[*]}" != *"b70-engine-dev:${stable}"* ]]; then
-  echo ">> scripts/run.sh, serve.sh and pack.sh default to b70-engine-dev:${stable};"
-  echo "   use this image with: export B70_IMAGE=${image}:${tag}"
+if [[ "${image}:${tag}" != "crocinfer-dev:${stable}" && "${tags[*]}" != *"crocinfer-dev:${stable}"* ]]; then
+  echo ">> scripts/run.sh, serve.sh and pack.sh default to crocinfer-dev:${stable};"
+  echo "   use this image with: export CROCINFER_IMAGE=${image}:${tag}"
 fi

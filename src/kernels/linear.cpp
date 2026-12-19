@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "b70/linear.h"
+#include "crocinfer/linear.h"
 
-#include "b70/gemm.h"
+#include "crocinfer/gemm.h"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 gemv_small::Desc small_desc(const Linear& l, int M, const uint16_t* x, int ldx, void* out, int ldo, LinOut mode) {
@@ -176,4 +176,4 @@ sycl::event linear(sycl::queue& q, const Linear& l, int M, const uint16_t* x, in
   return gemv_kn::run(q, kn_desc(l, M, x, ldx, out, ldo, mode), l.ck[M], s.part, s.counters);
 }
 
-}  // namespace b70
+}  // namespace crocinfer

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Block-by-block check of the Nano forward against the reference dumps (ref/nano).
 //
-//   b70-nano-check --packs DIR --dump ref/dumps/nano/en [--rows 8] [--core-from-dump] [--mtp]
+//   crocinfer-nano-check --packs DIR --dump ref/dumps/nano/en [--rows 8] [--core-from-dump] [--mtp]
 //                  [--full [--prefill] [--gen N]] [--bench N [--spec D]]
 //
 // --core-from-dump: every mixer's core output (the wo input: GDP gdp.norm_out, MQA attn.out, this
@@ -35,7 +35,7 @@
 #include "model/nano.h"
 #include "oracle_io.h"
 
-using namespace b70;
+using namespace crocinfer;
 using model::NanoDims;
 
 namespace {
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
     else if (a == "--spec" && i + 1 < argc) spec = std::atoi(argv[++i]);
     else if (a == "--gen" && i + 1 < argc) gen = std::atoi(argv[++i]);
     else {
-      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--prefill] [--gen N]] [--bench N [--spec D]]\n");
+      std::fprintf(stderr, "usage: crocinfer-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--prefill] [--gen N]] [--bench N [--spec D]]\n");
       return 2;
     }
   }

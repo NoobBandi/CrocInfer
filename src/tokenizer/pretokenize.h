@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-namespace b70::tok {
+namespace crocinfer::tok {
 
 enum class CharClass : uint8_t { Other = 0, Letter = 1, Mark = 2, Number = 3, Space = 4 };
 // Letters split by case for the tekken pattern: Upper = Lu or Lt, Lower = Ll, Caseless = Lm or Lo.
@@ -53,4 +53,4 @@ size_t utf8_next(std::string_view s, size_t i, uint32_t* cp);
 void pretokenize(std::string_view text, std::vector<std::pair<size_t, size_t>>& out);
 void pretokenize_tekken(std::string_view text, std::vector<std::pair<size_t, size_t>>& out);
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

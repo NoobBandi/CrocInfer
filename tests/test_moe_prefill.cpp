@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70::moe_prefill against b70::moe_decode run on 8-row slices (the decode kernels are checked
+// crocinfer::moe_prefill against crocinfer::moe_decode run on 8-row slices (the decode kernels are checked
 // against a CPU reference in test_moe_decode), with uniform and skewed routing; then timing of both.
 //   test_moe_prefill [M]
 #include <sycl/sycl.hpp>
@@ -11,8 +11,8 @@
 #include <random>
 #include <vector>
 
-#include "b70/moe_decode.h"
-#include "b70/moe_prefill.h"
+#include "crocinfer/moe_decode.h"
+#include "crocinfer/moe_prefill.h"
 #include "ref_util.h"
 #include "test_util.h"
 
@@ -88,18 +88,18 @@ int main(int argc, char** argv) {
       float* adds = upload(q, c.adds);
       uint16_t* o_ref = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * H, q);
       uint16_t* o_new = sycl::malloc_device<uint16_t>(static_cast<size_t>(M) * H, q);
-      b70::MoeDecodeShape s8{8, K, N2, H, E, 8};
-      float* ws8 = sycl::malloc_device<float>(b70::moe_decode_workspace_bytes(s8) / 4 + 1, q);
+      crocinfer::MoeDecodeShape s8{8, K, N2, H, E, 8};
+      float* ws8 = sycl::malloc_device<float>(crocinfer::moe_decode_workspace_bytes(s8) / 4 + 1, q);
       for (int m0 = 0; m0 < M; m0 += 8) {
-        b70::MoeDecodeShape sm{std::min(8, M - m0), K, N2, H, E, 8};
-        b70::MoeDecodeArgs a{o_ref + static_cast<size_t>(m0) * H, x + static_cast<size_t>(m0) * K, nullptr, dw13, ds13, dw2,
+        crocinfer::MoeDecodeShape sm{std::min(8, M - m0), K, N2, H, E, 8};
+        crocinfer::MoeDecodeArgs a{o_ref + static_cast<size_t>(m0) * H, x + static_cast<size_t>(m0) * K, nullptr, dw13, ds13, dw2,
                              ds2, w + m0 * 8, ids + m0 * 8, ws8, add + static_cast<size_t>(m0) * H, adds + m0};
-        b70::moe_decode(q, sm, a);
+        crocinfer::moe_decode(q, sm, a);
       }
-      b70::MoeDecodeShape sp{M, K, N2, H, E, 8};
-      void* wsp = sycl::malloc_device(b70::moe_prefill_workspace_bytes(sp), q);
-      b70::MoeDecodeArgs ap{o_new, x, nullptr, dw13, ds13, dw2, ds2, w, ids, static_cast<float*>(wsp), add, adds};
-      b70::moe_prefill(q, sp, ap, K).wait();
+      crocinfer::MoeDecodeShape sp{M, K, N2, H, E, 8};
+      void* wsp = sycl::malloc_device(crocinfer::moe_prefill_workspace_bytes(sp), q);
+      crocinfer::MoeDecodeArgs ap{o_new, x, nullptr, dw13, ds13, dw2, ds2, w, ids, static_cast<float*>(wsp), add, adds};
+      crocinfer::moe_prefill(q, sp, ap, K).wait();
       const auto r = download(q, o_ref, static_cast<size_t>(M) * H);
       const auto n = download(q, o_new, static_cast<size_t>(M) * H);
       Cmp cmp;
@@ -129,20 +129,20 @@ int main(int argc, char** argv) {
         for (int rep = 0; rep < 5; ++rep) {
           auto t0 = std::chrono::steady_clock::now();
           for (int m0 = 0; m0 < M; m0 += 8) {
-            b70::MoeDecodeShape sm{std::min(8, M - m0), K, N2, H, E, 8};
-            b70::MoeDecodeArgs a{o_ref + static_cast<size_t>(m0) * H, x + static_cast<size_t>(m0) * K, nullptr, dw13, ds13,
+            crocinfer::MoeDecodeShape sm{std::min(8, M - m0), K, N2, H, E, 8};
+            crocinfer::MoeDecodeArgs a{o_ref + static_cast<size_t>(m0) * H, x + static_cast<size_t>(m0) * K, nullptr, dw13, ds13,
                                  dw2, ds2, w + m0 * 8, ids + m0 * 8, ws8, add + static_cast<size_t>(m0) * H, adds + m0};
-            b70::moe_decode(q, sm, a);
+            crocinfer::moe_decode(q, sm, a);
           }
           q.wait();
           td.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
           t0 = std::chrono::steady_clock::now();
-          b70::moe_prefill(q, sp, ap, K).wait();
+          crocinfer::moe_prefill(q, sp, ap, K).wait();
           tp.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         std::printf("time M %d: moe_decode x %d slices %.2f ms, moe_prefill %.3f ms (%.1fx)\n", M, (M + 7) / 8, median(td),
                     median(tp), median(td) / median(tp));
-        auto t = ref::time_it(q, 20, [&](std::vector<sycl::event>& e) { b70::moe_prefill(q, sp, ap, K, &e); });
+        auto t = ref::time_it(q, 20, [&](std::vector<sycl::event>& e) { crocinfer::moe_prefill(q, sp, ap, K, &e); });
         std::printf("  device: count %.1f plan %.1f gather %.1f gate_up %.1f down %.1f combine %.1f = %.1f us\n",
                     t.per_kernel[0], t.per_kernel[1], t.per_kernel[2], t.per_kernel[3], t.per_kernel[4], t.per_kernel[5],
                     t.kernels_us);

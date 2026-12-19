@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace b70::io {
+namespace crocinfer::io {
 
 // Element types the engine handles. Other safetensors dtypes are reported as Unknown (the reader
 // still exposes their bytes).
@@ -86,4 +86,4 @@ class SafetensorsModel {
 // Reads a whole (small) file into a string; throws on failure.
 std::string read_file(const std::string& path);
 
-}  // namespace b70::io
+}  // namespace crocinfer::io

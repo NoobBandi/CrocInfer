@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70::rmsnorm against the CPU reference (HF zero-centred RMSNorm) for the three Qwen4 uses, plus
+// crocinfer::rmsnorm against the CPU reference (HF zero-centred RMSNorm) for the three Qwen4 uses, plus
 // device timing at decode shapes.
 //
 //   test_rmsnorm [iters]
-#include "b70/rmsnorm.h"
+#include "crocinfer/rmsnorm.h"
 
 #include "ref_util.h"
 
@@ -26,7 +26,7 @@ bool run_case(sycl::queue& q, const char* name, int rows, int n, int group, int 
   uint16_t* dx = ref::to_dev(q, x);
   uint16_t* dw = ref::to_dev(q, w);
   uint16_t* dout = inplace ? dx : sycl::malloc_device<uint16_t>(x.size(), q);
-  b70::RmsNormDesc d;
+  crocinfer::RmsNormDesc d;
   d.rows = rows;
   d.n = n;
   d.group = group;
@@ -36,11 +36,11 @@ bool run_case(sycl::queue& q, const char* name, int rows, int n, int group, int 
   d.ldo = n;
   d.w = dw;
   d.w_len = w_len;
-  if (std::string(b70::rmsnorm_check(d)) != "") {
-    std::printf("%s: unsupported: %s\n", name, b70::rmsnorm_check(d));
+  if (std::string(crocinfer::rmsnorm_check(d)) != "") {
+    std::printf("%s: unsupported: %s\n", name, crocinfer::rmsnorm_check(d));
     return false;
   }
-  b70::rmsnorm(q, d).wait();
+  crocinfer::rmsnorm(q, d).wait();
   auto got = ref::from_dev(q, dout, x.size());
   ref::Err e;
   for (size_t i = 0; i < got.size(); ++i) e.add(ref::bf(got[i]), want[i]);
@@ -48,7 +48,7 @@ bool run_case(sycl::queue& q, const char* name, int rows, int n, int group, int 
   e.print("out vs ref");
   const bool ok = e.max_rel < 1.6e-2 && e.ulp_gt1 * 1000 <= e.n;  // a rare 1-ulp flip from the sum order
   if (!inplace) {
-    auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& ev) { ev.push_back(b70::rmsnorm(q, d)); });
+    auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& ev) { ev.push_back(crocinfer::rmsnorm(q, d)); });
     std::printf("  time %.2f us\n", t.kernels_us);
   }
   sycl::free(dx, q);

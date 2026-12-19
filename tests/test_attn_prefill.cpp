@@ -5,8 +5,8 @@
 // are filled with the cache-only prefill path (qsa_prefill without selection + attn_prep).
 //
 //   test_attn_prefill          checks (dense, crossing 2051, sparse, odd sizes) and timings
-#include "b70/attention.h"
-#include "b70/qsa.h"
+#include "crocinfer/attention.h"
+#include "crocinfer/qsa.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +24,7 @@ namespace {
 constexpr int LD = 8 * 512 + 256 + 256 + 640;  // attention in_proj row: q|gate x 8, k, v, QSA qk
 constexpr int OFF_K = 4096, OFF_V = 4352, OFF_QK = 4608;
 constexpr int CAP = 8192;
-constexpr int HD = b70::kHeadDim;
+constexpr int HD = crocinfer::kHeadDim;
 
 uint16_t fbf16(float f) {
   uint32_t u;
@@ -46,7 +46,7 @@ struct World {
   int32_t* pos;
   // decode path scratch
   uint16_t* qrope;
-  b70::QsaScratch qs;
+  crocinfer::QsaScratch qs;
   int32_t *sel, *cnt;
   float* ascr;
   uint32_t* actr;
@@ -79,7 +79,7 @@ struct World {
       return d;
     };
     qn = upw(HD, 0.2f), kn = upw(HD, 0.2f), iqn = upw(128, 0.2f), ikn = upw(128, 0.2f);
-    const auto rt = b70::rope_table_bf16(CAP);
+    const auto rt = crocinfer::rope_table_bf16(CAP);
     rope = dev<uint16_t>(rt.size());
     q.memcpy(rope, rt.data(), rt.size() * 2);
     std::vector<int32_t> ps(P);
@@ -91,41 +91,41 @@ struct World {
     qrope = dev<uint16_t>(static_cast<size_t>(P) * 8 * HD);
     qs.q = dev<uint16_t>(8 * 4 * 128);
     qs.scores = dev<float>(static_cast<size_t>(8) * (CAP / 4));
-    qs.hist = dev<uint32_t>(b70::qsa_hist_words());
+    qs.hist = dev<uint32_t>(crocinfer::qsa_hist_words());
     qs.state = dev<int32_t>(32);
-    qs.counters = dev<uint32_t>(b70::qsa_counter_words());
-    sel = dev<int32_t>(static_cast<size_t>(P) * b70::kQsaTopBlocks), cnt = dev<int32_t>(P);
-    ascr = dev<float>(b70::attn_scratch_floats(8, 32));
-    actr = dev<uint32_t>(b70::attn_counter_words(8));
+    qs.counters = dev<uint32_t>(crocinfer::qsa_counter_words());
+    sel = dev<int32_t>(static_cast<size_t>(P) * crocinfer::kQsaTopBlocks), cnt = dev<int32_t>(P);
+    ascr = dev<float>(crocinfer::attn_scratch_floats(8, 32));
+    actr = dev<uint32_t>(crocinfer::attn_counter_words(8));
     pq = dev<uint16_t>(static_cast<size_t>(P) * 4 * 128);
     pqr = dev<uint16_t>(static_cast<size_t>(P) * 8 * HD);
-    pscores = dev<float>(b70::qsa_prefill_score_floats(CAP));
-    bitmap = dev<uint32_t>(b70::qsa_bitmap_words(P, CAP));
+    pscores = dev<float>(crocinfer::qsa_prefill_score_floats(CAP));
+    bitmap = dev<uint32_t>(crocinfer::qsa_bitmap_words(P, CAP));
     out_ref = dev<uint16_t>(static_cast<size_t>(P) * 8 * HD), out_pf = dev<uint16_t>(static_cast<size_t>(P) * 8 * HD);
     q.wait();
   }
 
-  b70::AttnPrepDesc prep(int m0, int M, uint16_t* qout) const {
-    b70::AttnPrepDesc d;
+  crocinfer::AttnPrepDesc prep(int m0, int M, uint16_t* qout) const {
+    crocinfer::AttnPrepDesc d;
     d.M = M, d.pos = pos + m0;
     const uint16_t* r = proj + static_cast<size_t>(m0) * LD;
     d.qg = r, d.ldqg = LD, d.k = r + OFF_K, d.ldk = LD, d.v = r + OFF_V, d.ldv = LD;
     d.q_norm_w = qn, d.k_norm_w = kn, d.rope = rope, d.q_out = qout, d.k_cache = kc, d.v_cache = vc;
     return d;
   }
-  b70::QsaPrefillDesc qsa_pf(int m0, int M, bool select) const {
-    b70::QsaPrefillDesc d;
+  crocinfer::QsaPrefillDesc qsa_pf(int m0, int M, bool select) const {
+    crocinfer::QsaPrefillDesc d;
     d.M = M, d.pos0 = m0, d.pos = pos + m0, d.qk = proj + static_cast<size_t>(m0) * LD + OFF_QK, d.ldqk = LD;
     d.q_norm_w = iqn, d.k_norm_w = ikn, d.rope = rope, d.keys = qkeys, d.pooled = pooled, d.capacity = CAP;
-    d.q = pq, d.scores = pscores, d.bitmap = bitmap + static_cast<size_t>(m0) * b70::qsa_bitmap_ld(CAP), d.select = select;
+    d.q = pq, d.scores = pscores, d.bitmap = bitmap + static_cast<size_t>(m0) * crocinfer::qsa_bitmap_ld(CAP), d.select = select;
     return d;
   }
   // positions [0, n): caches only, prefill path
   void fill(int n) {
     for (int m0 = 0; m0 < n; m0 += 1024) {
       const int M = std::min(1024, n - m0);
-      b70::qsa_prefill(q, qsa_pf(m0, M, false));
-      b70::attn_prep(q, prep(m0, M, pqr));
+      crocinfer::qsa_prefill(q, qsa_pf(m0, M, false));
+      crocinfer::attn_prep(q, prep(m0, M, pqr));
     }
     q.wait();
   }
@@ -133,34 +133,34 @@ struct World {
   void run_ref(int p0, int M) {
     for (int m0 = p0; m0 < p0 + M; m0 += 8) {
       const int n = std::min(8, p0 + M - m0);
-      b70::QsaDesc qd;
+      crocinfer::QsaDesc qd;
       qd.M = n, qd.pos = pos + m0, qd.qk = proj + static_cast<size_t>(m0) * LD + OFF_QK, qd.ldqk = LD;
       qd.q_norm_w = iqn, qd.k_norm_w = ikn, qd.rope = rope, qd.keys = qkeys, qd.pooled = pooled, qd.capacity = CAP;
-      qd.s = qs, qd.sel_blocks = sel + static_cast<size_t>(m0) * b70::kQsaTopBlocks, qd.sel_ld = b70::kQsaTopBlocks;
+      qd.s = qs, qd.sel_blocks = sel + static_cast<size_t>(m0) * crocinfer::kQsaTopBlocks, qd.sel_ld = crocinfer::kQsaTopBlocks;
       qd.sel_count = cnt + m0;
-      b70::qsa_select(q, qd);
-      b70::attn_prep(q, prep(m0, n, qrope + static_cast<size_t>(m0) * 8 * HD));
-      b70::AttnSelection s{qd.sel_blocks, qd.sel_count, b70::kQsaTopBlocks};
-      b70::AttnDesc ad;
+      crocinfer::qsa_select(q, qd);
+      crocinfer::attn_prep(q, prep(m0, n, qrope + static_cast<size_t>(m0) * 8 * HD));
+      crocinfer::AttnSelection s{qd.sel_blocks, qd.sel_count, crocinfer::kQsaTopBlocks};
+      crocinfer::AttnDesc ad;
       ad.M = n, ad.pos = pos + m0, ad.q = qrope + static_cast<size_t>(m0) * 8 * HD;
       ad.gate = proj + static_cast<size_t>(m0) * LD + 256, ad.ldg = LD, ad.k_cache = kc, ad.v_cache = vc;
       ad.sel = &s, ad.out = out_ref + static_cast<size_t>(m0) * 8 * HD, ad.parts = 32, ad.scratch = ascr;
       ad.counters = actr;
-      b70::attention(q, ad);
+      crocinfer::attention(q, ad);
     }
   }
   void run_pf(int p0, int M) {
     const auto qd = qsa_pf(p0, M, true);
-    if (const char* e = b70::qsa_prefill_check(qd); *e) std::printf("qsa_prefill_check: %s\n", e);
-    b70::qsa_prefill(q, qd);
-    b70::attn_prep(q, prep(p0, M, pqr));
-    b70::AttnPrefillDesc d;
+    if (const char* e = crocinfer::qsa_prefill_check(qd); *e) std::printf("qsa_prefill_check: %s\n", e);
+    crocinfer::qsa_prefill(q, qd);
+    crocinfer::attn_prep(q, prep(p0, M, pqr));
+    crocinfer::AttnPrefillDesc d;
     d.M = M, d.pos0 = p0, d.q = pqr, d.gate = proj + static_cast<size_t>(p0) * LD + 256, d.ldg = LD;
-    d.k_cache = kc, d.v_cache = vc, d.bitmap = bitmap + static_cast<size_t>(p0) * b70::qsa_bitmap_ld(CAP);
-    d.bitmap_ld = b70::qsa_bitmap_ld(CAP);
+    d.k_cache = kc, d.v_cache = vc, d.bitmap = bitmap + static_cast<size_t>(p0) * crocinfer::qsa_bitmap_ld(CAP);
+    d.bitmap_ld = crocinfer::qsa_bitmap_ld(CAP);
     d.out = out_pf + static_cast<size_t>(p0) * 8 * HD;
-    if (const char* e = b70::attention_prefill_check(d); *e) std::printf("attention_prefill_check: %s\n", e);
-    b70::attention_prefill(q, d);
+    if (const char* e = crocinfer::attention_prefill_check(d); *e) std::printf("attention_prefill_check: %s\n", e);
+    crocinfer::attention_prefill(q, d);
   }
 };
 
@@ -189,13 +189,13 @@ bool check(World& w, int p0, int M) {
   long diff_blocks = 0;
   for (int m = 0; m < M; ++m) {
     const int ps = p0 + m, nb = (ps + 1) / 4;
-    if (nb <= b70::kQsaTopBlocks) continue;
+    if (nb <= crocinfer::kQsaTopBlocks) continue;
     ++rows;
-    std::vector<int32_t> s(b70::kQsaTopBlocks);
+    std::vector<int32_t> s(crocinfer::kQsaTopBlocks);
     int32_t c = 0;
-    w.q.memcpy(s.data(), w.sel + static_cast<size_t>(ps) * b70::kQsaTopBlocks, s.size() * 4);
+    w.q.memcpy(s.data(), w.sel + static_cast<size_t>(ps) * crocinfer::kQsaTopBlocks, s.size() * 4);
     w.q.memcpy(&c, w.cnt + ps, 4);
-    std::vector<uint32_t> bm(b70::qsa_bitmap_ld(CAP));
+    std::vector<uint32_t> bm(crocinfer::qsa_bitmap_ld(CAP));
     w.q.memcpy(bm.data(), w.bitmap + static_cast<size_t>(ps) * bm.size(), bm.size() * 4).wait();
     std::set<int> A(s.begin(), s.begin() + c), B;
     for (int bk = 0; bk < nb; ++bk)
@@ -242,7 +242,7 @@ int main() {
     w.fill(p0);
     const double r = ms_of(q, [&] { w.run_ref(p0, 1024); });
     const double f = ms_of(q, [&] { w.run_pf(p0, 1024); });
-    const double fq = ms_of(q, [&] { b70::qsa_prefill(q, w.qsa_pf(p0, 1024, true)); });
+    const double fq = ms_of(q, [&] { crocinfer::qsa_prefill(q, w.qsa_pf(p0, 1024, true)); });
     std::printf("timing pos0 %4d M 1024: 8-row slices %.2f ms, prefill %.2f ms (qsa_prefill %.2f ms)\n", p0, r, f, fq);
   }
   return ok ? 0 : 1;

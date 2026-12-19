@@ -16,18 +16,18 @@
 //                                      kn_col_scale scales; both vs a CPU reference, plus the FP8
 //                                      quantisation error of the output (FP8 vs BF16 result)
 //
-//   B70_SHAPES="KxN,..." restricts the shapes; B70_XCFG="nc,kt,tpw" forces an XMX tile,
-//   B70_SCFG="wgs,rpl" the SIMT path. Timing: every batch streams >= 128 MB of distinct weight
+//   CROCINFER_SHAPES="KxN,..." restricts the shapes; CROCINFER_XCFG="nc,kt,tpw" forces an XMX tile,
+//   CROCINFER_SCFG="wgs,rpl" the SIMT path. Timing: every batch streams >= 128 MB of distinct weight
 //   copies from a 256 MB arena (lm_head: one 508 MB copy), so weights come from DRAM, not L2 (which
 //   holds 16 .. 32 MB: a batch of 4 copies of a 4 MB matrix measured 1.4-1.9 TB/s); x stays
 //   L2-resident as in a real step. eager = device time of one call (event), graph = wall time per
 //   call of a graph of R calls. Card 1 is shared with other jobs: take min / median.
-//   Experiments: B70_FILL=bits|full (incompressible weight bit patterns; same timings), B70_R=n
-//   (calls per batch), B70_ROTN=n (distinct copies), B70_CHECK_LAST=1 (check the last copy).
+//   Experiments: CROCINFER_FILL=bits|full (incompressible weight bit patterns; same timings), CROCINFER_R=n
+//   (calls per batch), CROCINFER_ROTN=n (distinct copies), CROCINFER_CHECK_LAST=1 (check the last copy).
 
-#include "b70/gemv_bf16.h"  // row_gemv: BF16 weights in source orientation [N, K]
-#include "b70/gemv_kn.h"
-#include "b70/gemv_small.h"
+#include "crocinfer/gemv_bf16.h"  // row_gemv: BF16 weights in source orientation [N, K]
+#include "crocinfer/gemv_kn.h"
+#include "crocinfer/gemv_small.h"
 #include "io/fp8.h"
 #include "io/pack_reader.h"
 
@@ -41,8 +41,8 @@
 #include <string>
 #include <vector>
 
-namespace gb = b70::gemv_kn;
-namespace gs = b70::gemv_small;
+namespace gb = crocinfer::gemv_kn;
+namespace gs = crocinfer::gemv_small;
 namespace syclex = sycl::ext::oneapi::experimental;
 
 namespace {
@@ -143,7 +143,7 @@ const std::vector<Shape> kAll = {
 };
 
 std::vector<Shape> shapes_env() {
-  const char* only = std::getenv("B70_SHAPES");
+  const char* only = std::getenv("CROCINFER_SHAPES");
   if (!only) return kAll;
   std::vector<Shape> r;
   const std::string list(only);
@@ -163,11 +163,11 @@ std::vector<Shape> shapes_env() {
 
 gb::Config cfg_env(int M, const Shape& s) {
   gb::Config c = gb::choose(M, s.K, s.N);
-  if (const char* x = std::getenv("B70_XCFG")) {
+  if (const char* x = std::getenv("CROCINFER_XCFG")) {
     c.xmx = true;
     std::sscanf(x, "%d,%d,%d", &c.nc, &c.kt, &c.tpw);
   }
-  if (const char* x = std::getenv("B70_SCFG")) {
+  if (const char* x = std::getenv("CROCINFER_SCFG")) {
     c.xmx = false;
     std::sscanf(x, "%d,%d", &c.wgs, &c.rpl);
   }
@@ -207,7 +207,7 @@ struct Rig {
   // pattern is arbitrary, which only matters to the timing of gemv_small: it does not).
   void fill(uint8_t* dst, size_t n, uint64_t seed) {
     Rng rng(seed);
-    const char* fe = std::getenv("B70_FILL");
+    const char* fe = std::getenv("CROCINFER_FILL");
     const bool raw_bits = fe && std::string(fe) == "bits";
     const bool full_bits = fe && std::string(fe) == "full";
     std::vector<uint16_t> chunk(size_t(8) << 20);
@@ -251,7 +251,7 @@ struct Rig {
     ensure_arena();
     const size_t stride = (bytes + 4095) / 4096 * 4096;
     size_t n = kArena / stride;
-    if (const char* r = std::getenv("B70_ROTN")) n = std::min<size_t>(n, std::atoi(r));  // B70_ROTN=1: one copy (L2 bound)
+    if (const char* r = std::getenv("CROCINFER_ROTN")) n = std::min<size_t>(n, std::atoi(r));  // CROCINFER_ROTN=1: one copy (L2 bound)
     return arena + (static_cast<size_t>(i) % n) * stride;
   }
   int rot(size_t bytes) const {
@@ -292,7 +292,7 @@ int cmd_check(Gpu& g, int M) {
     const float a = 1.7f / std::sqrt(static_cast<float>(s.K));
     for (size_t i = 0; i < wn; ++i) w_h[i] = fbf16(rng.uni(-a, a) * ((i % s.N) % 97 == 5 ? 8.f : 1.f));
     uint8_t* wd = static_cast<uint8_t*>(wn * 2 > Rig::kArena / 2 ? (rig.ensure_big(), rig.big) : (rig.ensure_arena(), rig.arena));
-    if (wd == rig.arena && std::getenv("B70_CHECK_LAST"))  // the last rotating copy instead of the first
+    if (wd == rig.arena && std::getenv("CROCINFER_CHECK_LAST"))  // the last rotating copy instead of the first
       wd = const_cast<uint8_t*>(rig.wcopy(wn * 2, rig.rot(wn * 2) - 1));
     g.q.memcpy(wd, w_h.data(), wn * 2).wait();
     std::vector<uint16_t> x_h(rig.x_h.begin(), rig.x_h.begin() + static_cast<size_t>(M) * s.K);
@@ -429,7 +429,7 @@ int calls_for(size_t bytes, int rot) {
   int R = static_cast<int>(((size_t(128) << 20) + bytes - 1) / bytes);
   R = std::max(4, std::min(R, 256));
   R = std::min(R, std::max(4, static_cast<int>(20e6 / (bytes / 500.0 + 3000.0))));
-  if (const char* e = std::getenv("B70_R")) R = std::atoi(e);  // experiment: calls per batch
+  if (const char* e = std::getenv("CROCINFER_R")) R = std::atoi(e);  // experiment: calls per batch
   return rot == 1 ? std::min(R, 4) : std::min(R, rot);
 }
 
@@ -487,7 +487,7 @@ int cmd_bench(Gpu& g, int M, int reps) {
     tot_kn += s.calls * t.g_med;
     tot_floor += s.calls * floor_ns;
     // row_gemv on the same bytes read as [N, K]
-    b70::RowGemvDesc rd;
+    crocinfer::RowGemvDesc rd;
     rd.M = M;
     rd.K = s.K;
     rd.N = s.N;
@@ -498,12 +498,12 @@ int cmd_bench(Gpu& g, int M, int reps) {
     rd.out = static_cast<uint16_t*>(rig.out);
     rd.ldo = s.N;
     double best = t.g_med;
-    if (*b70::row_gemv_check(rd) == '\0' && b70::row_gemv_part_floats(rd) <= Rig::kScratch &&
-        b70::row_gemv_counter_words(rd) * 4 <= (4u << 20)) {
+    if (*crocinfer::row_gemv_check(rd) == '\0' && crocinfer::row_gemv_part_floats(rd) <= Rig::kScratch &&
+        crocinfer::row_gemv_counter_words(rd) * 4 <= (4u << 20)) {
       const Timing r = time_calls(g, reps, R, [&rig, rd, bytes](int i, std::vector<sycl::event>* evs) {
-        b70::RowGemvDesc d = rd;
+        crocinfer::RowGemvDesc d = rd;
         d.w = reinterpret_cast<const uint16_t*>(rig.wcopy(bytes, i));
-        sycl::event e = b70::row_gemv(rig.g.q, d, rig.scratch, rig.ctr);
+        sycl::event e = crocinfer::row_gemv(rig.g.q, d, rig.scratch, rig.ctr);
         if (evs) evs->push_back(e);
       });
       std::printf(" %.2f | %.1f |", r.g_med / 1e3, 100.0 * floor_ns / r.g_med);
@@ -601,9 +601,9 @@ int cmd_sweep(Gpu& g, int M, int reps) {
 // ---- real pack weights ---------------------------------------------------------------------
 
 int cmd_pack(Gpu& g, const std::string& bf_path, const std::string& f8_path, int M) {
-  using b70::io::DType;
-  using b70::pack::Layout;
-  b70::io::PackFile bf(bf_path), f8(f8_path);
+  using crocinfer::io::DType;
+  using crocinfer::pack::Layout;
+  crocinfer::io::PackFile bf(bf_path), f8(f8_path);
   Rig rig(g);
   std::printf("pack check M=%d: %s vs %s (fp32 out; rel_l2 vs a double CPU reference)\n", M, bf_path.c_str(),
               f8_path.c_str());
@@ -681,7 +681,7 @@ int cmd_pack(Gpu& g, const std::string& bf_path, const std::string& f8_path, int
       const float* sc = reinterpret_cast<const float*>(tsc.data);
       std::vector<double> r8(static_cast<size_t>(M) * N, 0.0);
       float lut[256];
-      for (int b = 0; b < 256; ++b) lut[b] = b70::fp8::e4m3_to_float(static_cast<uint8_t>(b));
+      for (int b = 0; b < 256; ++b) lut[b] = crocinfer::fp8::e4m3_to_float(static_cast<uint8_t>(b));
       for (int k = 0; k < K; ++k) {
         const uint8_t* row = tq->data + static_cast<size_t>(k) * N;
         for (int m = 0; m < M; ++m) {

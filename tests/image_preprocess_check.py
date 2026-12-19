@@ -11,7 +11,7 @@ Stages:
            (downscaled by max_pixels), RGBA / LA / tRNS PNGs, 8- and 16-bit grayscale, palette GIFs, JPEGs
            (4:2:0, 4:4:4, progressive, grayscale, EXIF-rotated), BMPs (24 / 32 bit / palette), PNGs carrying
            every EXIF orientation, a WebP (must be refused), plus a smart_resize sweep;
-  2. cpp   (b70-engine-dev image through scripts/run.sh): test_image_preprocess --dump / --smart-resize;
+  2. cpp   (crocinfer-dev image through scripts/run.sh): test_image_preprocess --dump / --smart-resize;
   3. ref   (python image): AutoImageProcessor from the checkpoint (Qwen2VLImageProcessor, torchvision
            backend) on Image.open + ImageOps.exif_transpose (what vLLM feeds it), compared stage by stage:
            decoded RGB bytes, pixel_values (float32) and their bf16 rounding. For every image the reference
@@ -281,7 +281,7 @@ def docker_py(work: Path, args, model_dir=None):
 
 
 def run_cpp(work: Path, cmd: str):
-    env = dict(os.environ, B70_DOCKER_ARGS=f"-v {work}:/work", CARDS=os.environ.get("CARDS", "1"))
+    env = dict(os.environ, CROCINFER_DOCKER_ARGS=f"-v {work}:/work", CARDS=os.environ.get("CARDS", "1"))
     return subprocess.run([str(REPO / "scripts/run.sh"), cmd], env=env).returncode
 
 

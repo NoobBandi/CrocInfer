@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-run: drive the Qwen4 engine on both cards.
+// crocinfer-run: drive the Qwen4 engine on both cards.
 //
-//   b70-run --packs DIR --oracle DUMPDIR/en     P1 gate checks against the HF oracle:
+//   crocinfer-run --packs DIR --oracle DUMPDIR/en     P1 gate checks against the HF oracle:
 //        1. prefill (chunks of 8) with every layer's output stream compared to the dump
 //        2. teacher-forced decode over the oracle's 128 tokens: does the engine pick the same token?
 //        3. free-running greedy decode: first step where the engine's text leaves the oracle's
-//   b70-run --packs DIR --model MODELDIR --prompt "text" [--max-new N] [--temp T]
+//   crocinfer-run --packs DIR --model MODELDIR --prompt "text" [--max-new N] [--temp T]
 //        chat-formatted generation with timing
-//   b70-run --packs DIR --model MODELDIR --bench-prompts bench/prompts/qwen4 [--max-new 300] [--spec 0,7]
+//   crocinfer-run --packs DIR --model MODELDIR --bench-prompts bench/prompts/qwen4 [--max-new 300] [--spec 0,7]
 //        the prompt files timed like --spec-bench, one result line per prompt and drafts value
 //        (0: plain decoding, else the most drafts per cycle); with --prefill-bench SIZES that runs too
 // NemoChonk Nano (a --model with params.json + tekken.json and no config.json, or Nano packs without
@@ -30,7 +30,7 @@
 #include "tokenizer/tokenizer.h"
 #include "tools/run_nano.h"
 
-using namespace b70;
+using namespace crocinfer;
 using D = model::Qwen4Dims;
 
 namespace {
@@ -117,8 +117,8 @@ void hf_route(const float* logits, int32_t* ids, float* w) {
 }
 
 int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
-  if (std::getenv("B70_HF_ROUTE")) {
-    std::printf("(router ties broken like the HF CPU reference: B70_HF_ROUTE)\n");
+  if (std::getenv("CROCINFER_HF_ROUTE")) {
+    std::printf("(router ties broken like the HF CPU reference: CROCINFER_HF_ROUTE)\n");
     eng.set_route_override([](int, int M, const float* lg, int32_t* ids, float* w) {
       for (int m = 0; m < M; ++m) hf_route(lg + m * 256, ids + m * 8, w + m * 8);
       return true;
@@ -166,7 +166,7 @@ int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
                                        got.size());
   });
   std::vector<oracle::Array> rid(D::kLayers), rw(D::kLayers);
-  const bool force_route = std::getenv("B70_ORACLE_ROUTE") != nullptr;
+  const bool force_route = std::getenv("CROCINFER_ORACLE_ROUTE") != nullptr;
   if (force_route) {
     for (int l = 0; l < D::kLayers; ++l) {
       char nm[96];
@@ -175,7 +175,7 @@ int run_oracle(model::Qwen4& eng, const std::string& dir, bool use_prefill) {
       std::snprintf(nm, sizeof nm, "/prefill/L%02d.router.topk_weights.npy", l);
       rw[l] = oracle::load_npy(dir + nm);
     }
-    std::printf("(prefill uses the oracle's router choices: B70_ORACLE_ROUTE)\n");
+    std::printf("(prefill uses the oracle's router choices: CROCINFER_ORACLE_ROUTE)\n");
     eng.set_route_override([&](int l, int M, const float*, int32_t* ids, float* w) {
       for (int i = 0; i < M * 8; ++i) {
         ids[i] = static_cast<int32_t>(rid[l].as<int64_t>()[static_cast<size_t>(row0) * 8 + i]);
@@ -492,9 +492,9 @@ int run_prefill_bench(model::Qwen4& eng, const std::string& model_dir, const std
     const auto t = tk.encode(text, false);
     ids.insert(ids.end(), t.begin(), t.end());
   }
-  // split thresholds to compare (B70_PF_BENCH_SPLITS, 0: unpaired)
+  // split thresholds to compare (CROCINFER_PF_BENCH_SPLITS, 0: unpaired)
   std::vector<int> splits;
-  const std::string sl = std::getenv("B70_PF_BENCH_SPLITS") ? std::getenv("B70_PF_BENCH_SPLITS") : "0,128,160,256";
+  const std::string sl = std::getenv("CROCINFER_PF_BENCH_SPLITS") ? std::getenv("CROCINFER_PF_BENCH_SPLITS") : "0,128,160,256";
   for (size_t a = 0; a < sl.size();) {
     size_t b = sl.find(',', a);
     if (b == std::string::npos) b = sl.size();
@@ -876,7 +876,7 @@ int run_image_check(model::Qwen4& eng, const std::string& dir, const std::string
 int main(int argc, char** argv) {
   const std::string packs = arg(argc, argv, "--packs");
   if (packs.empty()) {
-    std::fprintf(stderr, "usage: b70-run --packs DIR (--oracle DUMPDIR/<prompt> | --model DIR --prompt TEXT)\n"
+    std::fprintf(stderr, "usage: crocinfer-run --packs DIR (--oracle DUMPDIR/<prompt> | --model DIR --prompt TEXT)\n"
                          "       (Qwen4-35B-A3B, or NemoChonk Nano when --model / --packs hold it: see src/tools/run_nano.cpp)\n");
     return 2;
   }

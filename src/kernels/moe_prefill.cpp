@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Grouped block-FP8 MoE for prefill, see include/b70/moe_prefill.h.
-#include "b70/moe_prefill.h"
+// Grouped block-FP8 MoE for prefill, see include/crocinfer/moe_prefill.h.
+#include "crocinfer/moe_prefill.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <stdexcept>
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -361,4 +361,4 @@ sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecode
   }));
 }
 
-}  // namespace b70
+}  // namespace crocinfer

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Grouped MXFP4 latent MoE experts for prefill, see include/b70/moe_mxfp4.h.
+// Grouped MXFP4 latent MoE experts for prefill, see include/crocinfer/moe_mxfp4.h.
 //
 // Per pass (at most `chunk` tokens, R = tokens * topk rows):
 //   plan         : per expert, its rows and the 48-row tiles they fill; written on the device (fixed
@@ -23,7 +23,7 @@
 // decode's bf16(relu(bf16(c * tanh(a0 / c)))^2) for every a0, built by a SIMT kernel with decode's
 // expression, so h is bit identical to decode's for the same a0.
 
-#include "b70/moe_mxfp4.h"
+#include "crocinfer/moe_mxfp4.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -32,7 +32,7 @@
 
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -484,4 +484,4 @@ sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeM
   return last;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

@@ -7,7 +7,7 @@ Please report vulnerabilities privately through GitHub: open the repository
 choose **Report a vulnerability** (GitHub private vulnerability reporting). Do not open a public issue
 or pull request for a vulnerability before it is fixed.
 
-A useful report contains the affected commit, the command line of `b70-serve` (or the tool), the
+A useful report contains the affected commit, the command line of `crocinfer-serve` (or the tool), the
 request or input that triggers the problem, and what happens (crash, hang, memory corruption, wrong
 output). A reproducer that needs no GPU is ideal when the bug is in request handling.
 
@@ -20,7 +20,7 @@ Only the `main` branch is supported. There are no release branches; fixes land o
 
 ## Threat model
 
-`b70-serve` is a single-user inference server meant for a local machine.
+`crocinfer-serve` is a single-user inference server meant for a local machine.
 
 - It has **no authentication and no TLS**, and serves **one sequence at a time** (further requests
   queue). It binds `127.0.0.1` by default. It must sit behind a local reverse proxy (for example
@@ -33,8 +33,8 @@ Only the `main` branch is supported. There are no release branches; fixes land o
   memory or GPU use from a single request, and ways for request text to inject control tokens are all
   in scope.
 - **Weight packs and model checkpoints are trusted input.** They are produced by the operator with
-  `b70-pack` from a checkpoint the operator chose. Loading a malicious or corrupted pack or checkpoint
-  (`b70-pack`, `b70-serve --packs`, `--model`) is out of scope, as are the files read from the model
+  `crocinfer-pack` from a checkpoint the operator chose. Loading a malicious or corrupted pack or checkpoint
+  (`crocinfer-pack`, `crocinfer-serve --packs`, `--model`) is out of scope, as are the files read from the model
   directory (configuration, tokenizer files).
 - The command line, environment and build image are under the operator's control and out of scope.
 - Model output (what the model says, tool calls it proposes) is not a security boundary of the

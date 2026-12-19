@@ -30,7 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kLmCand = 64;
 constexpr int kLmRecordWords = 4 + 2 * kLmCand;  // max, sumexp, count, flags, values[C], ids[C]
@@ -78,4 +78,4 @@ sycl::event lm_candidates(sycl::queue& q, const LmCandArgs& a, const LmSamplePar
 sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32_t* rec_b, const LmSampleParams& p,
                       int32_t* token, uint32_t* flags);
 
-}  // namespace b70
+}  // namespace crocinfer

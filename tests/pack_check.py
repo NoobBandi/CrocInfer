@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Independent check of b70-pack output: the split / layout rules re-implemented in numpy and compared
+"""Independent check of crocinfer-pack output: the split / layout rules re-implemented in numpy and compared
 byte for byte with the pack files (plus every CRC-32C and the header / directory checksums).
 
     tests/pack_check.py --synthetic
         builds a tiny random Qwen4Exp-shaped checkpoint (2 shards, FP8 experts with block scales, PLE,
-        MTP, a vision tensor that must be skipped), packs it with build/b70-pack and checks EVERY tensor.
+        MTP, a vision tensor that must be skipped), packs it with build/crocinfer-pack and checks EVERY tensor.
     tests/pack_check.py --synthetic --dense-fp8
-        the same with b70-pack --dense-fp8 (and a min-numel threshold that keeps some projections BF16):
+        the same with crocinfer-pack --dense-fp8 (and a min-numel threshold that keeps some projections BF16):
         FP8 weights and per-column scales are re-derived with torch's float8_e4m3fn cast.
     tests/pack_check.py --real MODEL_DIR --pack-dir DIR [--layers 0,1,3,39]
         spot-checks real pack files: all tensors of the listed layers, embed / lm_head / mixer / MTP, and
         rows of the host n-gram table around every shard boundary.
 
 numpy and torch (synthetic model creation only) come from the qwen4-vllm-xpu:dev image; the driver runs
-the steps in docker (Python in that image, b70-pack through scripts/run.sh).
+the steps in docker (Python in that image, crocinfer-pack through scripts/run.sh).
 """
 import argparse
 import json
@@ -273,7 +273,7 @@ def check_pack(st, cfg, pack: Pack, names, crc=True):
         got = pack.array(n)
         ok = (lay == e["layout"] and split == e["split"] and list(arr.shape) == e["shape"]
               and np.array_equal(np.ascontiguousarray(arr).view(np.uint8).ravel(), np.asarray(got).view(np.uint8).ravel()))
-        if crc:  # pure-Python CRC: small packs only (b70-pack --verify checks real ones)
+        if crc:  # pure-Python CRC: small packs only (crocinfer-pack --verify checks real ones)
             ok = ok and pack.check_crc(n)
         if not ok:
             bad += 1
@@ -485,8 +485,8 @@ def main():
         docker_py(["--inner", "make"], [])
         fp8 = " --dense-fp8 --dense-fp8-min-numel 40000" if a.dense_fp8 else ""
         subprocess.run([str(REPO / "scripts/run.sh"),
-                        f"build/b70-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4{fp8} && "
-                        f"build/b70-pack --verify {WORK_REL}/out/*.b70pack"], check=True)
+                        f"build/crocinfer-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4{fp8} && "
+                        f"build/crocinfer-pack --verify {WORK_REL}/out/*.b70pack"], check=True)
         docker_py(["--inner", "check-synthetic"], [])
         return 0
     if a.real:

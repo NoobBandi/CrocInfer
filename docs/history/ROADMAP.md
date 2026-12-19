@@ -23,7 +23,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 
 | # | Problem (measured) | Engine component |
 |---|---|---|
-| 1 | Small dense GEMMs latency-bound: 445 calls/token, 11.8 us avg in oneDNN | gemv_small (FP8, done: 1.69x on the 40-layer chain) and gemv_kn (BF16, done: 85-102% of the read floor on the big shapes) for every M<=8 projection; `b70-pack --dense-fp8` (docs/PACK.md) |
+| 1 | Small dense GEMMs latency-bound: 445 calls/token, 11.8 us avg in oneDNN | gemv_small (FP8, done: 1.69x on the 40-layer chain) and gemv_kn (BF16, done: 85-102% of the read floor on the big shapes) for every M<=8 projection; `crocinfer-pack --dense-fp8` (docs/PACK.md) |
 | 2 | oneCCL all-reduce 40 us eager, broadcast hangs, rank skew 2.2-2.5 ms/token | one process, one context, both cards; host-USM LL all-reduce (probe: 7 us @ 2 KiB) |
 | 3 | MoE grouped GEMM 82 us/layer (ideal ~20); verify batches gather the same experts repeatedly | moe_decode (done: 33.8 us) + expert-deduplicated verify kernel |
 | 4 | XPU flash attention ignores block stride / skips non-contiguous out; SDPA NaN at <=32 keys | own paged decode attention + QSA sparse attention |
@@ -52,7 +52,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   **PASSED: 115.7 tok/s** (dense-FP8 pack, every projection read KN by gemv_small / gemv_kn,
   one recorded graph per rank and step; NLL en/zh/code 1.9095 / 1.2825 / 0.8847). Graphs alone gave
   ~1% (92.9 -> 93.7 on BF16): the step is kernel-bound, not launch-bound. Graph-mode ablation
-  (`B70_SKIP=<sections> b70-run --decode-bench N`), ms per token of 8.65: MoE experts 1.89, HC 1.79,
+  (`CROCINFER_SKIP=<sections> crocinfer-run --decode-bench N`), ms per token of 8.65: MoE experts 1.89, HC 1.79,
   input projections 1.31, GDN core 1.26 (42 us per layer against a ~4 us state-traffic floor),
   all-reduce 1.09 (13.6 us each), MoE glue 1.08 (27 us, BF16 router + dequantised shared expert),
   proj_out 0.49, lm_head 0.46 (at the read floor), attention + QSA 0.38, PLE 0.15, combine 0.11.
@@ -63,9 +63,9 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   MoE glue on KN Linear (BF16 router + shared_expert_gate padded to 272 columns, FP8
   shared gate|up and down, moe_route, the gate product in moe_decode's sum via add_scale) and every
   combine fused with the next HC norm (hc_combine_norm; NLL bit-identical): **130.3 tok/s, gate G2
-  PASSED**. Measurement lesson: ablating a section that feeds the router (B70_SKIP=moe_glue) freezes
+  PASSED**. Measurement lesson: ablating a section that feeds the router (CROCINFER_SKIP=moe_glue) freezes
   the expert choice, the experts then stay in L2 and the saving is overstated (it "cost" 1.08 ms,
-  replacing it saved nothing measurable). Trust `B70_FLUSH=1 b70-run --bench-sections 1` (L2
+  replacing it saved nothing measurable). Trust `CROCINFER_FLUSH=1 crocinfer-run --bench-sections 1` (L2
   flushed before every call, sums to the measured step). Cold costs per token now: MoE experts
   1.78 ms (44.5 us x 40, read floor 21), HC 1.70 (21 us x 81, floor 7.2), all-reduce ~1.0,
   in-projections 1.09, MoE glue 0.60, lm_head 0.44, proj_out 0.39, GDN 0.32.
@@ -99,7 +99,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
 - P4 speculation. MTP with device-side adaptive draft count. Gate G3: beat the vLLM XPU path's MTP 2 at 123/114/172
   (en/zh/code) by >= 15%.
   Gate passed: 166.0 / 151.5 / 237.9 tok/s (+35 / +33 / +38 %; plain decode 130.2) on the
-  three benchmark prompts (en / zh / code), 300 greedy tokens, `b70-run --spec-bench 300`.
+  three benchmark prompts (en / zh / code), 300 greedy tokens, `crocinfer-run --spec-bench 300`.
   - MTP layer: fc_embedding(norm(embed(t))) + fc_hidden(norm(stream)) per branch, one attention
     decoder layer with its own caches, its final mixer, the shared lm_head. First-draft acceptance
     teacher-forced (`--mtp-check`): en 0.52, zh 0.43, code 0.93 (vLLM logged 0.51-0.63 mixed).
@@ -122,7 +122,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
     ~20 runs (rank 1 waiting at site 2 on its peer, not reproduced).
 - P5 serving. OpenAI-compatible server (stream, chat template, reasoning and tool parsers), prefill path with
   int8/int4 DPAS. Gate G4: an OpenAI-compatible server that can stand in for the vLLM one.
-  Server (`b70-serve`, src/server): HTTP/1.1 on POSIX sockets, one sequence at a time; chat
+  Server (`crocinfer-serve`, src/server): HTTP/1.1 on POSIX sockets, one sequence at a time; chat
   and text completions, SSE streaming, reasoning split at </think>, Qwen4 XML tool calls (port of the
   checkpoint's qwen4_detector.py, 60/60 cases identical whole and streamed), stop strings, client
   disconnects end the generation. The chat template gained tools, assistant tool calls and tool results
@@ -138,7 +138,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   the request's temperature / top-k / top-p and otherwise draws p without d (exact for a point-mass
   draft); the acceptance kernel is unchanged since a row equals its draft only on acceptance.
   test_lm_sample checks the frequencies (draft kept at rate p(d), tokens distributed as p, flat and
-  peaked rows). `b70-run --spec-bench 300 --spec-temp 1`: en/zh/code 157.9 / 145.4 / 239.6 tok/s
+  peaked rows). `crocinfer-run --spec-bench 300 --spec-temp 1`: en/zh/code 157.9 / 145.4 / 239.6 tok/s
   (plain sampling 128); through the server with default sampling, 1000 tokens: 155.0 / 170.1 / 224.7.
   Prefix reuse (same day): the server runs each prompt but its last token, snapshots the recurrent state
   (save_prefix: GDN and conv states of the 30 GDN layers, the PLE window and context, ~31 MB per card),
@@ -162,7 +162,7 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   11.4 D2H and 14.4 H2D). Left in prefill: the MoE at ~1.29 ms per 1024 rows against ~0.69 ms of
   weight reads (its fp32 slot outputs cost a 64 MB round trip), the FP8 GEMMs' pre-pass of x, the
   HC up projection and mix as two passes.
-  256K context (`b70-serve --capacity 262144`): 23.6 GB per card. Passphrase retrieval
+  256K context (`crocinfer-serve --capacity 262144`): 23.6 GB per card. Passphrase retrieval
   from llama.cpp source code (greedy, reasoning effort low) passes at 32K (depth 0.5), 140K (0.25, 0.75)
   and 256K tokens (0.1, 0.5, 0.9). Prefill 5103 / 3870 / 3285 tok/s at 32K / 140K / 256K (78 s for
   256K tokens); decode after a 256K prompt 184 tok/s (1000 tokens, MTP). Prompts over the capacity get
@@ -172,8 +172,8 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   the 27-block vision tower on each card (src/model/qwen4_vision; 18 / 82 / 603 ms for 1024 / 4096 /
   16384 patches, merged output at the bf16 floor against HF, 2e-2 rel_rms), M-RoPE rotary rows per
   slot and image features over the prefill embeddings. Against the HF text model on an image prompt
-  (`b70-run --image-check`): 2 of 32 teacher-forced steps differ, both at near ties; the free-running
-  sentences agree. Through b70-serve: a 280-token image runs in 58 ms encode + 0.10 s prefill; prefix
+  (`crocinfer-run --image-check`): 2 of 32 teacher-forced steps differ, both at near ties; the free-running
+  sentences agree. Through crocinfer-serve: a 280-token image runs in 58 ms encode + 0.10 s prefill; prefix
   reuse keys on image hashes (a later turn reuses the image, another image does not). Text speed
   unchanged (spec-bench 165.9 / 151.3 / 240.1). Open: WebP, http(s) image URLs, video.
 

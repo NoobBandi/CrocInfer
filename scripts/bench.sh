@@ -9,13 +9,13 @@ usage() {
 usage: scripts/bench.sh --model CKPT --packs PACKS [--tokens N] [--drafts "0 1 2 3"]
                         [--prefill "1024 8192 32768"] [--capacity N] [--log FILE]
 
-Runs the three benchmark prompts (en, zh, code) through build/b70-run inside the build image on
+Runs the three benchmark prompts (en, zh, code) through build/crocinfer-run inside the build image on
 both cards (scripts/run.sh with CARDS=0,1; the checkpoint and the packs are mounted read-only),
 then prefill() of synthetic prompts, and prints one table.
 
   --model CKPT     checkpoint directory: NemoChonk-Nano-95B-A7B (params.json + tekken.json) or
                    Qwen4-35B-A3B-FP8 (config.json); the model type comes from it
-  --packs PACKS    directory with the model's b70-pack output
+  --packs PACKS    directory with the model's crocinfer-pack output
   --tokens N       greedy tokens per prompt, EOS ignored (default: Nano 256, Qwen4 300)
   --drafts LIST    MTP drafts per cycle to compare, 0 = plain decoding (default: Nano "0 1 2 3",
                    Qwen4 "0 1 2 3 7"; for Qwen4 the value is the most drafts per cycle, the count
@@ -24,8 +24,8 @@ then prefill() of synthetic prompts, and prints one table.
   --capacity N     context of the run (default: 1024 above the largest prefill size, at least 16384)
   --log FILE       keep the full output there (default: a temporary file, printed at the end)
 
-Environment: B70_IMAGE (the build image, as for scripts/run.sh), B70_DOCKER_ARGS (extra docker
-options), CARDS (default 0,1). Build first: scripts/run.sh "cmake --build build --target b70-run".
+Environment: CROCINFER_IMAGE (the build image, as for scripts/run.sh), CROCINFER_DOCKER_ARGS (extra docker
+options), CARDS (default 0,1). Build first: scripts/run.sh "cmake --build build --target crocinfer-run".
 EOF
 }
 
@@ -50,7 +50,7 @@ model="$(cd "$model" && pwd)"
 packs="$(cd "$packs" && pwd)"
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-[[ -x "$repo/build/b70-run" ]] || { echo "build/b70-run is missing: build it first (see --help)" >&2; exit 2; }
+[[ -x "$repo/build/crocinfer-run" ]] || { echo "build/crocinfer-run is missing: build it first (see --help)" >&2; exit 2; }
 
 if [[ -f "$model/config.json" ]]; then
   arch=qwen4 name="Qwen4-35B-A3B"
@@ -71,19 +71,19 @@ if [[ -z "$capacity" ]]; then
   (( capacity < 16384 )) && capacity=16384
 fi
 
-cmd="build/b70-run --packs /packs --model /model --capacity $capacity --bench-prompts bench/prompts/$arch"
+cmd="build/crocinfer-run --packs /packs --model /model --capacity $capacity --bench-prompts bench/prompts/$arch"
 cmd+=" --max-new $tokens --spec $(csv "$drafts")"
 if [[ $arch == nano ]]; then
   cmd+=" --system 'You are a helpful assistant.' --reasoning-effort low --greedy --ignore-eos"
 else
-  cmd="B70_PF_BENCH_SPLITS=160 $cmd"  # the default prefill pairing only
+  cmd="CROCINFER_PF_BENCH_SPLITS=160 $cmd"  # the default prefill pairing only
 fi
 [[ -n "${prefill// /}" ]] && cmd+=" --prefill-bench $(csv "$prefill")"
 
-if [[ -z "$log" ]]; then log="$(mktemp -t b70-bench.XXXXXX.log)"; fi
+if [[ -z "$log" ]]; then log="$(mktemp -t crocinfer-bench.XXXXXX.log)"; fi
 echo "$name: $cmd"
 echo "(running on cards ${CARDS:-0,1}; full output in $log)"
-if ! CARDS="${CARDS:-0,1}" B70_DOCKER_ARGS="-v $model:/model:ro -v $packs:/packs:ro ${B70_DOCKER_ARGS:-}" \
+if ! CARDS="${CARDS:-0,1}" CROCINFER_DOCKER_ARGS="-v $model:/model:ro -v $packs:/packs:ro ${CROCINFER_DOCKER_ARGS:-}" \
     "$repo/scripts/run.sh" "$cmd" >"$log" 2>&1; then
   tail -n 20 "$log" >&2
   echo "the run failed; full output in $log" >&2

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70-run's NemoChonk-Nano-95B-A7B (Mistral 5 Nano) mode (run_nano.cpp).
+// crocinfer-run's NemoChonk-Nano-95B-A7B (Mistral 5 Nano) mode (run_nano.cpp).
 #pragma once
 
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace b70::tools {
+namespace crocinfer::tools {
 
 // True when the model is NemoChonk Nano: model_dir holds params.json and tekken.json but no
-// config.json (as b70-serve decides), or, without a model directory, pack_dir holds the Nano packs.
+// config.json (as crocinfer-serve decides), or, without a model directory, pack_dir holds the Nano packs.
 bool is_nano(const std::string& pack_dir, const std::string& model_dir);
 
-// b70-run for Nano (prompt, prompt benchmark, decode and prefill benchmarks); returns the exit code.
+// crocinfer-run for Nano (prompt, prompt benchmark, decode and prefill benchmarks); returns the exit code.
 int run_nano(int argc, char** argv);
 
 // Helpers shared with run.cpp.
@@ -42,4 +42,4 @@ void print_result(const BenchResult& r);
 // as (name, user text).
 std::vector<std::pair<std::string, std::string>> bench_prompts(const std::string& dir);
 
-}  // namespace b70::tools
+}  // namespace crocinfer::tools

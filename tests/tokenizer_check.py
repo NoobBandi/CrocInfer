@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Token-for-token check of the C++ tokenizer (build/b70-tokenize) against the model's Python tokenizer.
+"""Token-for-token check of the C++ tokenizer (build/crocinfer-tokenize) against the model's Python tokenizer.
 
 Driver (host):
     tests/tokenizer_check.py --model-dir /path/to/Qwen4-35B-A3B-FP8 [--extra FILE ...] [--no-sweep]
 
 It writes a corpus to build/tokcheck/, runs the Python tokenizer (Qwen4Tokenizer via AutoTokenizer with
 trust_remote_code, in the qwen4-vllm-xpu:dev image, as the calling uid with HOME=/tmp) and the C++ binary
-(in the b70-engine-dev image through scripts/run.sh), and compares:
+(in the crocinfer-dev image through scripts/run.sh), and compares:
   - encode: every corpus line with allow_special true and false (English, Traditional / Simplified Chinese,
     Japanese, Korean, other scripts, code from this repo, emoji, mixed whitespace, special tokens, long runs,
     random strings) plus a sweep over every assigned Unicode code point in several contexts;
@@ -19,7 +19,7 @@ trust_remote_code, in the qwen4-vllm-xpu:dev image, as the calling uid with HOME
     (ChatCompletionRequest, the mistral request fix-ups, MistralRenderer's kwargs, mistral_common) and are
     compared with src/tokenizer/chat_mistral.cpp: system prompts, merging, history reasoning, every
     reasoning_effort, response_format schemas, tools, calls and results, continuation, images of several
-    sizes (PNGs made in the oracle; b70-tokenize gets their sizes), rejected requests and random
+    sizes (PNGs made in the oracle; crocinfer-tokenize gets their sizes), rejected requests and random
     conversations. A case that is rejected counts as identical only when both sides reject it.
 Build first: scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx && cmake --build build"
 """
@@ -345,7 +345,7 @@ def chat_cases():
 # ---- Mistral (tekken v15) chat: vLLM's mistral tokenizer mode on OpenAI requests --------------------
 
 def _img(w, h):
-    """Image part with a marker URL; the oracle swaps in a real PNG of that size, b70-tokenize gets the size."""
+    """Image part with a marker URL; the oracle swaps in a real PNG of that size, crocinfer-tokenize gets the size."""
     return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,B70IMG_{w}x{h}"}}
 
 
@@ -769,9 +769,9 @@ def read_jsonl(path: Path):
 
 
 def run_cpp(model_dir: Path, mode: str, inp: str, out: Path):
-    env = dict(os.environ, B70_DOCKER_ARGS=f"-v {model_dir}:/model:ro")
+    env = dict(os.environ, CROCINFER_DOCKER_ARGS=f"-v {model_dir}:/model:ro")
     with open(out, "w", encoding="utf-8") as o:
-        subprocess.run([str(REPO / "scripts/run.sh"), f"build/b70-tokenize /model {mode} {inp}"], check=True, stdout=o, env=env)
+        subprocess.run([str(REPO / "scripts/run.sh"), f"build/crocinfer-tokenize /model {mode} {inp}"], check=True, stdout=o, env=env)
 
 
 def compare_encode(items, exp, got, label):

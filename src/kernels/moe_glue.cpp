@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// MoE glue: router + shared expert around moe_decode, see include/b70/moe_glue.h.
-#include "b70/moe_glue.h"
+// MoE glue: router + shared expert around moe_decode, see include/crocinfer/moe_glue.h.
+#include "crocinfer/moe_glue.h"
 
-#include "b70/gemv_nk.h"
+#include "crocinfer/gemv_nk.h"
 #include "kcommon.h"
 
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -17,13 +17,13 @@ constexpr int kRouteE = 256;     // experts the route kernel handles (16 per lan
 int ldy_of(const MoeGlueShape& s) { return (s.E + 2 * s.Is + 1 + 15) / 16 * 16; }
 
 struct RouteParams {
-  const B70_GLOBAL float* y;  // [M][ldy] bf16-rounded GEMV outputs: logits | gate | up | gate logit
-  B70_GLOBAL float* topk_w;
-  B70_GLOBAL int32_t* topk_ids;
-  B70_GLOBAL uint16_t* act;   // [M][Is] bf16
-  B70_GLOBAL float* sgate;    // [M]
-  B70_GLOBAL float* logits_out;
-  B70_GLOBAL float* sgate_out;
+  const CROCINFER_GLOBAL float* y;  // [M][ldy] bf16-rounded GEMV outputs: logits | gate | up | gate logit
+  CROCINFER_GLOBAL float* topk_w;
+  CROCINFER_GLOBAL int32_t* topk_ids;
+  CROCINFER_GLOBAL uint16_t* act;   // [M][Is] bf16
+  CROCINFER_GLOBAL float* sgate;    // [M]
+  CROCINFER_GLOBAL float* logits_out;
+  CROCINFER_GLOBAL float* sgate_out;
   int ldy, E, topk, Is;
   int off_g, off_u, off_sg;  // columns of the shared gate, up and gate logit in a y row
 };
@@ -47,7 +47,7 @@ struct RouteKernel {
 
   // Work-groups M .. 2M - 1: the shared expert activation and gate of token m (they run beside the
   // routing groups).
-  void shared_act(int l, int m, const B70_GLOBAL float* y) const {
+  void shared_act(int l, int m, const CROCINFER_GLOBAL float* y) const {
     const float gl = y[p.off_sg];
     // Shared expert activation (independent of the routing): 16 consecutive values per lane and
     // chunk of 256, all loads issued before use.
@@ -55,9 +55,9 @@ struct RouteKernel {
       const int i0 = c + l * 16;
       sycl::float4 gv[4], uv[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) gv[i] = B70_CG4(y + p.off_g + i0 + i * 4);
+      for (int i = 0; i < 4; ++i) gv[i] = CROCINFER_CG4(y + p.off_g + i0 + i * 4);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) uv[i] = B70_CG4(y + p.off_u + i0 + i * 4);
+      for (int i = 0; i < 4; ++i) uv[i] = CROCINFER_CG4(y + p.off_u + i0 + i * 4);
       uint32_t packed[8];
 #pragma unroll
       for (int i = 0; i < 16; i += 2) {
@@ -69,7 +69,7 @@ struct RouteKernel {
         }
         packed[i / 2] = static_cast<uint32_t>(float_to_bf16(a2[0])) | (static_cast<uint32_t>(float_to_bf16(a2[1])) << 16);
       }
-      B70_GLOBAL sycl::uint4* dst = reinterpret_cast<B70_GLOBAL sycl::uint4*>(p.act + static_cast<size_t>(m) * p.Is + i0);
+      CROCINFER_GLOBAL sycl::uint4* dst = reinterpret_cast<CROCINFER_GLOBAL sycl::uint4*>(p.act + static_cast<size_t>(m) * p.Is + i0);
       dst[0] = sycl::uint4(packed[0], packed[1], packed[2], packed[3]);
       dst[1] = sycl::uint4(packed[4], packed[5], packed[6], packed[7]);
     }
@@ -85,7 +85,7 @@ struct RouteKernel {
     const int g0 = static_cast<int>(it.get_group(0));
     const int M = static_cast<int>(it.get_group_range(0)) / 2;
     const int m = g0 % M;
-    const B70_GLOBAL float* y = p.y + static_cast<size_t>(m) * p.ldy;
+    const CROCINFER_GLOBAL float* y = p.y + static_cast<size_t>(m) * p.ldy;
     if (g0 >= M) {
       shared_act(l, m, y);
       return;
@@ -93,11 +93,11 @@ struct RouteKernel {
     // This lane's 16 logits.
     sycl::float4 lv[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) lv[i] = B70_CG4(y + l * 16 + i * 4);
+    for (int i = 0; i < 4; ++i) lv[i] = CROCINFER_CG4(y + l * 16 + i * 4);
 
     if (p.logits_out) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) B70_G4(p.logits_out + static_cast<size_t>(m) * p.E + l * 16 + i * 4) = lv[i];
+      for (int i = 0; i < 4; ++i) CROCINFER_G4(p.logits_out + static_cast<size_t>(m) * p.E + l * 16 + i * 4) = lv[i];
     }
 
     uint32_t key[16];
@@ -206,4 +206,4 @@ sycl::event moe_route(sycl::queue& q, const MoeGlueShape& s, const MoeRouteArgs&
   });
 }
 
-}  // namespace b70
+}  // namespace crocinfer

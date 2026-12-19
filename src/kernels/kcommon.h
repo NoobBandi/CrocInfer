@@ -13,22 +13,22 @@
 // followed by a wait (measured: a 16-byte load costs ~1 us in a latency chain). Accesses through
 // G / L pointers compile to plain 16-byte LSC messages.
 #ifdef __SYCL_DEVICE_ONLY__
-#define B70_GLOBAL __attribute__((opencl_global))
-#define B70_LOCAL __attribute__((opencl_local))
+#define CROCINFER_GLOBAL __attribute__((opencl_global))
+#define CROCINFER_LOCAL __attribute__((opencl_local))
 #else
-#define B70_GLOBAL
-#define B70_LOCAL
+#define CROCINFER_GLOBAL
+#define CROCINFER_LOCAL
 #endif
 
-namespace b70::kc {
+namespace crocinfer::kc {
 
 template <typename T>
-inline B70_GLOBAL T* G(T* p) {
-  return (B70_GLOBAL T*)p;
+inline CROCINFER_GLOBAL T* G(T* p) {
+  return (CROCINFER_GLOBAL T*)p;
 }
 template <typename T>
-inline const B70_GLOBAL T* G(const T* p) {
-  return (const B70_GLOBAL T*)p;
+inline const CROCINFER_GLOBAL T* G(const T* p) {
+  return (const CROCINFER_GLOBAL T*)p;
 }
 // 16-byte global load / store and typed global load / store.
 template <typename T>
@@ -67,14 +67,14 @@ inline void unpack8(const sycl::uint4& v, float* f) {
 }
 inline sycl::uint4 ld16(const void* p) { return ldg(reinterpret_cast<const sycl::uint4*>(p)); }
 #ifdef __SYCL_DEVICE_ONLY__
-inline sycl::uint4 ld16(const B70_GLOBAL void* p) { return *reinterpret_cast<const B70_GLOBAL sycl::uint4*>(p); }
+inline sycl::uint4 ld16(const CROCINFER_GLOBAL void* p) { return *reinterpret_cast<const CROCINFER_GLOBAL sycl::uint4*>(p); }
 #endif
 // float4 / uint4 views of qualified pointers (keep the address space)
-#define B70_G4(p) (*reinterpret_cast<B70_GLOBAL sycl::float4*>(p))
-#define B70_CG4(p) (*reinterpret_cast<const B70_GLOBAL sycl::float4*>(p))
-#define B70_GU4(p) (*reinterpret_cast<B70_GLOBAL sycl::uint4*>(p))
-#define B70_L4(p) (*reinterpret_cast<B70_LOCAL sycl::float4*>(p))
-#define B70_CL4(p) (*reinterpret_cast<const B70_LOCAL sycl::float4*>(p))
+#define CROCINFER_G4(p) (*reinterpret_cast<CROCINFER_GLOBAL sycl::float4*>(p))
+#define CROCINFER_CG4(p) (*reinterpret_cast<const CROCINFER_GLOBAL sycl::float4*>(p))
+#define CROCINFER_GU4(p) (*reinterpret_cast<CROCINFER_GLOBAL sycl::uint4*>(p))
+#define CROCINFER_L4(p) (*reinterpret_cast<CROCINFER_LOCAL sycl::float4*>(p))
+#define CROCINFER_CL4(p) (*reinterpret_cast<const CROCINFER_LOCAL sycl::float4*>(p))
 
 inline float sigmoidf(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 // Hardware exp2 / reciprocal (a few ulp in fp32): the results here are rounded to bf16 or feed fp32
@@ -128,4 +128,4 @@ inline float key2f(uint32_t k) {
   return sycl::bit_cast<float>((k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k);
 }
 
-}  // namespace b70::kc
+}  // namespace crocinfer::kc

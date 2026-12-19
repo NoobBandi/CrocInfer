@@ -35,7 +35,7 @@
 #include <string>
 #include <vector>
 
-namespace b70::gemv_small {
+namespace crocinfer::gemv_small {
 
 // Defer (XMX path): no reduction in this kernel; y stays as ks fp32 slices [ks][M][N] in scratch and
 // the consumer sums them while loading its x (Desc::xp), behind its own weight loads.
@@ -66,7 +66,7 @@ struct Desc {
   int xp_parts = 0;
   size_t xp_stride = 0;
   bool xp_round = true;
-  uint64_t* debug_ts = nullptr;  // instrumentation (env B70_GS_DBG=16): [num_wgs][8] phase clocks
+  uint64_t* debug_ts = nullptr;  // instrumentation (env CROCINFER_GS_DBG=16): [num_wgs][8] phase clocks
 };
 
 struct Config {
@@ -119,4 +119,4 @@ bool load_cfg_ok(size_t bytes, const LoadCfg& c);
 sycl::event load_only(sycl::queue& q, const uint8_t* p, size_t bytes, const float* s, size_t sbytes, const LoadCfg& c,
                       uint32_t* sink);
 
-}  // namespace b70::gemv_small
+}  // namespace crocinfer::gemv_small

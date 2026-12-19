@@ -40,7 +40,7 @@
 #include "io/json.h"
 #include "tokenizer/tokenizer.h"
 
-namespace b70::serve {
+namespace crocinfer::serve {
 
 // One entry of a streamed delta's tool_calls (fields as vLLM's DeltaToolCall sets them).
 struct MistralToolDelta {
@@ -117,4 +117,4 @@ class MistralOutput {
 // npos when Python would raise.
 size_t py_json_raw_decode_len(const std::string& s);
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

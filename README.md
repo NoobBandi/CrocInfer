@@ -16,8 +16,8 @@ The numbers are greedy decoding on short chat prompts. For comparison, the vLLM 
 Qwen4-35B-A3B at 123 / 114 / 172 tok/s with MTP 2 on the same machine. For NemoChonk Nano, vLLM on
 XPU would need four B70s (estimated, not measured here).
 
-> The code still uses its working name in places: the binaries are `b70-serve`, `b70-pack`, `b70-run`,
-> the C++ namespace is `b70::`, and the build image is `b70-engine-dev`.
+> The code still uses its working name in places: the binaries are `crocinfer-serve`, `crocinfer-pack`, `crocinfer-run`,
+> the C++ namespace is `crocinfer::`, and the build image is `crocinfer-dev`.
 
 ## What it does
 
@@ -36,7 +36,7 @@ XPU would need four B70s (estimated, not measured here).
   Nano it is checked to be bit-identical to plain decoding.
 - **Fast prefill.** Prompts run in chunks on DPAS: GEMMs, expert-grouped MoE, chunked recurrences,
   sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano about 2.8K tok/s on a 36K prompt.
-- **An OpenAI-compatible server** (`b70-serve`). It has reasoning and tool-call parsing that matches
+- **An OpenAI-compatible server** (`crocinfer-serve`). It has reasoning and tool-call parsing that matches
   vLLM's parsers, prefix reuse across conversation turns, streaming, and image input for Qwen4.
 
 ## Scope and limits
@@ -76,12 +76,12 @@ scripts/serve.sh --model "$CKPT" --packs "$PACKS" --port 8000   # OpenAI API on 
 
 Everything builds and runs inside one pinned image: Intel oneAPI DPC++ 2026.1 with compute-runtime
 26.35 and IGC 2.41.5. Battlemage AOT needs that runtime and compiler; the oneAPI base image ships
-older ones. `docker/build-image.sh` tags it `b70-engine-dev:2026.1-26.35` (and a dated tag), which
-the scripts use by default; `B70_IMAGE` selects another tag.
+older ones. `docker/build-image.sh` tags it `crocinfer-dev:2026.1-26.35` (and a dated tag), which
+the scripts use by default; `CROCINFER_IMAGE` selects another tag.
 
 `scripts/run.sh "<command>"` runs a command in the image with the repository mounted at `/src`.
 - `CARDS` selects the cards as Level Zero indices: default `1`, use `0,1` for the models.
-- `B70_DOCKER_ARGS` adds docker options, such as read-only mounts of the checkpoint and the packs.
+- `CROCINFER_DOCKER_ARGS` adds docker options, such as read-only mounts of the checkpoint and the packs.
 
 The binaries find their shared library next to themselves, so the build directory can be used from
 anywhere; `scripts/run.sh "cmake --install build --prefix /src/dist"` makes a relocatable copy
@@ -89,7 +89,7 @@ anywhere; `scripts/run.sh "cmake --install build --prefix /src/dist"` makes a re
 
 ## Convert a checkpoint into packs
 
-`b70-pack` converts a checkpoint once into three files: one per card, holding that card's half of
+`crocinfer-pack` converts a checkpoint once into three files: one per card, holding that card's half of
 every split tensor in the layout its kernel reads, and one host file. Loading then needs no
 conversion. It finds the model type from the directory. It needs no GPU.
 
@@ -105,7 +105,7 @@ scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8     # Qwen4
 
 - For Qwen4, `--dense-fp8` stores the BF16 dense projections as FP8 with per-column scales.
   Without it they stay BF16 and decode is slower.
-- `b70-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
+- `crocinfer-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
 - [docs/PACK.md](docs/PACK.md) describes the format and the split rules.
 
 ## Serve
@@ -113,13 +113,13 @@ scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8     # Qwen4
 ```sh
 scripts/serve.sh --model "$CKPT" --packs "$PACKS" --port 8000 --capacity 131072      # foreground
 scripts/serve.sh --model "$CKPT" --packs "$PACKS" --detach --name crocinfer          # returns once /health answers
-scripts/serve.sh --model "$CKPT" --packs "$PACKS" -- --spec 0 --served-model-name m  # b70-serve options after --
+scripts/serve.sh --model "$CKPT" --packs "$PACKS" -- --spec 0 --served-model-name m  # crocinfer-serve options after --
 ```
 
 `--capacity` is the context length in tokens: a multiple of 64, at most 263168 for Nano (256K plus
 room for drafts) and 262144 for Qwen4. At 256K, Nano uses about 30.3 GB of each card.
 
-`b70-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
+`crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
 authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
 
 - **Endpoints:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
@@ -147,16 +147,16 @@ authentication, so put it behind a local proxy (llama-swap, nginx) rather than o
 
 ## Run and benchmark without the server
 
-`b70-run` takes the model type from `--model`, like the server.
+`crocinfer-run` takes the model type from `--model`, like the server.
 
 ```sh
-export CARDS=0,1 B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs:ro"
+export CARDS=0,1 CROCINFER_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs:ro"
 
 # a chat prompt (Nano: --reasoning-effort low|high|max, --greedy, --spec D drafts)
-scripts/run.sh "build/b70-run --packs /packs --model /model --prompt 'Hello' --max-new 128"
-scripts/run.sh "build/b70-run --packs /packs --decode-bench 200"                 # plain decode speed
-scripts/run.sh "build/b70-run --packs /packs --model /model --prefill-bench 1024,8192,32768"
-scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"   # Qwen4: perplexity
+scripts/run.sh "build/crocinfer-run --packs /packs --model /model --prompt 'Hello' --max-new 128"
+scripts/run.sh "build/crocinfer-run --packs /packs --decode-bench 200"                 # plain decode speed
+scripts/run.sh "build/crocinfer-run --packs /packs --model /model --prefill-bench 1024,8192,32768"
+scripts/run.sh "build/crocinfer-run --packs /packs --model /model --ppl a.txt,b.txt"   # Qwen4: perplexity
 
 # the README's speed table: three chat prompts x draft counts, plus prefill
 scripts/bench.sh --model "$CKPT" --packs "$PACKS"
@@ -166,13 +166,13 @@ The benchmark prompts and their exact settings are in [bench/prompts](bench/prom
 Run benchmarks on an idle host: speculation cycles are driven from the CPU, and a busy host costs
 a few percent.
 
-`b70-nano-check` compares Nano with reference activations made by `ref/nano` (layer by layer, MTP,
+`crocinfer-nano-check` compares Nano with reference activations made by `ref/nano` (layer by layer, MTP,
 teacher-forced decoding).
 
 ## Accuracy
 
 Both forward passes are checked layer by layer against reference activations of the Hugging Face /
-mistral_common models: `ref/oracle`, `ref/nano`, `b70-run --oracle` and `b70-nano-check --full`.
+mistral_common models: `ref/oracle`, `ref/nano`, `crocinfer-run --oracle` and `crocinfer-nano-check --full`.
 
 - **Qwen4:** the whole-model NLL on the three benchmark prompts is 1.929 / 1.267 / 0.873; vLLM gives
   1.926-1.934 / 1.261-1.266 / 0.877-0.881.
@@ -194,30 +194,30 @@ scripts/check_repo.sh            # SPDX headers, no weights / dumps / local path
 ```
 
 - The tests are registered with CTest under the labels `cpu`, `gpu`, `gpu2`, `slow` and `needs-ref`
-  (tests that need local reference data, named by `B70_*` variables listed in `cmake/tests.cmake`;
+  (tests that need local reference data, named by `CROCINFER_*` variables listed in `cmake/tests.cmake`;
   they are skipped without it). `ctest -L` takes a regular expression: use `-L '^gpu$'`.
 - Each kernel test compares with a CPU reference, and most also time the kernel.
-- `-DB70_CPU_ONLY=ON` builds only what needs no SYCL compiler (tokenizers, parsers, pack I/O, image
+- `-DCROCINFER_CPU_ONLY=ON` builds only what needs no SYCL compiler (tokenizers, parsers, pack I/O, image
   preprocessing) with any C++20 compiler; GitHub Actions runs that build and its tests.
 - The Python checkers in `tests/` compare the chat rendering and the parsers with the models' own
   Python code; they need the checkpoint and a transformers / vLLM environment (see each docstring).
 - `scripts/profile.sh` records a per-kernel device timeline of a real two-card decode with
   [unitrace](https://github.com/intel/pti-gpu). It must run on the legacy Level Zero adapter
   (`SYCL_UR_USE_LEVEL_ZERO_V2=0`).
-- `b70-run --bench-sections M` times each Qwen4 section alone inside a graph.
+- `crocinfer-run --bench-sections M` times each Qwen4 section alone inside a graph.
 
 ## Layout
 
 ```
-include/b70/     kernel interfaces (raw device pointers, shapes, a sycl::queue; no allocation inside)
+include/crocinfer/     kernel interfaces (raw device pointers, shapes, a sycl::queue; no allocation inside)
 src/kernels/     SYCL / ESIMD kernels
 src/model/       qwen4.cpp, nano.cpp: forward passes on two cards, graphs, speculation
 src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce, copy-engine exchange
 src/io/          safetensors and pack readers, pack format
 src/tokenizer/   tiktoken BPE and tekken tokenizers, Qwen4 and Mistral chat rendering
-src/server/      b70-serve: HTTP, streamed text, reasoning and tool-call parsers
+src/server/      crocinfer-serve: HTTP, streamed text, reasoning and tool-call parsers
 src/vision/      image decode and preprocessing for the Qwen4 vision tower
-src/tools/       b70-pack, b70-run (both models), b70-nano-check, b70-tokenize
+src/tools/       crocinfer-pack, crocinfer-run (both models), crocinfer-nano-check, crocinfer-tokenize
 scripts/         run.sh, pack.sh, serve.sh, bench.sh, test.sh, check_repo.sh, profile.sh
 bench/prompts/   the benchmark prompts and their reference results
 cmake/           test registration, CPU-only build

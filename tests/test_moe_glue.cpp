@@ -7,9 +7,9 @@
 //                                default build/oracle): both TP ranks, summed, vs the HF MoE block
 //   test_moe_glue time [iters]   decode timing of gemv_bf16 shapes, moe_glue and glue + moe_decode
 
-#include "b70/gemv_nk.h"
-#include "b70/moe_decode.h"
-#include "b70/moe_glue.h"
+#include "crocinfer/gemv_nk.h"
+#include "crocinfer/moe_decode.h"
+#include "crocinfer/moe_glue.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -33,7 +33,7 @@ std::vector<uint16_t> rand_bf16(std::mt19937& g, size_t n, float sd) {
 }
 
 // ------------------------------------------------------------------------------------------------
-bool check_gemv(sycl::queue& q, std::mt19937& g, int M, int K, int N, b70::GemvBf16Config c, bool round,
+bool check_gemv(sycl::queue& q, std::mt19937& g, int M, int K, int N, crocinfer::GemvBf16Config c, bool round,
                 bool scale, bool ybf) {
   auto x = rand_bf16(g, static_cast<size_t>(M) * K, 1.f);
   auto w = rand_bf16(g, static_cast<size_t>(N) * K, 0.05f);
@@ -43,12 +43,12 @@ bool check_gemv(sycl::queue& q, std::mt19937& g, int M, int K, int N, b70::GemvB
   auto* dw = tu::upload(q, w);
   auto* ds = tu::upload(q, sc);
   void* dy = sycl::malloc_device(static_cast<size_t>(M) * N * 4, q);
-  b70::GemvBf16 d{};
+  crocinfer::GemvBf16 d{};
   d.M = M, d.K = K, d.N = N, d.x = dx, d.ldx = K, d.w = dw, d.y = dy, d.ldy = N, d.y_bf16 = ybf;
   d.round_bf16 = round, d.row_scale = scale ? ds : nullptr;
-  bool ok = b70::gemv_bf16_supported(d, c);
+  bool ok = crocinfer::gemv_bf16_supported(d, c);
   if (ok) {
-    b70::gemv_bf16(q, d, c).wait();
+    crocinfer::gemv_bf16(q, d, c).wait();
     std::vector<float> y(static_cast<size_t>(M) * N);
     if (ybf) {
       auto yb = tu::download(q, static_cast<uint16_t*>(dy), y.size());
@@ -120,7 +120,7 @@ void torch_cpu_topk(const float* logits, int E, int topk, int* ids) {
 }
 
 bool check_glue(sycl::queue& q, std::mt19937& g, int M) {
-  b70::MoeGlueShape s{};
+  crocinfer::MoeGlueShape s{};
   s.M = M;
   const int Ncat = s.E + 2 * s.Is + 1;
   auto x = rand_bf16(g, static_cast<size_t>(M) * s.K, 1.f);
@@ -136,9 +136,9 @@ bool check_glue(sycl::queue& q, std::mt19937& g, int M) {
   auto* dsh = sycl::malloc_device<float>(static_cast<size_t>(M) * s.H, q);
   auto* dlg = sycl::malloc_device<float>(static_cast<size_t>(M) * s.E, q);
   auto* dsg = sycl::malloc_device<float>(M, q);
-  void* ws = sycl::malloc_device(b70::moe_glue_workspace_bytes(s), q);
-  b70::MoeGlueArgs a{dx, s.K, dwc, dwd, dtw, dti, dsh, ws, dlg, dsg};
-  b70::moe_glue(q, s, a).wait();
+  void* ws = sycl::malloc_device(crocinfer::moe_glue_workspace_bytes(s), q);
+  crocinfer::MoeGlueArgs a{dx, s.K, dwc, dwd, dtw, dti, dsh, ws, dlg, dsg};
+  crocinfer::moe_glue(q, s, a).wait();
   auto tw = tu::download(q, dtw, M * s.topk);
   auto ti = tu::download(q, dti, M * s.topk);
   auto sh = tu::download(q, dsh, static_cast<size_t>(M) * s.H);
@@ -240,9 +240,9 @@ int oracle(sycl::queue& q, const std::string& dir) {
     auto e_ro = tu::read_file<uint16_t>(d0 + "exp_routed.bin", static_cast<size_t>(T) * H);
     auto e_out = tu::read_file<uint16_t>(d0 + "exp_out.bin", static_cast<size_t>(T) * H);
 
-    b70::MoeGlueShape gs{};
+    crocinfer::MoeGlueShape gs{};
     gs.M = T;
-    b70::MoeDecodeShape ms{T, K, N2, H, E, topk};
+    crocinfer::MoeDecodeShape ms{T, K, N2, H, E, topk};
     auto* dx = tu::upload(q, x);
     auto* dtw = sycl::malloc_device<float>(T * topk, q);
     auto* dti = sycl::malloc_device<int32_t>(T * topk, q);
@@ -250,8 +250,8 @@ int oracle(sycl::queue& q, const std::string& dir) {
     auto* dlg = sycl::malloc_device<float>(static_cast<size_t>(T) * E, q);
     auto* dsg = sycl::malloc_device<float>(T, q);
     auto* dout = sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * H, q);
-    void* gws = sycl::malloc_device(b70::moe_glue_workspace_bytes(gs), q);
-    auto* mws = static_cast<float*>(sycl::malloc_device(b70::moe_decode_workspace_bytes(ms), q));
+    void* gws = sycl::malloc_device(crocinfer::moe_glue_workspace_bytes(gs), q);
+    auto* mws = static_cast<float*>(sycl::malloc_device(crocinfer::moe_decode_workspace_bytes(ms), q));
 
     std::vector<float> ref_w(e_w.size());
     for (size_t i = 0; i < e_w.size(); ++i) ref_w[i] = bf(e_w[i]);
@@ -259,8 +259,8 @@ int oracle(sycl::queue& q, const std::string& dir) {
     std::vector<float> lg[2], tw[2], sg[2];
     std::vector<int32_t> ti[2];
     for (int r = 0; r < 2; ++r) {
-      b70::MoeGlueArgs ga{dx, K, rw[r].wcat, rw[r].wdown, dtw, dti, dsh, gws, dlg, dsg};
-      b70::moe_glue(q, gs, ga);
+      crocinfer::MoeGlueArgs ga{dx, K, rw[r].wcat, rw[r].wdown, dtw, dti, dsh, gws, dlg, dsg};
+      crocinfer::moe_glue(q, gs, ga);
       lg[r] = tu::download(q, dlg, static_cast<size_t>(T) * E);
       tw[r] = tu::download(q, dtw, T * topk);
       ti[r] = tu::download(q, dti, T * topk);
@@ -268,11 +268,11 @@ int oracle(sycl::queue& q, const std::string& dir) {
       // The expert math is checked with the reference's routing (tie order, see torch_cpu_topk).
       q.memcpy(dti, e_ids.data(), e_ids.size() * 4);
       q.memcpy(dtw, ref_w.data(), ref_w.size() * 4).wait();
-      b70::MoeDecodeArgs ma{dout, dx, nullptr, rw[r].w13, rw[r].s13, rw[r].w2, rw[r].s2, dtw, dti, mws};
-      b70::moe_decode(q, ms, ma).wait();  // routed only
+      crocinfer::MoeDecodeArgs ma{dout, dx, nullptr, rw[r].w13, rw[r].s13, rw[r].w2, rw[r].s2, dtw, dti, mws};
+      crocinfer::moe_decode(q, ms, ma).wait();  // routed only
       auto ro = tu::download(q, dout, sum_out.size());
       ma.add = dsh;
-      b70::moe_decode(q, ms, ma).wait();  // routed + gated shared
+      crocinfer::moe_decode(q, ms, ma).wait();  // routed + gated shared
       auto o = tu::download(q, dout, sum_out.size());
       auto sh = tu::download(q, dsh, sum_out.size());
       for (size_t i = 0; i < sum_out.size(); ++i) {
@@ -353,7 +353,7 @@ int oracle(sycl::queue& q, const std::string& dir) {
 int timing(sycl::queue& q, int iters) {
   std::mt19937 g(7);
   constexpr int L = 30;  // layer copies so weights come from VRAM, not L2
-  b70::MoeGlueShape s{};
+  crocinfer::MoeGlueShape s{};
   const int Ncat = s.E + 2 * s.Is + 1, N2 = 512;
   const size_t wc = static_cast<size_t>(Ncat) * s.K, wd = static_cast<size_t>(s.H) * s.Is;
   auto hw = rand_bf16(g, wc + wd, 0.03f);
@@ -381,9 +381,9 @@ int timing(sycl::queue& q, int iters) {
   auto* dsh = sycl::malloc_device<float>(8 * s.H, q);
   auto* dout = sycl::malloc_device<uint16_t>(8 * s.H, q);
   s.M = 8;
-  b70::MoeDecodeShape ms8{8, s.K, N2, s.H, s.E, s.topk};
-  void* gws = sycl::malloc_device(b70::moe_glue_workspace_bytes(s), q);
-  auto* mws = static_cast<float*>(sycl::malloc_device(b70::moe_decode_workspace_bytes(ms8), q));
+  crocinfer::MoeDecodeShape ms8{8, s.K, N2, s.H, s.E, s.topk};
+  void* gws = sycl::malloc_device(crocinfer::moe_glue_workspace_bytes(s), q);
+  auto* mws = static_cast<float*>(sycl::malloc_device(crocinfer::moe_decode_workspace_bytes(ms8), q));
   // lm_head-sized and router-sized plain GEMVs
   const size_t nlm = static_cast<size_t>(124160) * 2048;
   auto* dlm = sycl::malloc_device<uint16_t>(nlm, q);
@@ -396,19 +396,19 @@ int timing(sycl::queue& q, int iters) {
   std::printf("  M   lm_head   glue: gemv1  route  gemv2  sum   | moe_decode+add   block\n");
   for (int M = 1; M <= 8; ++M) {
     s.M = M;
-    b70::MoeDecodeShape ms{M, s.K, N2, s.H, s.E, s.topk};
+    crocinfer::MoeDecodeShape ms{M, s.K, N2, s.H, s.E, s.topk};
     std::vector<double> t_lm, t1, t2, t3, tg, tm;
     for (int it = 0; it < iters; ++it) {
-      b70::GemvBf16 d{};
+      crocinfer::GemvBf16 d{};
       d.M = M, d.K = 2048, d.N = 124160, d.x = dx, d.ldx = 2048, d.w = dlm, d.y = dly, d.ldy = 124160;
-      t_lm.push_back(tu::event_us(b70::gemv_bf16(q, d)));
+      t_lm.push_back(tu::event_us(crocinfer::gemv_bf16(q, d)));
       for (int l = 0; l < L; ++l) {
         sycl::event ev[3], mev[3];
-        b70::MoeGlueArgs a{dx + static_cast<size_t>(l) * 8 * s.K, s.K, dwc + wc * l, dwd + wd * l, dtw, dti, dsh, gws};
-        b70::moe_glue(q, s, a, ev);
-        b70::MoeDecodeArgs ma{dout, a.x, nullptr, w13, s13, w2, s2, dtw, dti, mws};
+        crocinfer::MoeGlueArgs a{dx + static_cast<size_t>(l) * 8 * s.K, s.K, dwc + wc * l, dwd + wd * l, dtw, dti, dsh, gws};
+        crocinfer::moe_glue(q, s, a, ev);
+        crocinfer::MoeDecodeArgs ma{dout, a.x, nullptr, w13, s13, w2, s2, dtw, dti, mws};
         ma.add = dsh;
-        b70::moe_decode(q, ms, ma, mev).wait();
+        crocinfer::moe_decode(q, ms, ma, mev).wait();
         t1.push_back(tu::event_us(ev[0]));
         t2.push_back(tu::event_us(ev[1]));
         t3.push_back(tu::event_us(ev[2]));
@@ -443,8 +443,8 @@ int pool(sycl::queue& q, int iters) {
   auto* dtw = sycl::malloc_device<float>(64, q);
   auto* dti = sycl::malloc_device<int32_t>(64, q);
   auto* dout = sycl::malloc_device<uint16_t>(8 * H, q);
-  b70::MoeDecodeShape ms8{8, K, N2, H, E, topk};
-  auto* mws = static_cast<float*>(sycl::malloc_device(b70::moe_decode_dedup_workspace_bytes(ms8), q));
+  crocinfer::MoeDecodeShape ms8{8, K, N2, H, E, topk};
+  auto* mws = static_cast<float*>(sycl::malloc_device(crocinfer::moe_decode_dedup_workspace_bytes(ms8), q));
   auto* dout2 = sycl::malloc_device<uint16_t>(8 * H, q);
   std::vector<float> tw(64);
   for (auto& w : tw) w = rbf(0.05f + 0.2f * static_cast<float>(g() % 1000) / 1000.f);
@@ -476,14 +476,14 @@ int pool(sycl::queue& q, int iters) {
           }
         }
         q.memcpy(dti, ids.data(), ids.size() * 4).wait();
-        b70::MoeDecodeShape ms{M, K, N2, H, E, topk};
-        b70::MoeDecodeArgs ma{dout, dx, nullptr, w13, s13, w2, s2, dtw, dti, mws};
+        crocinfer::MoeDecodeShape ms{M, K, N2, H, E, topk};
+        crocinfer::MoeDecodeArgs ma{dout, dx, nullptr, w13, s13, w2, s2, dtw, dti, mws};
         sycl::event ev[3];
-        b70::moe_decode(q, ms, ma, ev).wait();
+        crocinfer::moe_decode(q, ms, ma, ev).wait();
         t.push_back(tu::event_us(ev[0]) + tu::event_us(ev[1]) + tu::event_us(ev[2]));
         ma.out = dout2;
         sycl::event ed[4];
-        b70::moe_decode_dedup(q, ms, ma, ed).wait();
+        crocinfer::moe_decode_dedup(q, ms, ma, ed).wait();
         td.push_back(tu::event_us(ed[0]) + tu::event_us(ed[1]) + tu::event_us(ed[2]) + tu::event_us(ed[3]));
         for (int i = 0; i < 4; ++i) tp[i].push_back(tu::event_us(ed[i]));
         for (int i = 0; i < 3; ++i) to[i].push_back(tu::event_us(ev[i]));
@@ -495,7 +495,7 @@ int pool(sycl::queue& q, int iters) {
       std::printf("  M %d  D %2d  rows %2d: %6.1f us  dedup %6.1f us  (diffs %zu)  floor at 600 GB/s: rows %6.1f, distinct %6.1f\n",
                   M, D, M * topk, tu::median(t), tu::median(td), diff, M * topk * mb_per_expert / 0.6,
                   D * mb_per_expert / 0.6);
-      if (getenv("B70_PARTS"))
+      if (getenv("CROCINFER_PARTS"))
         std::printf("      parts: decode %.1f / %.1f / %.1f   dedup plan %.1f gate_up %.1f down %.1f sum %.1f\n",
                     tu::median(to[0]), tu::median(to[1]), tu::median(to[2]), tu::median(tp[0]), tu::median(tp[1]),
                     tu::median(tp[2]), tu::median(tp[3]));
@@ -509,7 +509,7 @@ int pool(sycl::queue& q, int iters) {
 int sweep(sycl::queue& q, int iters) {
   std::mt19937 g(9);
   struct Shape { int N, K; } shapes[] = {{769, 2048}, {2048, 256}, {124160, 2048}};
-  const b70::GemvBf16Config cfgs[] = {{1, 8}, {1, 4}, {2, 2}, {1, 1}, {2, 1}, {4, 1}};
+  const crocinfer::GemvBf16Config cfgs[] = {{1, 8}, {1, 4}, {2, 2}, {1, 1}, {2, 1}, {4, 1}};
   auto xs = rand_bf16(g, 8 * 2048, 1.f);
   auto* dx = tu::upload(q, xs);
   auto* dy = sycl::malloc_device<float>(8 * 124160, q);
@@ -522,9 +522,9 @@ int sweep(sycl::queue& q, int iters) {
     for (int M : {1, 4, 8}) {
       std::printf("N %6d K %4d M %d:", sh.N, sh.K, M);
       for (auto c : cfgs) {
-        b70::GemvBf16 d{};
+        crocinfer::GemvBf16 d{};
         d.M = M, d.K = sh.K, d.N = sh.N, d.x = dx, d.ldx = 2048, d.y = dy, d.ldy = sh.N;
-        if (!b70::gemv_bf16_supported(d, c)) {
+        if (!crocinfer::gemv_bf16_supported(d, c)) {
           std::printf("  rs%d/ksw%d    -  ", c.rs, c.ksw);
           continue;
         }
@@ -532,11 +532,11 @@ int sweep(sycl::queue& q, int iters) {
         for (int it = 0; it < iters; ++it)
           for (int l = 0; l < L; ++l) {
             d.w = dw + n * l;
-            t.push_back(tu::event_us(b70::gemv_bf16(q, d, c)));
+            t.push_back(tu::event_us(crocinfer::gemv_bf16(q, d, c)));
           }
         std::printf("  rs%d/ksw%d %6.1f", c.rs, c.ksw, tu::median(t));
       }
-      std::printf("   (choose: rs%d/ksw%d)\n", b70::gemv_bf16_choose({M, sh.K, sh.N}).rs, b70::gemv_bf16_choose({M, sh.K, sh.N}).ksw);
+      std::printf("   (choose: rs%d/ksw%d)\n", crocinfer::gemv_bf16_choose({M, sh.K, sh.N}).rs, crocinfer::gemv_bf16_choose({M, sh.K, sh.N}).ksw);
     }
     sycl::free(dw, q);
   }

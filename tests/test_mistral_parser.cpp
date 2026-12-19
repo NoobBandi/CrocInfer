@@ -17,7 +17,7 @@
 #include "server/mistral_parser.h"
 #include "tokenizer/tokenizer.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 namespace {
 

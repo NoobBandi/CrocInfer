@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// hello_esimd: smallest possible toolchain probe for the b70-engine build image.
+// hello_esimd: smallest possible toolchain probe for the CrocInfer build image.
 //
 // Runs one ordinary SYCL kernel and one ESIMD kernel on the selected GPU and
 // checks both results on the host. Exit code 0 means the compiler, the AOT

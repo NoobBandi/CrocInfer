@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prefill GEMM on DPAS, see include/b70/gemm.h.
-#include "b70/gemm.h"
+// Prefill GEMM on DPAS, see include/crocinfer/gemm.h.
+#include "crocinfer/gemm.h"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <stdexcept>
 
-namespace b70::gemm {
+namespace crocinfer::gemm {
 namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -389,4 +389,4 @@ sycl::event run(sycl::queue& q, const Desc& d) {
   return ks > 1 ? reduce_split(q, p) : ev;
 }
 
-}  // namespace b70::gemm
+}  // namespace crocinfer::gemm

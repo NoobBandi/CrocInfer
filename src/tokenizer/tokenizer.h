@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace b70::tok {
+namespace crocinfer::tok {
 
 class Tokenizer {
  public:
@@ -85,4 +85,4 @@ class StreamDecoder {
   std::string pending_;
 };
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

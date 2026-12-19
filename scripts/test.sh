@@ -14,17 +14,17 @@ Builds the tree if needed, then runs the labelled CTest sets and prints a summar
   gpu2   two-card tests (CARDS=0,1; both cards must be idle)
   all    cpu, then gpu, then gpu2 (the default)
 
-Everything runs inside the pinned build image through scripts/run.sh (B70_IMAGE selects the tag),
-using the build directory B70_BUILD_DIR (default build, relative to the repository).
+Everything runs inside the pinned build image through scripts/run.sh (CROCINFER_IMAGE selects the tag),
+using the build directory CROCINFER_BUILD_DIR (default build, relative to the repository).
 
-  --host        cpu only: build with the host compiler (-DB70_CPU_ONLY=ON, in build-cpu/) and run
+  --host        cpu only: build with the host compiler (-DCROCINFER_CPU_ONLY=ON, in build-cpu/) and run
                 there, without Docker or a GPU (as CI does). Chosen automatically for cpu when the
                 machine has no /dev/dri render node.
   -- ARGS       passed to ctest, e.g. -- -R gemv, -- -LE slow, -- -j4, -- -V
 
 Tests labelled needs-ref compare with local reference data (checkpoints, oracle dumps, packs). They
 are skipped unless the variables listed in cmake/tests.cmake are set, for example
-  B70_QWEN4_MODEL=/models/Qwen4-35B-A3B-FP8 B70_QWEN4_ORACLE=/scratch/oracle scripts/test.sh gpu
+  CROCINFER_QWEN4_MODEL=/models/Qwen4-35B-A3B-FP8 CROCINFER_QWEN4_ORACLE=/scratch/oracle scripts/test.sh gpu
 Each set variable's path is mounted read-only into the container at the same path.
 
 "All passed" means every test that ran exited 0: each kernel matched its CPU reference (or the
@@ -49,7 +49,7 @@ done
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
-BUILD="${B70_BUILD_DIR:-build}"
+BUILD="${CROCINFER_BUILD_DIR:-build}"
 
 if [[ $host -eq 1 && $mode != cpu ]]; then
   echo "scripts/test.sh: --host runs only the cpu set" >&2
@@ -74,7 +74,7 @@ if [[ $host -eq 1 ]]; then
   if [[ ! -f build-cpu/CMakeCache.txt ]]; then
     gen=()
     if command -v ninja >/dev/null; then gen=(-G Ninja); fi
-    cmake -S . -B build-cpu "${gen[@]}" -DB70_CPU_ONLY=ON
+    cmake -S . -B build-cpu "${gen[@]}" -DCROCINFER_CPU_ONLY=ON
   fi
   cmake --build build-cpu -j "$(nproc)"
   rc=0
@@ -82,15 +82,15 @@ if [[ $host -eq 1 ]]; then
   record "cpu (host build)" $rc
 else
   # Reference data for the needs-ref tests: pass each set variable through, its path mounted read-only.
-  for v in B70_QWEN4_MODEL B70_QWEN4_DUMPS B70_QWEN4_ORACLE B70_QWEN4_VISION_DUMPS B70_QWEN4_PACKS \
-           B70_QWEN4_BF16_PACKS B70_NANO_MODEL B70_NANO_DUMPS B70_NANO_FP8_DUMPS B70_NANO_KNORM; do
+  for v in CROCINFER_QWEN4_MODEL CROCINFER_QWEN4_DUMPS CROCINFER_QWEN4_ORACLE CROCINFER_QWEN4_VISION_DUMPS CROCINFER_QWEN4_PACKS \
+           CROCINFER_QWEN4_BF16_PACKS CROCINFER_NANO_MODEL CROCINFER_NANO_DUMPS CROCINFER_NANO_FP8_DUMPS CROCINFER_NANO_KNORM; do
     p="${!v:-}"
     [[ -n "$p" ]] || continue
     if [[ ! -e "$p" ]]; then echo "warning: $v=$p does not exist; its tests will be skipped" >&2; continue; fi
     p="$(realpath "$p")"
-    B70_DOCKER_ARGS="${B70_DOCKER_ARGS:-} -v $p:$p:ro -e $v=$p"
+    CROCINFER_DOCKER_ARGS="${CROCINFER_DOCKER_ARGS:-} -v $p:$p:ro -e $v=$p"
   done
-  export B70_DOCKER_ARGS="${B70_DOCKER_ARGS:-}"
+  export CROCINFER_DOCKER_ARGS="${CROCINFER_DOCKER_ARGS:-}"
 
   configure="cmake -S . -B $BUILD -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx"
   scripts/run.sh "{ [ -f $BUILD/build.ninja ] || $configure; } && cmake --build $BUILD"

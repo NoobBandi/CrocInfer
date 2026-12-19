@@ -26,7 +26,7 @@
 
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 constexpr int kNanoD = 3072;
 constexpr int kNanoStreams = 3;
@@ -90,4 +90,4 @@ sycl::event nano_add_f32(sycl::queue& q, size_t n, const float* a, const float* 
 // 2^ceil(log2(amax / 448)), RNE), the layout of gemv_mx8.
 sycl::event nano_nk_bf16_to_mx8(sycl::queue& q, const uint16_t* in, int N, int K, uint8_t* w, uint8_t* s);
 
-}  // namespace b70
+}  // namespace crocinfer

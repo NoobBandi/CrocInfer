@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Candidate extraction and sampling after the vocab-split lm_head, see include/b70/lm_sample.h.
+// Candidate extraction and sampling after the vocab-split lm_head, see include/crocinfer/lm_sample.h.
 //
 // Keys: the logits are bf16 values, so the order-preserving 32-bit float key of a logit has a zero
 // low half. A sort key is (high half of the float key) << 16 | (0xFFFF - position), so one u32
 // compare orders by value, then by lower position (= lower vocab id).
-#include "b70/lm_sample.h"
+#include "crocinfer/lm_sample.h"
 
 #include <limits>
 
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -28,7 +28,7 @@ inline float key_value(uint32_t k) {
 inline uint32_t key_pos(uint32_t k) { return 0xFFFFu - (k & 0xFFFFu); }
 
 // Work-group max of a u32 / sum of a float (sub-group reduction, then SLM across sub-groups).
-inline uint32_t wg_max(sycl::nd_item<1> it, uint32_t v, B70_LOCAL uint32_t* s) {
+inline uint32_t wg_max(sycl::nd_item<1> it, uint32_t v, CROCINFER_LOCAL uint32_t* s) {
   const int l = static_cast<int>(it.get_local_id(0));
   v = sycl::reduce_over_group(it.get_sub_group(), v, sycl::maximum<uint32_t>());
   if (l % 16 == 0) s[l / 16] = v;
@@ -39,7 +39,7 @@ inline uint32_t wg_max(sycl::nd_item<1> it, uint32_t v, B70_LOCAL uint32_t* s) {
   slm_barrier(it);
   return r;
 }
-inline float wg_sum(sycl::nd_item<1> it, float v, B70_LOCAL float* s) {
+inline float wg_sum(sycl::nd_item<1> it, float v, CROCINFER_LOCAL float* s) {
   const int l = static_cast<int>(it.get_local_id(0));
   v = sycl::reduce_over_group(it.get_sub_group(), v, sycl::plus<float>());
   if (l % 16 == 0) s[l / 16] = v;
@@ -55,8 +55,8 @@ inline float wg_sum(sycl::nd_item<1> it, float v, B70_LOCAL float* s) {
 // out[0..C). Finds the C-th largest key bit by bit (32 counting rounds, one barrier each), gathers
 // the keys >= it, and orders those C by counting. red needs 2 * 16 + 1 words.
 template <int KPL>
-void select_top(sycl::nd_item<1> it, const uint32_t (&k)[KPL], int C, B70_LOCAL uint32_t* red,
-                B70_LOCAL uint32_t* list, B70_LOCAL uint32_t* out) {
+void select_top(sycl::nd_item<1> it, const uint32_t (&k)[KPL], int C, CROCINFER_LOCAL uint32_t* red,
+                CROCINFER_LOCAL uint32_t* list, CROCINFER_LOCAL uint32_t* out) {
   const int l = static_cast<int>(it.get_local_id(0));
   uint32_t t = 0;
   for (int bit = 31; bit >= 0; --bit) {
@@ -65,13 +65,13 @@ void select_top(sycl::nd_item<1> it, const uint32_t (&k)[KPL], int C, B70_LOCAL 
 #pragma unroll
     for (int i = 0; i < KPL; ++i) c += k[i] >= cand ? 1u : 0u;
     c = sycl::reduce_over_group(it.get_sub_group(), c, sycl::plus<uint32_t>());
-    B70_LOCAL uint32_t* r = red + (bit & 1) * 16;  // double-buffered: one barrier per round
+    CROCINFER_LOCAL uint32_t* r = red + (bit & 1) * 16;  // double-buffered: one barrier per round
     if (l % 16 == 0) r[l / 16] = c;
     slm_barrier(it);
     const uint32_t tot = sycl::reduce_over_group(it.get_sub_group(), r[l % 16], sycl::plus<uint32_t>());
     t = tot >= static_cast<uint32_t>(C) ? cand : t;
   }
-  B70_LOCAL uint32_t* cnt = red + 32;
+  CROCINFER_LOCAL uint32_t* cnt = red + 32;
   if (l == 0) *cnt = 0;
   slm_barrier(it);
   sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -96,10 +96,10 @@ void select_top(sycl::nd_item<1> it, const uint32_t (&k)[KPL], int C, B70_LOCAL 
 }
 
 struct Ws {
-  B70_GLOBAL float* bval;   // [M][NB][C]
-  B70_GLOBAL int32_t* bid;  // [M][NB][C]
-  B70_GLOBAL float* bmax;   // [M][NB]
-  B70_GLOBAL float* bsum;   // [M][NB]
+  CROCINFER_GLOBAL float* bval;   // [M][NB][C]
+  CROCINFER_GLOBAL int32_t* bid;  // [M][NB][C]
+  CROCINFER_GLOBAL float* bmax;   // [M][NB]
+  CROCINFER_GLOBAL float* bsum;   // [M][NB]
 };
 
 Ws carve(void* w, int M, int NB) {
@@ -114,7 +114,7 @@ Ws carve(void* w, int M, int NB) {
 }
 
 struct BlockParams {
-  const B70_GLOBAL float* logits;
+  const CROCINFER_GLOBAL float* logits;
   Ws ws;
   int ld, N, NB, C, id_base;
   float temp;
@@ -133,14 +133,14 @@ struct BlockKernel {
     const int l = static_cast<int>(it.get_local_id(0));
     const int g = static_cast<int>(it.get_group(0));
     const int m = g / p.NB, b = g % p.NB;
-    B70_LOCAL uint32_t* keys = (B70_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
-    B70_LOCAL uint32_t* red = keys + 2 * kLmCand;
+    CROCINFER_LOCAL uint32_t* keys = (CROCINFER_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL uint32_t* red = keys + 2 * kLmCand;
     constexpr int VPL = kBlk / kWg;
     const int i0 = b * kBlk + l * VPL;
-    const B70_GLOBAL float* src = p.logits + static_cast<size_t>(m) * p.ld;
+    const CROCINFER_GLOBAL float* src = p.logits + static_cast<size_t>(m) * p.ld;
     sycl::float4 vv[VPL / 4];
 #pragma unroll
-    for (int c = 0; c < VPL / 4; ++c) vv[c] = B70_CG4(src + sycl::min(i0 + c * 4, p.N - 4));
+    for (int c = 0; c < VPL / 4; ++c) vv[c] = CROCINFER_CG4(src + sycl::min(i0 + c * 4, p.N - 4));
     float v[VPL];
     uint32_t k[VPL], best = 0;
 #pragma unroll
@@ -164,7 +164,7 @@ struct BlockKernel {
       float se = 0.0f;
 #pragma unroll
       for (int e = 0; e < VPL; ++e) se += k[e] ? sycl::exp((v[e] - mx) / p.temp) : 0.0f;
-      sum = wg_sum(it, se, reinterpret_cast<B70_LOCAL float*>(red));
+      sum = wg_sum(it, se, reinterpret_cast<CROCINFER_LOCAL float*>(red));
     }
     select_top<VPL>(it, k, p.C, red, keys + kLmCand, keys);
     if (l < p.C) {
@@ -178,7 +178,7 @@ struct BlockKernel {
 
 struct RankParams {
   Ws ws;
-  B70_GLOBAL uint32_t* rec;
+  CROCINFER_GLOBAL uint32_t* rec;
   int NB, C;
   float temp;
   int need_sum;
@@ -194,9 +194,9 @@ struct RankKernel {
   void operator()(sycl::nd_item<1> it) const {
     const int l = static_cast<int>(it.get_local_id(0));
     const int m = static_cast<int>(it.get_group(0));
-    B70_LOCAL uint32_t* keys = (B70_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
-    B70_LOCAL uint32_t* red = keys + 2 * kLmCand;
-    B70_GLOBAL uint32_t* rec = p.rec + static_cast<size_t>(m) * kLmRecordWords;
+    CROCINFER_LOCAL uint32_t* keys = (CROCINFER_LOCAL uint32_t*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL uint32_t* red = keys + 2 * kLmCand;
+    CROCINFER_GLOBAL uint32_t* rec = p.rec + static_cast<size_t>(m) * kLmRecordWords;
     const size_t base = static_cast<size_t>(m) * p.NB * p.C;
     const int nslot = p.NB * p.C;
     if (p.C == 1) {
@@ -224,7 +224,7 @@ struct RankKernel {
         const size_t r = static_cast<size_t>(m) * p.NB + s;
         se += p.ws.bsum[r] * sycl::exp((p.ws.bmax[r] - mx) / p.temp);
       }
-      sum = wg_sum(it, se, reinterpret_cast<B70_LOCAL float*>(red));
+      sum = wg_sum(it, se, reinterpret_cast<CROCINFER_LOCAL float*>(red));
     }
     constexpr int KPL = kSlots / kWg;
     uint32_t k[KPL];
@@ -256,16 +256,16 @@ inline uint64_t mix64(uint64_t z) {
 }
 
 struct SampleParams {
-  const B70_GLOBAL uint32_t* ra;
-  const B70_GLOBAL uint32_t* rb;
-  B70_GLOBAL int32_t* token;
-  B70_GLOBAL uint32_t* flags;
+  const CROCINFER_GLOBAL uint32_t* ra;
+  const CROCINFER_GLOBAL uint32_t* rb;
+  CROCINFER_GLOBAL int32_t* token;
+  CROCINFER_GLOBAL uint32_t* flags;
   float temp, top_p, min_p;
   int top_k;
   uint64_t seed, step;
-  const B70_GLOBAL uint32_t* step_dev;
-  const B70_GLOBAL uint32_t* seed_dev;
-  const B70_GLOBAL int32_t* draft;
+  const CROCINFER_GLOBAL uint32_t* step_dev;
+  const CROCINFER_GLOBAL uint32_t* seed_dev;
+  const CROCINFER_GLOBAL int32_t* draft;
   int n_draft;
 };
 
@@ -279,7 +279,7 @@ struct SampleKernel {
   auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<16>}; }
 
   // Entries of the other list ordered before (v, id): larger value, or equal value and lower id.
-  static int count_before(const B70_GLOBAL uint32_t* rec, int n, float v, uint32_t id) {
+  static int count_before(const CROCINFER_GLOBAL uint32_t* rec, int n, float v, uint32_t id) {
     int lo = 0, hi = n;  // first index not before
     while (lo < hi) {
       const int mid = (lo + hi) / 2;
@@ -295,13 +295,13 @@ struct SampleKernel {
   void operator()(sycl::nd_item<1> it) const {
     const int l = static_cast<int>(it.get_local_id(0));
     const int m = static_cast<int>(it.get_group(0));
-    const B70_GLOBAL uint32_t* ra = p.ra + static_cast<size_t>(m) * kLmRecordWords;
-    const B70_GLOBAL uint32_t* rb = p.rb + static_cast<size_t>(m) * kLmRecordWords;
+    const CROCINFER_GLOBAL uint32_t* ra = p.ra + static_cast<size_t>(m) * kLmRecordWords;
+    const CROCINFER_GLOBAL uint32_t* rb = p.rb + static_cast<size_t>(m) * kLmRecordWords;
     const int na = static_cast<int>(ra[2]), nb = static_cast<int>(rb[2]);
     const bool in_a = l < kLmCand;
     const int j = in_a ? l : l - kLmCand;
-    const B70_GLOBAL uint32_t* own = in_a ? ra : rb;
-    const B70_GLOBAL uint32_t* other = in_a ? rb : ra;
+    const CROCINFER_GLOBAL uint32_t* own = in_a ? ra : rb;
+    const CROCINFER_GLOBAL uint32_t* other = in_a ? rb : ra;
     const int nown = in_a ? na : nb, nother = in_a ? nb : na;
     if (j < nown) {
       const float v = sycl::bit_cast<float>(own[4 + j]);
@@ -460,4 +460,4 @@ sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32
   });
 }
 
-}  // namespace b70
+}  // namespace crocinfer

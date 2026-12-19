@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Hyper-connection GatedResidual on KN weights (BF16 or the dense-FP8 pack), same math and bf16
-// rounding points as include/b70/hyper_connection.h:
+// rounding points as include/crocinfer/hyper_connection.h:
 //   normed = hc_norm(h)                               rmsnorm, 4 groups of 2048, (1 + w)
 //   dn     = normed @ down        [8192 -> 256]       linear (fp32 out)
 //   ij     = normed @ inject      [8192 -> 4]         linear, BF16 skinny (fp32 out)
@@ -12,9 +12,9 @@
 #include <cstdint>
 #include <vector>
 
-#include "b70/linear.h"
+#include "crocinfer/linear.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 struct HcKn {
   const uint16_t* norm_w = nullptr;  // [8192]
@@ -35,4 +35,4 @@ sycl::event hc_kn_mix(sycl::queue& q, int M, const HcKn& w, const HcKnScratch& s
 sycl::event hc_kn_forward(sycl::queue& q, int M, const HcKn& w, const uint16_t* h, const HcKnScratch& s,
                           const LinScratch& ls, uint16_t* mixed, float* inj, std::vector<sycl::event>* ev = nullptr);
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

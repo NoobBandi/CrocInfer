@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace b70::serve {
+namespace crocinfer::serve {
 
 StopFilter::StopFilter(std::vector<std::string> stops) : stops_(std::move(stops)) {
   stops_.erase(std::remove(stops_.begin(), stops_.end(), std::string()), stops_.end());
@@ -68,4 +68,4 @@ Delta OutputParser::finish() {
   return d;
 }
 
-}  // namespace b70::serve
+}  // namespace crocinfer::serve

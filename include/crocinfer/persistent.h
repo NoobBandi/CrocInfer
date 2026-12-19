@@ -50,7 +50,7 @@
 #include <string>
 #include <vector>
 
-namespace b70::persistent {
+namespace crocinfer::persistent {
 
 constexpr int kWg = 128;      // default work-items per work-group (8 sub-groups of 16); see finalize()
 constexpr int kMaxDeps = 4;   // per task; join more through a Nop task
@@ -313,7 +313,7 @@ sycl::event run_persistent(sycl::queue& q, const Program& p, const DeviceBuffers
 // a SYCL graph recording. Returns the last event; `events` (optional) receives one per task.
 // `gemv` (optional) replaces the GEMV launches: it is called with the host task record (plain
 // device pointers; programs with deferred split-K are not supported) and returns the event of the
-// last kernel it submitted. Used to run the chain with b70::gemv_small.
+// last kernel it submitted. Used to run the chain with crocinfer::gemv_small.
 using GemvLauncher = std::function<sycl::event(sycl::queue&, const Task&)>;
 sycl::event run_per_op(sycl::queue& q, const Program& p, const DeviceBuffers& b,
                        std::vector<sycl::event>* events = nullptr, const GemvLauncher& gemv = {});
@@ -325,4 +325,4 @@ sycl::event spin_probe(sycl::queue& q, Control* ctl, uint32_t* counter, uint32_t
 
 bool device_has_clock(const sycl::device& d);
 
-}  // namespace b70::persistent
+}  // namespace crocinfer::persistent

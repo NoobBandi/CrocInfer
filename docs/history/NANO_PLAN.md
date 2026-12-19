@@ -35,7 +35,7 @@ before MTP. Qwen4 reached ~70% of its floor.
 
 1. Reference and spec (ref/nano, docs/NANO_ARCH.md); tekken tokenizer (done: exact vs mistral_common);
    chat rendering (src/tokenizer/chat_mistral).
-2. Pack: b70-pack for Nano (MXFP4 experts kept as is, re-laid for the kernels; MXFP8 for qscaled
+2. Pack: crocinfer-pack for Nano (MXFP4 experts kept as is, re-laid for the kernels; MXFP8 for qscaled
    weights; per-rank split).
 3. Kernels: MXFP4 latent-MoE decode (dequant in registers, DPAS for verify/prefill), GDP decode and
    chunked prefill (3 Householder steps), sparse MQA with the DSA indexer (top-2048), wide residual

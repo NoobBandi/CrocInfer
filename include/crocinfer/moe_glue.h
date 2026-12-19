@@ -26,7 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct MoeGlueShape {
   int M = 1;      // tokens 1..8
@@ -71,4 +71,4 @@ struct MoeRouteArgs {
   float* logits_out = nullptr;
 };
 sycl::event moe_route(sycl::queue& q, const MoeGlueShape& s, const MoeRouteArgs& a);
-}  // namespace b70
+}  // namespace crocinfer

@@ -15,7 +15,7 @@
 #include "io/pack_format.h"
 #include "io/safetensors.h"
 
-namespace b70::pack {
+namespace crocinfer::pack {
 
 // Text-model dimensions read from config.json (text_config).
 struct ModelDims {
@@ -70,4 +70,4 @@ std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const Model
 // Source tensors no plan consumes on purpose (vision tower).
 bool ignored_source(const std::string& name);
 
-}  // namespace b70::pack
+}  // namespace crocinfer::pack

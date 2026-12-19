@@ -17,7 +17,7 @@
 
 #include "io/json.h"
 
-namespace b70::io {
+namespace crocinfer::io {
 
 DType dtype_from_name(std::string_view s) {
   if (s == "F8_E4M3") return DType::F8_E4M3;
@@ -178,4 +178,4 @@ size_t SafetensorsModel::total_bytes() const {
   return n;
 }
 
-}  // namespace b70::io
+}  // namespace crocinfer::io

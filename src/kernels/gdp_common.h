@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pieces shared by the GDP decode and prefill kernels (include/b70/gdp.h): channel offsets of a
+// Pieces shared by the GDP decode and prefill kernels (include/crocinfer/gdp.h): channel offsets of a
 // head, the conv tap layout and the scalar activations, so that both paths do the same arithmetic.
 // Private to src/kernels.
 #pragma once
@@ -8,10 +8,10 @@
 
 #include <cstdint>
 
-#include "b70/gdp.h"
+#include "crocinfer/gdp.h"
 #include "kcommon.h"
 
-namespace b70::gdp {
+namespace crocinfer::gdp {
 
 constexpr int kDk = kGdpDk;   // 128
 constexpr int kDv = kGdpDv;   // 64
@@ -59,4 +59,4 @@ inline uint32_t bf16_bits(float f) {
 }
 inline uint32_t pack2(float lo, float hi) { return bf16_bits(lo) | (bf16_bits(hi) << 16); }
 
-}  // namespace b70::gdp
+}  // namespace crocinfer::gdp

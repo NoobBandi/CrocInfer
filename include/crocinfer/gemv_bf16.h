@@ -18,7 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 enum class RowGemvEpilogue : int {
   Bf16 = 0,    // out[m, n] = bf16(y)
@@ -51,4 +51,4 @@ size_t row_gemv_part_floats(const RowGemvDesc& d);    // fp32 partial scratch
 size_t row_gemv_counter_words(const RowGemvDesc& d);  // uint32 counters, zero once before first use
 sycl::event row_gemv(sycl::queue& q, const RowGemvDesc& d, float* part, uint32_t* counters);
 
-}  // namespace b70
+}  // namespace crocinfer

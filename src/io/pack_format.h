@@ -6,7 +6,7 @@
 //   [dir_offset, ...)    n_tensors x PackEntry (256 bytes each)
 //   [meta_offset, ...)   UTF-8 JSON metadata (model config, split description)
 //
-// A pack is written by b70-pack (src/tools/pack.cpp) and read by io::PackFile (src/io/pack_reader.h).
+// A pack is written by crocinfer-pack (src/tools/pack.cpp) and read by io::PackFile (src/io/pack_reader.h).
 #pragma once
 
 #include <cstddef>
@@ -14,7 +14,7 @@
 
 #include "io/safetensors.h"  // DType (same numeric codes in the pack)
 
-namespace b70::pack {
+namespace crocinfer::pack {
 
 inline constexpr char kMagic[8] = {'B', '7', '0', 'P', 'A', 'C', 'K', '\0'};
 inline constexpr uint32_t kVersion = 1;
@@ -88,4 +88,4 @@ static_assert(sizeof(PackEntry) == 256, "PackEntry layout");
 
 inline uint64_t align_up(uint64_t x, uint64_t a = kAlign) { return (x + a - 1) / a * a; }
 
-}  // namespace b70::pack
+}  // namespace crocinfer::pack

@@ -17,7 +17,7 @@
 
 #include <cstdint>
 
-namespace b70::vision {
+namespace crocinfer::vision {
 
 constexpr int kHidden = 1152, kHeads = 16, kHeadDim = 72, kInter = 4304, kDepth = 27;
 constexpr int kPatchIn = 1536;  // 3 channels x 2 frames x 16 x 16
@@ -67,4 +67,4 @@ sycl::event attention(sycl::queue& q, const AttnWg* wgs, int n_wgs, const uint16
 // out (capacity cap); returns the count, or -1 when cap is too small.
 int make_attn_wgs(const Segment* segs, int nseg, AttnWg* out, int cap);
 
-}  // namespace b70::vision
+}  // namespace crocinfer::vision

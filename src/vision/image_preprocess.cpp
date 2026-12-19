@@ -11,7 +11,7 @@
 #include "io/json.h"
 #include "stb/stb_image.h"
 
-namespace b70::vision {
+namespace crocinfer::vision {
 
 // ---- base64 / data URLs ---------------------------------------------------------------------------
 
@@ -491,9 +491,9 @@ inline uint8_t clamp_shift(int32_t acc, unsigned prec) {
 // The two passes are integer loops the compiler vectorizes; with an AVX2 clone where the target supports
 // function multiversioning (results are identical either way).
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && defined(__linux__)
-#define B70_VEC_CLONES __attribute__((target_clones("avx2", "default")))
+#define CROCINFER_VEC_CLONES __attribute__((target_clones("avx2", "default")))
 #else
-#define B70_VEC_CLONES
+#define CROCINFER_VEC_CLONES
 #endif
 
 // Horizontal pass over a block of kRows rows transposed to columns: col[x][r * 3 + c], so every tap is
@@ -501,7 +501,7 @@ inline uint8_t clamp_shift(int32_t acc, unsigned prec) {
 constexpr int kRows = 16;
 constexpr int kLanes = kRows * 3;
 
-B70_VEC_CLONES
+CROCINFER_VEC_CLONES
 void hblock(const int16_t* col, int nrows, uint8_t* out, int wout, const int16_t* weights, int ksize,
             const int32_t* xmin, const int32_t* xsize, unsigned prec) {
   const int32_t init = int32_t(1) << (prec - 1);
@@ -539,7 +539,7 @@ void resize_horizontal(const uint8_t* in, int win, int h, uint8_t* out, int wout
 }
 
 // Cloned kernels touch only raw pointers (no library templates inside a target_clones function).
-B70_VEC_CLONES
+CROCINFER_VEC_CLONES
 void vrow(const uint8_t* in, size_t n, int32_t* acc, uint8_t* orow, int32_t init, const int16_t* k, int ymin,
           int ysize, unsigned prec) {
   for (size_t i = 0; i < n; ++i) acc[i] = init;
@@ -755,4 +755,4 @@ bool preprocess_image_bytes(const uint8_t* data, size_t size, const PreprocessCo
   return preprocess_image(img, cfg, out, err);
 }
 
-}  // namespace b70::vision
+}  // namespace crocinfer::vision

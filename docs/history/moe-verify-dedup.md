@@ -1,6 +1,6 @@
 # Expert-deduplicated MoE for verify batches (M = 2..8)
 
-Status: implemented as `moe_decode_dedup` (include/b70/moe_decode.h), bit-identical to `moe_decode`;
+Status: implemented as `moe_decode_dedup` (include/crocinfer/moe_decode.h), bit-identical to `moe_decode`;
 measured below. Next step (DPAS for the M x 16 products) is described at the end.
 
 ## Why

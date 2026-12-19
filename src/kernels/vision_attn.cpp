@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Qwen4 vision attention (head_dim 72, bidirectional within each segment), see include/b70/vision.h.
+// Qwen4 vision attention (head_dim 72, bidirectional within each segment), see include/crocinfer/vision.h.
 //
 // One thread = 16 queries of one head, 16 threads per work-group = 256 queries of a segment; work-groups
 // head-major (those in flight share one head's keys and values in L2); keys in tiles of 32, the next
@@ -21,9 +21,9 @@
 
 #include <limits>
 
-#include "b70/vision.h"
+#include "crocinfer/vision.h"
 
-namespace b70::vision {
+namespace crocinfer::vision {
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -226,4 +226,4 @@ int make_attn_wgs(const Segment* segs, int nseg, AttnWg* out, int cap) {
   return n;
 }
 
-}  // namespace b70::vision
+}  // namespace crocinfer::vision

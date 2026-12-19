@@ -2,8 +2,8 @@
 # Shared by scripts/run.sh, scripts/serve.sh and scripts/pack.sh (sourced, not run).
 
 # docker/build-image.sh tags every default build with this stable tag (and a dated one).
-B70_DEFAULT_IMAGE="b70-engine-dev:2026.1-26.35"
-IMAGE="${B70_IMAGE:-$B70_DEFAULT_IMAGE}"
+CROCINFER_DEFAULT_IMAGE="crocinfer-dev:2026.1-26.35"
+IMAGE="${CROCINFER_IMAGE:-$CROCINFER_DEFAULT_IMAGE}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die() {
@@ -17,11 +17,11 @@ require_image() {
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     {
       echo "$(basename "$0"): docker image $IMAGE not found."
-      if [[ -z "${B70_IMAGE:-}" ]]; then
-        echo "  Build it once with docker/build-image.sh (tags $B70_DEFAULT_IMAGE),"
-        echo "  or point B70_IMAGE at another tag of it (docker image ls b70-engine-dev)."
+      if [[ -z "${CROCINFER_IMAGE:-}" ]]; then
+        echo "  Build it once with docker/build-image.sh (tags $CROCINFER_DEFAULT_IMAGE),"
+        echo "  or point CROCINFER_IMAGE at another tag of it (docker image ls crocinfer-dev)."
       else
-        echo "  B70_IMAGE=$B70_IMAGE: build or pull that tag, or unset B70_IMAGE to use $B70_DEFAULT_IMAGE"
+        echo "  CROCINFER_IMAGE=$CROCINFER_IMAGE: build or pull that tag, or unset CROCINFER_IMAGE to use $CROCINFER_DEFAULT_IMAGE"
         echo "  (docker/build-image.sh)."
       fi
     } >&2

@@ -72,7 +72,7 @@
 #include "io/json.h"
 #include "tokenizer/tokenizer.h"
 
-namespace b70::tok {
+namespace crocinfer::tok {
 
 // tekken.json "image": the vision encoder's patch grid.
 struct MistralImageConfig {
@@ -153,4 +153,4 @@ class MistralChat {
 // (Python's grammar: no leading zeros, no "1." / "1e", NaN / Infinity accepted, big integers kept).
 bool py_json_roundtrip(const std::string& text, std::string* out);
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

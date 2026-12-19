@@ -26,11 +26,11 @@
 #include <string_view>
 #include <vector>
 
-namespace b70::json {
+namespace crocinfer::json {
 class Value;
 }
 
-namespace b70::vision {
+namespace crocinfer::vision {
 
 // Interleaved RGB8, row-major: rgb[(y * width + x) * 3 + c].
 struct Image {
@@ -119,4 +119,4 @@ inline uint16_t float_to_bf16(float f) {  // round to nearest even; inputs here 
   return uint16_t(u >> 16);
 }
 
-}  // namespace b70::vision
+}  // namespace crocinfer::vision

@@ -8,8 +8,8 @@
 namespace syclex = sycl::ext::oneapi::experimental;
 int main(int argc, char** argv) {
   const int variant = argc > 1 ? std::atoi(argv[1]) : 0;
-  b70::rt::Cluster cl(2);
-  b70::rt::AllReduce ar(cl, 16384, 4);
+  crocinfer::rt::Cluster cl(2);
+  crocinfer::rt::AllReduce ar(cl, 16384, 4);
   ar.set_max_spins(1u << 22);
   float* buf[2];
   for (int r = 0; r < 2; ++r) {

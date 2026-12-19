@@ -12,7 +12,7 @@
 
 #include "io/fp8.h"
 
-namespace b70::pack {
+namespace crocinfer::pack {
 namespace {
 
 using io::DType;
@@ -588,4 +588,4 @@ std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const Model
   return std::move(p.out);
 }
 
-}  // namespace b70::pack
+}  // namespace crocinfer::pack

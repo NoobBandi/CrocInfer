@@ -26,7 +26,7 @@ if [[ -z ${DUMPS:-} ]]; then
 fi
 mkdir -p "$DUMPS"
 
-exec docker run --rm --name "b70-nano-ref-$$" \
+exec docker run --rm --name "crocinfer-nano-ref-$$" \
   --entrypoint /opt/venv/bin/python \
   -u "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONUNBUFFERED=1 \
   --cpus "${CPUS:-12}" --memory "${MEM_LIMIT:-40g}" \

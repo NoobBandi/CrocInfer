@@ -14,7 +14,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 
-namespace b70::rt {
+namespace crocinfer::rt {
 
 using sycl::event;
 
@@ -532,4 +532,4 @@ void AllReduce::check() const {
   }
 }
 
-}  // namespace b70::rt
+}  // namespace crocinfer::rt

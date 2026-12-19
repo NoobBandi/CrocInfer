@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Qwen4 vision tower kernels other than the attention (vision_attn.cpp), see include/b70/vision.h.
+// Qwen4 vision tower kernels other than the attention (vision_attn.cpp), see include/crocinfer/vision.h.
 //
-#include "b70/vision.h"
+#include "crocinfer/vision.h"
 
 #include "dev_util.h"
 
-namespace b70::vision {
+namespace crocinfer::vision {
 namespace {
 
-using namespace b70::dev;
+using namespace crocinfer::dev;
 
 // Segment containing row p (segments ascending by start, the first at 0).
 inline int find_segment(const Segment* segs, int nseg, int p) {
@@ -186,4 +186,4 @@ sycl::event rope_split(sycl::queue& q, const uint16_t* qkv, int N, const float* 
   });
 }
 
-}  // namespace b70::vision
+}  // namespace crocinfer::vision

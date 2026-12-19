@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tensor-parallel pack plan for NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano text model + MTP),
-// written by b70-pack when the model directory holds params.json (docs/NANO_ARCH.md, docs/PACK.md).
+// written by crocinfer-pack when the model directory holds params.json (docs/NANO_ARCH.md, docs/PACK.md).
 //
 // Names are per block (b<block>.<what>, blocks as in docs/NANO_ARCH.md section 1) and mtp.<what>.
 // Layouts:
@@ -31,7 +31,7 @@
 #include "io/safetensors.h"
 #include "tools/pack_plan.h"
 
-namespace b70::pack {
+namespace crocinfer::pack {
 
 struct NanoBlock {
   bool gdp = false;  // else sparse MQA
@@ -46,4 +46,4 @@ std::vector<PlanEntry> build_nano_plan(const io::SafetensorsModel& model, const 
 
 bool nano_ignored_source(const std::string& name);  // vision tower (not packed yet)
 
-}  // namespace b70::pack
+}  // namespace crocinfer::pack

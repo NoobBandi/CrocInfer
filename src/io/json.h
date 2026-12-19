@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace b70::json {
+namespace crocinfer::json {
 
 class Value {
  public:
@@ -76,4 +76,4 @@ std::string dump(const Value& v);
 // Escapes a string as a JSON string literal (with quotes).
 std::string quote(std::string_view s);
 
-}  // namespace b70::json
+}  // namespace crocinfer::json

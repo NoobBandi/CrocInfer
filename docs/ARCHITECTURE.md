@@ -69,7 +69,7 @@ were measured no faster than this host-USM path on the tested boards.
 
 ## Weight packs
 
-`b70-pack` (src/tools/pack.cpp) converts the official checkpoint once into three files: one per card,
+`crocinfer-pack` (src/tools/pack.cpp) converts the official checkpoint once into three files: one per card,
 holding the replicated tensors and that card's half of every split tensor, and one host file. It picks
 the model from the directory (`config.json`: Qwen4; `params.json` + `tekken.json`: Nano), takes the
 per-tensor rules from a pack plan (src/tools/pack_plan.cpp, src/tools/nano_pack_plan.cpp), refuses to
@@ -85,13 +85,13 @@ at load time: Qwen4 concatenates projections that read the same input into one w
 by default quantises the BF16 GDP input projection to MXFP8 and keeps an MXFP8 copy of `lm_head` for
 the MTP drafts (`NanoOptions::fp8_in_proj`, `fp8_draft_head`).
 
-## Kernel layer (include/b70, src/kernels)
+## Kernel layer (include/crocinfer, src/kernels)
 
 Every hot op is a kernel of its own: GEMVs for small M (FP8 with block or per-column scales, BF16 on
 DPAS, MXFP8), DPAS GEMMs for prefill, MoE for decode and grouped by expert for prefill (block-FP8 and
 MXFP4), Gated DeltaNet and Gated DeltaProduct in decode and chunked form, attention, the QSA and DSA
 indexers with on-device top-k, the hyper-connection and wide-residual glue, PLE, RMSNorm, and the
-split-vocabulary sampler. Each header in include/b70 states its math and its contract:
+split-vocabulary sampler. Each header in include/crocinfer states its math and its contract:
 
 - **Raw device pointers, shapes and a `sycl::queue`.** No framework types, and no allocation inside a
   kernel call. Scratch memory and workspaces come from the caller, sized by `*_workspace_bytes()` /
@@ -107,8 +107,8 @@ split-vocabulary sampler. Each header in include/b70 states its math and its con
   recorded graph stays valid while the sequence grows.
 
 Every kernel has a test against a CPU reference in tests/ (`test_*`); most also time the kernel.
-`libb70_gemv` (src/capi/gemv_c.cpp) exposes the FP8 GEMV through a C ABI for use from another runtime.
-include/b70/persistent.h is an experimental persistent-kernel runtime; the model runners do not use it.
+`libcrocinfer_gemv` (src/capi/gemv_c.cpp) exposes the FP8 GEMV through a C ABI for use from another runtime.
+include/crocinfer/persistent.h is an experimental persistent-kernel runtime; the model runners do not use it.
 
 ## One SYCL graph per step
 
@@ -167,7 +167,7 @@ final mixer -> lm_head (vocabulary half) -> candidates -> rendezvous -> sample
 turns per layer (mixer A, mixer B, MoE A, MoE B), so one micro-batch computes while the other's partial
 crosses on the copy queues. Projections run on the DPAS GEMM, the routed experts grouped by expert
 (`moe_prefill`), the GDN in 64-token chunks, attention over the whole micro-batch with batched QSA
-selection, and the PLE batched. `B70_PF_COPY=0` falls back to kernel all-reduces on the compute queues.
+selection, and the PLE batched. `CROCINFER_PF_COPY=0` falls back to kernel all-reduces on the compute queues.
 
 ### NemoChonk-Nano-95B-A7B
 
@@ -240,7 +240,7 @@ the image slots. The Nano vision tower is not packed.
 
 ## Server (src/server)
 
-`b70-serve` (src/server/serve.cpp) is an OpenAI-compatible HTTP/1.1 server: one thread per
+`crocinfer-serve` (src/server/serve.cpp) is an OpenAI-compatible HTTP/1.1 server: one thread per
 connection, one request per connection, complete responses or server-sent events over chunked
 encoding. It binds `127.0.0.1` by default and has no authentication.
 
@@ -281,7 +281,7 @@ There is no generic graph executor: a model is a hand-written forward pass. What
    chunked `prefill()`; snapshots; and, if the model has draft layers, the speculative loop with its
    roll-back.
 4. **A reference** to check against layer by layer: a CPU exporter in ref/ that dumps activations,
-   and a check tool (`b70-run --oracle`, `b70-nano-check`).
+   and a check tool (`crocinfer-run --oracle`, `crocinfer-nano-check`).
 5. **Serving**: tokenizer and chat rendering in src/tokenizer, an `Engine` adapter, and the reasoning
    and tool-call parsers for the model's output format.
 

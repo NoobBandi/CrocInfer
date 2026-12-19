@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Gated GQA attention for one rank, see include/b70/attention.h.
+// Gated GQA attention for one rank, see include/crocinfer/attention.h.
 //
 // attn_prep: one 32-lane work-group per (token, row) where row is one of the 8 query heads, the key
 // or the value; 8 elements per lane, sum of squares through SLM, RoPE partner (i <-> i +- 32) through
@@ -12,7 +12,7 @@
 //   3. P V: lane (head, 8 dims) streams the tile's V rows (L1-shared by the 8 heads).
 // The partial (max, sum, acc[256]) of every (m, part, head) goes to scratch; attn_combine merges the
 // parts, rounds to bf16 and applies the sigmoid output gate.
-#include "b70/attention.h"
+#include "crocinfer/attention.h"
 
 #include "dev_util.h"
 
@@ -20,7 +20,7 @@
 #include <cstring>
 #include <limits>
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 constexpr int kWg = 256;
@@ -392,4 +392,4 @@ sycl::event attention(sycl::queue& q, const AttnDesc& d, std::vector<sycl::event
   return e;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

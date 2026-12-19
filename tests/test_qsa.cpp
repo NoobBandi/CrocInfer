@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// QSA indexer (b70::qsa_select) against a CPU reference of Qwen4ExpTextQSAIndexer: q norm + RoPE, raw
+// QSA indexer (crocinfer::qsa_select) against a CPU reference of Qwen4ExpTextQSAIndexer: q norm + RoPE, raw
 // key cache, pooled block keys (fp32 mean of 4 raw keys -> bf16 -> k_layernorm -> RoPE at the block
 // start), relu-sum scores, top-512 blocks (ties to the lowest id) + the tail. Checks
 //   1. incremental pooling from an empty cache, decoding 8 tokens per step across the 2048 edge;
@@ -7,8 +7,8 @@
 //   3. exact ties at the threshold go to the lowest block ids.
 //
 //   test_qsa [iters]
-#include "b70/attention.h"
-#include "b70/qsa.h"
+#include "crocinfer/attention.h"
+#include "crocinfer/qsa.h"
 
 #include "ref_util.h"
 
@@ -20,7 +20,7 @@
 namespace {
 
 using ref::r;
-constexpr int Q = b70::kQsaDim, NH = b70::kQsaHeads, RD = b70::kRopeDim, TOPB = b70::kQsaTopBlocks;
+constexpr int Q = crocinfer::kQsaDim, NH = crocinfer::kQsaHeads, RD = crocinfer::kRopeDim, TOPB = crocinfer::kQsaTopBlocks;
 constexpr int LDQK = (NH + 1) * Q;
 
 void rope_row(float* y, const uint16_t* cs) {  // HF rotate_half RoPE on the first 64 dims, bf16 math
@@ -61,8 +61,8 @@ struct Dev {
   float* scores;
   uint32_t *hist, *ctr;
   int32_t *state, *pos, *sel, *cnt;
-  b70::QsaDesc desc(int M, int cap) const {
-    b70::QsaDesc d;
+  crocinfer::QsaDesc desc(int M, int cap) const {
+    crocinfer::QsaDesc d;
     d.M = M;
     d.pos = pos;
     d.qk = qk;
@@ -99,7 +99,7 @@ void step(sycl::queue& q, std::mt19937& g, World& w, Dev& dv, int p0, int M, Ste
   std::iota(pos.begin(), pos.end(), p0);
   q.memcpy(dv.qk, qk.data(), qk.size() * 2);
   q.memcpy(dv.pos, pos.data(), pos.size() * 4).wait();
-  b70::qsa_select(q, dv.desc(M, w.cap)).wait();
+  crocinfer::qsa_select(q, dv.desc(M, w.cap)).wait();
   if (qk_out) *qk_out = qk;
   // reference: pooled keys of blocks completed in this step
   const int b_lo = p0 / 4, b_hi = (p0 + M) / 4;
@@ -173,8 +173,8 @@ int main(int argc, char** argv) {
   sycl::queue q = ref::make_queue();
   bool ok = true;
   World w;
-  w.cap = b70::kQsaMaxCapacity;
-  w.rope = b70::rope_table_bf16(w.cap);
+  w.cap = crocinfer::kQsaMaxCapacity;
+  w.rope = crocinfer::rope_table_bf16(w.cap);
   std::mt19937 g(7);
   w.keys = ref::randn_bf16(g, static_cast<size_t>(w.cap) * Q, 1.0f);
   // give blocks distinct "topics" so scores spread: add a block-dependent offset direction
@@ -194,16 +194,16 @@ int main(int argc, char** argv) {
   dv.qk = sycl::malloc_device<uint16_t>(8 * LDQK, q);
   dv.sq = sycl::malloc_device<uint16_t>(8 * NH * Q, q);
   dv.scores = sycl::malloc_device<float>(static_cast<size_t>(8) * (w.cap / 4), q);
-  dv.hist = sycl::malloc_device<uint32_t>(b70::qsa_hist_words(), q);
-  dv.ctr = sycl::malloc_device<uint32_t>(b70::qsa_counter_words(), q);
+  dv.hist = sycl::malloc_device<uint32_t>(crocinfer::qsa_hist_words(), q);
+  dv.ctr = sycl::malloc_device<uint32_t>(crocinfer::qsa_counter_words(), q);
   dv.state = sycl::malloc_device<int32_t>(32, q);
   dv.pos = sycl::malloc_device<int32_t>(8, q);
   dv.sel = sycl::malloc_device<int32_t>(8 * TOPB, q);
   dv.cnt = sycl::malloc_device<int32_t>(8, q);
-  q.memset(dv.hist, 0, b70::qsa_hist_words() * 4);
-  q.memset(dv.ctr, 0, b70::qsa_counter_words() * 4).wait();
-  if (std::string(b70::qsa_check(dv.desc(8, w.cap))) != "") {
-    std::printf("unsupported: %s\n", b70::qsa_check(dv.desc(8, w.cap)));
+  q.memset(dv.hist, 0, crocinfer::qsa_hist_words() * 4);
+  q.memset(dv.ctr, 0, crocinfer::qsa_counter_words() * 4).wait();
+  if (std::string(crocinfer::qsa_check(dv.desc(8, w.cap))) != "") {
+    std::printf("unsupported: %s\n", crocinfer::qsa_check(dv.desc(8, w.cap)));
     return 1;
   }
 
@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
       const int p0 = L - M;
       StepCheck ck;
       step(q, g, w, dv, p0, M, ck, true);
-      auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) { b70::qsa_select(q, dv.desc(M, w.cap), &e); });
+      auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) { crocinfer::qsa_select(q, dv.desc(M, w.cap), &e); });
       const bool good = ck.pooled.ulp_gt1 == 0 && ck.sel_mismatch == 0 && ck.count_bad == 0 && ck.scores.max_rel < 1e-3;
       std::printf("ctx %6d M=%d: scores max_rel %.2g, selection %ld mismatch / %ld near-tie, pooled max_abs %g | "
                   "time prep %.1f score %.1f hist %.1f+%.1f+%.1f select %.1f = %.1f us %s\n",
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> pos = {L - 4, L - 3};  // no block completes in this step
     q.memcpy(dv.qk, qk.data(), qk.size() * 2);
     q.memcpy(dv.pos, pos.data(), 8).wait();
-    b70::qsa_select(q, dv.desc(M, w.cap)).wait();
+    crocinfer::qsa_select(q, dv.desc(M, w.cap)).wait();
     auto gsel = ref::from_dev(q, dv.sel, static_cast<size_t>(M) * TOPB);
     bool good = true;
     for (int m = 0; m < M; ++m)

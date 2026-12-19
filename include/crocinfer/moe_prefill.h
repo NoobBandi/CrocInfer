@@ -22,9 +22,9 @@
 #include <cstdint>
 #include <string>
 
-#include "b70/moe_decode.h"
+#include "crocinfer/moe_decode.h"
 
-namespace b70 {
+namespace crocinfer {
 
 // MoeDecodeShape with any M >= 1 (K, N2 / 2 and H multiples of 128, top-k <= 8).
 std::string moe_prefill_check(const MoeDecodeShape& s);
@@ -35,4 +35,4 @@ size_t moe_prefill_workspace_bytes(const MoeDecodeShape& s);
 sycl::event moe_prefill(sycl::queue& q, const MoeDecodeShape& s, const MoeDecodeArgs& a, int ldx,
                         std::vector<sycl::event>* ev = nullptr);
 
-}  // namespace b70
+}  // namespace crocinfer

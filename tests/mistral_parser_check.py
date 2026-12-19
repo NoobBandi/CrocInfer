@@ -305,7 +305,7 @@ def main():
                     "--entrypoint", "python3", ORACLE_IMAGE, "tests/mistral_parser_check.py", "--oracle",
                     "--model-dir", "/model", "--work", WORK_REL], check=True, stderr=subprocess.DEVNULL)
     print("running the C++ parser ...", flush=True)
-    env = dict(os.environ, B70_DOCKER_ARGS=f"-v {model_dir}:/model:ro")
+    env = dict(os.environ, CROCINFER_DOCKER_ARGS=f"-v {model_dir}:/model:ro")
     with open(work / "got.jsonl", "w", encoding="utf-8") as o:
         subprocess.run([str(REPO / "scripts/run.sh"), f"build/test_mistral_parser /model {WORK_REL}/cases.ids.jsonl"],
                        check=True, stdout=o, env=env)

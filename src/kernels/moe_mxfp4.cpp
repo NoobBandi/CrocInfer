@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// MXFP4 latent MoE experts for decode (see include/b70/moe_mxfp4.h).
+// MXFP4 latent MoE experts for decode (see include/crocinfer/moe_mxfp4.h).
 //
 // Every lane reads one 32-element scale block per load: 16 contiguous bytes of nibbles plus its scale
 // byte, and the 16 lanes of a sub-group read 256 contiguous bytes (rows of an expert are contiguous,
@@ -10,11 +10,11 @@
 // gives exactly value * 2^-14 for all 16 codes (code 1, 0.5, lands on the fp16 subnormal 2^-15), so
 // the 2^14 is folded into the block scale.
 
-#include "b70/moe_mxfp4.h"
+#include "crocinfer/moe_mxfp4.h"
 
 #include "kcommon.h"
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using kc::G;
@@ -48,7 +48,7 @@ inline void fp4x8(uint32_t w, float* f) {
 }
 
 // Dot product of one 32-element block (16 bytes) with x[0..32) in SLM.
-inline float block_dot(const sycl::uint4& v, const B70_LOCAL float* x) {
+inline float block_dot(const sycl::uint4& v, const CROCINFER_LOCAL float* x) {
   float acc = 0.f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -101,7 +101,7 @@ sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMx
                       e = e < 0 ? 0 : (e >= E ? E - 1 : e);
                       for (int k = lid; k < K; k += kWg) xs[k] = bf16_to_float(kc::ldg(x + static_cast<size_t>(tok) * K + k));
                       sycl::group_barrier(it.get_group());
-                      const B70_LOCAL float* xl = (B70_LOCAL float*)xs.template get_multi_ptr<sycl::access::decorated::no>().get();
+                      const CROCINFER_LOCAL float* xl = (CROCINFER_LOCAL float*)xs.template get_multi_ptr<sycl::access::decorated::no>().get();
                       const size_t row0 = static_cast<size_t>(e) * I + n0;
                       const uint8_t* wb = w1 + row0 * (K / 2);
                       const uint8_t* sb = s1 + row0 * KB;
@@ -142,7 +142,7 @@ sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMx
                         hs[i] = v[0], hs[i + 1] = v[1], hs[i + 2] = v[2], hs[i + 3] = v[3];
                       }
                       sycl::group_barrier(it.get_group());
-                      const B70_LOCAL float* hl = (B70_LOCAL float*)hs.template get_multi_ptr<sycl::access::decorated::no>().get();
+                      const CROCINFER_LOCAL float* hl = (CROCINFER_LOCAL float*)hs.template get_multi_ptr<sycl::access::decorated::no>().get();
                       const size_t row0 = static_cast<size_t>(e) * K + j0;
                       const uint8_t* wb = w2 + row0 * (I / 2);
                       const uint8_t* sb = s2 + row0 * IB;
@@ -176,4 +176,4 @@ sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMx
   return e3;
 }
 
-}  // namespace b70
+}  // namespace crocinfer

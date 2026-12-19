@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// b70::gdn_forward against a CPU reference written from the HF math (Qwen3_5GatedDeltaNet with
+// crocinfer::gdn_forward against a CPU reference written from the HF math (Qwen3_5GatedDeltaNet with
 // torch_recurrent_gated_delta_rule, causal_conv1d_update / causal_conv1d_fn, Qwen3NextRMSNormGated
 // with a sigmoid gate), with the reference's bf16 roundings. Per-rank shapes of Qwen4-35B-A3B at
 // TP = 2: Hk = 8, Hv = 16, head dims 128, 4096 conv channels.
@@ -7,7 +7,7 @@
 //   test_gdn check            correctness: decode steps, a verify batch with per-token states, prefill
 //   test_gdn time [iters]     decode timing T = 1..8 for NS = 1..16 (30 layer-sized state buffers)
 
-#include "b70/gdn.h"
+#include "crocinfer/gdn.h"
 #include "test_util.h"
 
 #include <algorithm>
@@ -51,9 +51,9 @@ struct State {
 };
 
 // HF reference, token by token. Fills out [T][Hv*D] (bf16), advances st; optional per-token states.
-void reference(const b70::GdnShape& s, const Weights& w, const Inputs& in, State& st, std::vector<uint16_t>& out,
+void reference(const crocinfer::GdnShape& s, const Weights& w, const Inputs& in, State& st, std::vector<uint16_t>& out,
                std::vector<State>* per_token = nullptr) {
-  const int C = b70::gdn_channels(s), Hk = s.Hk, Hv = s.Hv, T = in.T;
+  const int C = crocinfer::gdn_channels(s), Hk = s.Hk, Hv = s.Hv, T = in.T;
   out.assign(static_cast<size_t>(T) * Hv * D, 0);
   std::vector<float> x(C);
   for (int t = 0; t < T; ++t) {
@@ -152,8 +152,8 @@ struct Dev {
   }
 };
 
-Inputs make_inputs(const b70::GdnShape& s, int T, std::mt19937& g) {
-  const int C = b70::gdn_channels(s);
+Inputs make_inputs(const crocinfer::GdnShape& s, int T, std::mt19937& g) {
+  const int C = crocinfer::gdn_channels(s);
   std::normal_distribution<float> nd(0.f, 1.f);
   Inputs in;
   in.T = T;
@@ -186,11 +186,11 @@ struct Err {
 extern int g_dec_lpc;
 int g_dec_lpc = 0;  // > 0: run_case uses gdn_decode with this LPC
 
-bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool per_token, std::mt19937& g,
+bool run_case(sycl::queue& q, const crocinfer::GdnShape& s0, int T, int steps, bool per_token, std::mt19937& g,
               const char* name) {
-  b70::GdnShape s = s0;
+  crocinfer::GdnShape s = s0;
   s.T = T;
-  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
   Dev dev{q};
   std::uniform_real_distribution<float> uni(-1.f, 1.f);
   Weights w;
@@ -216,8 +216,8 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
   auto* d_out = sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * Hv * D, q);
   float* d_sall = per_token ? sycl::malloc_device<float>(static_cast<size_t>(T) * Hv * D * D, q) : nullptr;
   uint16_t* d_call = per_token ? sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * 3 * C, q) : nullptr;
-  void* d_ws = sycl::malloc_device(std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)), q);
-  q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  void* d_ws = sycl::malloc_device(std::max(crocinfer::gdn_workspace_bytes(s), crocinfer::gdn_decode_workspace_bytes(s)), q);
+  q.memset(d_ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
 
   bool ok = true;
   Err eo, es;
@@ -228,7 +228,7 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
     auto* d_z = dev.up(in.z);
     auto* d_a = dev.up(in.a);
     auto* d_b = dev.up(in.b);
-    b70::GdnArgs a{};
+    crocinfer::GdnArgs a{};
     a.qkv = d_qkv, a.ld_qkv = C;
     a.z = d_z, a.ld_z = Hv * D;
     a.a = d_a, a.ld_a = Hv;
@@ -238,8 +238,8 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
     a.out = d_out, a.ld_out = Hv * D;
     a.state_all = d_sall, a.conv_state_all = d_call;
     a.workspace = d_ws;
-    if (g_dec_lpc > 0) b70::gdn_decode(q, s, a, g_dec_lpc).wait();
-    else b70::gdn_forward(q, s, a).wait();
+    if (g_dec_lpc > 0) crocinfer::gdn_decode(q, s, a, g_dec_lpc).wait();
+    else crocinfer::gdn_forward(q, s, a).wait();
 
     std::vector<uint16_t> ref_out;
     std::vector<State> pts;
@@ -280,8 +280,8 @@ bool run_case(sycl::queue& q, const b70::GdnShape& s0, int T, int steps, bool pe
 // inputs, so a mismatch can be told apart as kernel vs reference math.
 int oracle(sycl::queue& q, const std::string& dir) {
   bool ok = true;
-  b70::GdnShape s{};
-  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  crocinfer::GdnShape s{};
+  const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
   for (const char* step : {"decode1", "prefill"}) {
     for (int r = 0; r < 2; ++r) {
       const std::string d = dir + "/gdn_" + step + "/r" + std::to_string(r) + "/";
@@ -323,13 +323,13 @@ int oracle(sycl::queue& q, const std::string& dir) {
         auto* d_conv = tu::upload(q, st.conv);
         auto* d_S = tu::upload(q, st.S);
         auto* d_out = sycl::malloc_device<uint16_t>(e_out.size(), q);
-        void* d_ws = sycl::malloc_device(b70::gdn_workspace_bytes(s), q);
-        q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
-        b70::GdnArgs a{};
+        void* d_ws = sycl::malloc_device(crocinfer::gdn_workspace_bytes(s), q);
+        q.memset(d_ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
+        crocinfer::GdnArgs a{};
         a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
         a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
         a.conv_state = d_conv, a.state = d_S, a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
-        b70::gdn_forward(q, s, a).wait();
+        crocinfer::gdn_forward(q, s, a).wait();
         auto out = tu::download(q, d_out, e_out.size());
         auto S = tu::download(q, d_S, e_S.size());
         auto cv = tu::download(q, d_conv, e_conv.size());
@@ -375,7 +375,7 @@ int oracle(sycl::queue& q, const std::string& dir) {
 
 int check(sycl::queue& q) {
   std::mt19937 g(42);
-  b70::GdnShape s{1};
+  crocinfer::GdnShape s{1};
   bool ok = true;
   for (int ns : {2, 4, 8, 16}) {
     s.NS = ns;
@@ -397,7 +397,7 @@ int check(sycl::queue& q) {
     s.NS = ns;
     ok &= run_case(q, s, 2, 1, true, g, "short (conv from old state)");
   }
-  // T > 8 takes the chunked path (64-token chunks); B70_GDN_CHUNKED=0 checks the recurrent kernel
+  // T > 8 takes the chunked path (64-token chunks); CROCINFER_GDN_CHUNKED=0 checks the recurrent kernel
   s.NS = 8;
   for (int T : {9, 63, 64, 65, 203})
     ok &= run_case(q, s, T, 2, false, g, "prefill");
@@ -406,7 +406,7 @@ int check(sycl::queue& q) {
   return ok ? 0 : 2;
 }
 
-// B70_FLUSH=1: write a 192 MB buffer before every measured call so state, inputs and weights come
+// CROCINFER_FLUSH=1: write a 192 MB buffer before every measured call so state, inputs and weights come
 // from DRAM, as in a real decode step (where 39 other layers run between two calls of one layer).
 void l2_flush(sycl::queue& q) {
   static uint32_t* sbuf = nullptr;
@@ -417,15 +417,15 @@ void l2_flush(sycl::queue& q) {
     reinterpret_cast<sycl::uint4*>(buf)[i] = sycl::uint4(static_cast<uint32_t>(i[0]));
   });
 }
-const bool kFlush = std::getenv("B70_FLUSH") != nullptr;
+const bool kFlush = std::getenv("CROCINFER_FLUSH") != nullptr;
 
 int timing(sycl::queue& q, int iters) {
   constexpr int L = 30;  // distinct layers so the states stream from memory, not L2
-  b70::GdnShape s{8};
-  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  crocinfer::GdnShape s{8};
+  const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
   std::mt19937 g(7);
   Dev dev{q};
-  if (std::getenv("B70_POOL")) dev.make_pool(size_t(64) << 20);
+  if (std::getenv("CROCINFER_POOL")) dev.make_pool(size_t(64) << 20);
   Inputs in = make_inputs(s, 8, g);
   std::vector<uint16_t> cw(static_cast<size_t>(C) * 4, fbf16(0.1f)), al(Hv, fbf16(0.5f)), dt(Hv, fbf16(0.f)),
       nw(D, fbf16(1.f)), cs(static_cast<size_t>(3) * C, fbf16(0.1f));
@@ -444,11 +444,11 @@ int timing(sycl::queue& q, int iters) {
   std::vector<uint16_t*> d_cs(L);
   for (int i = 0; i < L; ++i) d_S[i] = dev.up(S0), d_cs[i] = dev.up(cs);
   auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(8) * Hv * D);
-  void* d_ws = dev.alloc<char>(b70::gdn_workspace_bytes(s));
-  q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  void* d_ws = dev.alloc<char>(crocinfer::gdn_workspace_bytes(s));
+  q.memset(d_ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
   {  // ramp the clocks: ~0.3 s of back-to-back work before measuring
     s.T = 1, s.NS = 8;
-    b70::GdnArgs a{};
+    crocinfer::GdnArgs a{};
     a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
     a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
     a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
@@ -456,7 +456,7 @@ int timing(sycl::queue& q, int iters) {
     while (std::chrono::steady_clock::now() < t_end) {
       for (int i = 0; i < 64; ++i) {
         a.conv_state = d_cs[i % L], a.state = d_S[i % L];
-        b70::gdn_forward(q, s, a);
+        crocinfer::gdn_forward(q, s, a);
       }
       q.wait();
     }
@@ -470,20 +470,20 @@ int timing(sycl::queue& q, int iters) {
     for (int ns : {2, 4, 8, 16}) {
       s.T = T, s.NS = ns;
       auto mk = [&](int layer) {
-        b70::GdnArgs a{};
+        crocinfer::GdnArgs a{};
         a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
         a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
         a.conv_state = d_cs[layer], a.state = d_S[layer], a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
         return a;
       };
-      for (int i = 0; i < L; ++i) b70::gdn_forward(q, s, mk(i));
+      for (int i = 0; i < L; ++i) crocinfer::gdn_forward(q, s, mk(i));
       q.wait();
       std::vector<sycl::event> ev;
       ev.reserve(static_cast<size_t>(iters) * L);
       for (int it = 0; it < iters; ++it)
         for (int i = 0; i < L; ++i) {
           if (kFlush) l2_flush(q);
-          ev.push_back(b70::gdn_forward(q, s, mk(i)));
+          ev.push_back(crocinfer::gdn_forward(q, s, mk(i)));
         }
       q.wait();
       double tot = 0;
@@ -498,13 +498,13 @@ int timing(sycl::queue& q, int iters) {
 }
 
 // Per-phase clocks (median over work-groups of the ticks since the group's start), last layer of 30.
-// gdn_decode vs gdn_forward (NS = 8) at T tokens (B70_T, default 1; T > 1 with the per-token
-// snapshots of a verify step) over 30 layer-sized states (B70_FLUSH as above).
+// gdn_decode vs gdn_forward (NS = 8) at T tokens (CROCINFER_T, default 1; T > 1 with the per-token
+// snapshots of a verify step) over 30 layer-sized states (CROCINFER_FLUSH as above).
 int dtiming(sycl::queue& q, int iters) {
   const int L = 30;
-  const int T = std::getenv("B70_T") ? std::atoi(std::getenv("B70_T")) : 1;
-  b70::GdnShape s{T};
-  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  const int T = std::getenv("CROCINFER_T") ? std::atoi(std::getenv("CROCINFER_T")) : 1;
+  crocinfer::GdnShape s{T};
+  const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
   std::mt19937 g(7);
   Dev dev{q};
   Inputs in = make_inputs(s, T, g);
@@ -517,12 +517,12 @@ int dtiming(sycl::queue& q, int iters) {
   std::vector<uint16_t*> d_cs(L);
   for (int i = 0; i < L; ++i) d_S[i] = dev.up(S0), d_cs[i] = dev.up(cs);
   auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(T) * Hv * D);
-  void* d_ws = dev.alloc<char>(b70::gdn_counter_bytes(s) + std::max(b70::gdn_workspace_bytes(s), b70::gdn_decode_workspace_bytes(s)));
-  q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  void* d_ws = dev.alloc<char>(crocinfer::gdn_counter_bytes(s) + std::max(crocinfer::gdn_workspace_bytes(s), crocinfer::gdn_decode_workspace_bytes(s)));
+  q.memset(d_ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
   float* d_sall = T > 1 ? dev.alloc<float>(static_cast<size_t>(T) * Hv * D * D) : nullptr;
   uint16_t* d_call = T > 1 ? dev.alloc<uint16_t>(static_cast<size_t>(T) * 3 * C) : nullptr;
   auto mk = [&](int layer) {
-    b70::GdnArgs a{};
+    crocinfer::GdnArgs a{};
     a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
     a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
     a.conv_state = d_cs[layer], a.state = d_S[layer], a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
@@ -539,11 +539,11 @@ int dtiming(sycl::queue& q, int iters) {
         if (kFlush) l2_flush(q);
         if (variant == 0) {
           s.NS = 8;
-          b70::gdn_forward(q, s, mk(i));
+          crocinfer::gdn_forward(q, s, mk(i));
         } else {
           auto a = mk(i);
-          a.workspace = static_cast<char*>(d_ws) + b70::gdn_counter_bytes(s);
-          b70::gdn_decode(q, s, a, variant);
+          a.workspace = static_cast<char*>(d_ws) + crocinfer::gdn_counter_bytes(s);
+          crocinfer::gdn_decode(q, s, a, variant);
         }
       }
     gr.end_recording(q);
@@ -571,13 +571,13 @@ int dtiming(sycl::queue& q, int iters) {
 }
 
 int phases(sycl::queue& q, int T, int NS) {
-  const int L = std::getenv("B70_L") ? std::atoi(std::getenv("B70_L")) : 30;
-  b70::GdnShape s{T};
+  const int L = std::getenv("CROCINFER_L") ? std::atoi(std::getenv("CROCINFER_L")) : 30;
+  crocinfer::GdnShape s{T};
   s.NS = NS;
-  const int C = b70::gdn_channels(s), Hv = s.Hv;
+  const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
   std::mt19937 g(7);
   Dev dev{q};
-  if (std::getenv("B70_POOL")) dev.make_pool(size_t(64) << 20);
+  if (std::getenv("CROCINFER_POOL")) dev.make_pool(size_t(64) << 20);
   Inputs in = make_inputs(s, T, g);
   std::vector<uint16_t> cw(static_cast<size_t>(C) * 4, fbf16(0.1f)), al(Hv, fbf16(0.5f)), dt(Hv, fbf16(0.f)),
       nw(D, fbf16(1.f)), cs(static_cast<size_t>(3) * C, fbf16(0.1f));
@@ -594,14 +594,14 @@ int phases(sycl::queue& q, int T, int NS) {
   std::vector<uint16_t*> d_cs(L);
   for (int i = 0; i < L; ++i) d_S[i] = dev.up(S0), d_cs[i] = dev.up(cs);
   auto* d_out = dev.alloc<uint16_t>(static_cast<size_t>(T) * Hv * D);
-  void* d_ws = dev.alloc<char>(b70::gdn_workspace_bytes(s));
-  q.memset(d_ws, 0, b70::gdn_counter_bytes(s)).wait();
+  void* d_ws = dev.alloc<char>(crocinfer::gdn_workspace_bytes(s));
+  q.memset(d_ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
   const int nwg = s.Hk * NS;
   auto* d_ts = sycl::malloc_device<uint64_t>(static_cast<size_t>(nwg) * 16, q);
   std::vector<std::vector<double>> acc(16);
   for (int rep = 0; rep < 200; ++rep) {
     for (int i = 0; i < L; ++i) {
-      b70::GdnArgs a{};
+      crocinfer::GdnArgs a{};
       a.qkv = d_qkv, a.ld_qkv = C, a.z = d_z, a.ld_z = Hv * D, a.a = d_a, a.ld_a = Hv, a.b = d_b, a.ld_b = Hv;
       a.conv_w = d_cw, a.A_log = d_al, a.dt_bias = d_dt, a.norm_w = d_nw;
       a.conv_state = d_cs[i], a.state = d_S[i], a.out = d_out, a.ld_out = Hv * D, a.workspace = d_ws;
@@ -610,7 +610,7 @@ int phases(sycl::queue& q, int T, int NS) {
         a.debug_ts = d_ts;
       }
       if (kFlush) l2_flush(q);
-      b70::gdn_forward(q, s, a);
+      crocinfer::gdn_forward(q, s, a);
     }
     q.wait();
     if (rep < 100) continue;
@@ -638,11 +638,11 @@ int phases(sycl::queue& q, int T, int NS) {
 
 }  // namespace
 
-// Prefill timing: gdn_forward at T tokens, chunked vs recurrent (B70_GDN_CHUNKED=0), device time.
+// Prefill timing: gdn_forward at T tokens, chunked vs recurrent (CROCINFER_GDN_CHUNKED=0), device time.
 int ptiming(sycl::queue& q) {
   for (int T : {16, 64, 256, 1024, 4096}) {
-    b70::GdnShape s{T};
-    const int C = b70::gdn_channels(s), Hv = s.Hv;
+    crocinfer::GdnShape s{T};
+    const int C = crocinfer::gdn_channels(s), Hv = s.Hv;
     std::vector<uint16_t> hq(static_cast<size_t>(T) * C), hz(static_cast<size_t>(T) * Hv * D), ha(static_cast<size_t>(T) * Hv),
         hw(static_cast<size_t>(C) * 4), hv(Hv), hn(D), hcs(static_cast<size_t>(3) * C);
     std::mt19937 g(7);
@@ -662,26 +662,26 @@ int ptiming(sycl::queue& q) {
     float* S = sycl::malloc_device<float>(static_cast<size_t>(Hv) * D * D, q);
     q.memset(S, 0, static_cast<size_t>(Hv) * D * D * 4);
     auto* out = sycl::malloc_device<uint16_t>(static_cast<size_t>(T) * Hv * D, q);
-    void* ws = sycl::malloc_device(b70::gdn_workspace_bytes(s), q);
-    q.memset(ws, 0, b70::gdn_counter_bytes(s)).wait();
-    b70::GdnArgs a{};
+    void* ws = sycl::malloc_device(crocinfer::gdn_workspace_bytes(s), q);
+    q.memset(ws, 0, crocinfer::gdn_counter_bytes(s)).wait();
+    crocinfer::GdnArgs a{};
     a.qkv = qkv, a.ld_qkv = C, a.z = z, a.ld_z = Hv * D, a.a = ab, a.ld_a = Hv, a.b = ab, a.ld_b = Hv;
     a.conv_w = cw, a.A_log = vv, a.dt_bias = vv, a.norm_w = nw, a.conv_state = cs, a.state = S;
     a.out = out, a.ld_out = Hv * D, a.workspace = ws;
     std::printf("T=%-5d", T);
     for (const char* mode : {"1", "0"}) {
-      setenv("B70_GDN_CHUNKED", mode, 1);
+      setenv("CROCINFER_GDN_CHUNKED", mode, 1);
       if (mode[0] == '0' && T > 1024) { std::printf("  recurrent  (skipped)"); continue; }
-      b70::gdn_forward(q, s, a).wait();
+      crocinfer::gdn_forward(q, s, a).wait();
       const int iters = 10;
       auto t0 = std::chrono::steady_clock::now();
-      for (int i = 0; i < iters; ++i) b70::gdn_forward(q, s, a);
+      for (int i = 0; i < iters; ++i) crocinfer::gdn_forward(q, s, a);
       q.wait();
       const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
       std::printf("  %s %8.1f us (%6.0f tok/s per layer)", mode[0] == '1' ? "chunked  " : "recurrent", us, T / us * 1e6);
     }
     std::printf("\n");
-    unsetenv("B70_GDN_CHUNKED");
+    unsetenv("CROCINFER_GDN_CHUNKED");
     for (void* p : {static_cast<void*>(qkv), static_cast<void*>(z), static_cast<void*>(ab), static_cast<void*>(cw),
                     static_cast<void*>(vv), static_cast<void*>(nw), static_cast<void*>(cs), static_cast<void*>(S),
                     static_cast<void*>(out), ws})

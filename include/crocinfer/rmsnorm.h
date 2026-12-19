@@ -15,7 +15,7 @@
 
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct RmsNormDesc {
   int rows = 1;                  // tokens
@@ -34,4 +34,4 @@ struct RmsNormDesc {
 const char* rmsnorm_check(const RmsNormDesc& d);
 sycl::event rmsnorm(sycl::queue& q, const RmsNormDesc& d);
 
-}  // namespace b70
+}  // namespace crocinfer

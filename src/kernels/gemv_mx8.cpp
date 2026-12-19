@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// MXFP8-weight decode GEMV, see include/b70/gemv_mx8.h.
-#include "b70/gemv_mx8.h"
+// MXFP8-weight decode GEMV, see include/crocinfer/gemv_mx8.h.
+#include "crocinfer/gemv_mx8.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -39,7 +39,7 @@ SYCL_EXTERNAL mx8_f4 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, mx8_
 SYCL_EXTERNAL mx8_f8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, mx8_s8, mx8_int8, mx8_f8, int32_t);
 #endif
 
-namespace b70 {
+namespace crocinfer {
 namespace {
 
 using namespace kc;
@@ -48,12 +48,12 @@ namespace syclex = sycl::ext::oneapi::experimental;
 constexpr int kWg = 128;
 
 struct GemvMx8Params {
-  const B70_GLOBAL uint16_t* x;
-  const B70_GLOBAL uint8_t* w;
-  const B70_GLOBAL uint8_t* s;
-  B70_GLOBAL float* yf;
-  B70_GLOBAL uint16_t* yb;
-  const B70_GLOBAL float* add;
+  const CROCINFER_GLOBAL uint16_t* x;
+  const CROCINFER_GLOBAL uint8_t* w;
+  const CROCINFER_GLOBAL uint8_t* s;
+  CROCINFER_GLOBAL float* yf;
+  CROCINFER_GLOBAL uint16_t* yb;
+  const CROCINFER_GLOBAL float* add;
   int ldx, ldy, K, N, round;
   float clamp;
 };
@@ -89,7 +89,7 @@ struct GemvMx8Kernel {
   auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<16>}; }
 
   template <int UU>
-  void step(const B70_GLOBAL uint8_t* const* wrow, const B70_GLOBAL uint8_t* const* srow, const B70_GLOBAL uint16_t* xrow,
+  void step(const CROCINFER_GLOBAL uint8_t* const* wrow, const CROCINFER_GLOBAL uint8_t* const* srow, const CROCINFER_GLOBAL uint16_t* xrow,
             int i, float (&acc)[RS][M]) const {
     sycl::uint4 wv[RS][UU];
     uint32_t sv[RS][UU];
@@ -136,15 +136,15 @@ struct GemvMx8Kernel {
     const int row0 = static_cast<int>(it.get_group(0)) * ROWS + rg * RS;
     const int kslice = p.K / KSW;
     const int cpl = kslice / 256;  // 16-byte chunks per lane per row
-    const B70_GLOBAL uint8_t* wrow[RS];
-    const B70_GLOBAL uint8_t* srow[RS];
+    const CROCINFER_GLOBAL uint8_t* wrow[RS];
+    const CROCINFER_GLOBAL uint8_t* srow[RS];
 #pragma unroll
     for (int r = 0; r < RS; ++r) {
       const size_t row = static_cast<size_t>(sycl::min(row0 + r, p.N - 1));
       wrow[r] = p.w + row * p.K + ks * kslice + ln * 16;
       srow[r] = p.s + row * (p.K / 32) + (ks * kslice + ln * 16) / 32;
     }
-    const B70_GLOBAL uint16_t* xrow = p.x + ks * kslice + ln * 16;
+    const CROCINFER_GLOBAL uint16_t* xrow = p.x + ks * kslice + ln * 16;
 
     float acc[RS][M];
 #pragma unroll
@@ -155,7 +155,7 @@ struct GemvMx8Kernel {
     for (; i + U <= cpl; i += U) step<U>(wrow, srow, xrow, i, acc);
     for (; i < cpl; ++i) step<1>(wrow, srow, xrow, i, acc);
 
-    B70_LOCAL float* sm = (B70_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
 #pragma unroll
     for (int r = 0; r < RS; ++r)
 #pragma unroll
@@ -167,7 +167,7 @@ struct GemvMx8Kernel {
       float v = 0.f;
 #pragma unroll
       for (int q = 0; q < KSW; ++q) {
-        const B70_LOCAL float* src = sm + ((g * KSW + q) * (RS * M) + j) * 16;
+        const CROCINFER_LOCAL float* src = sm + ((g * KSW + q) * (RS * M) + j) * 16;
 #pragma unroll
         for (int e = 0; e < 16; ++e) v += src[e];
       }
@@ -220,12 +220,12 @@ sycl::event dispatch(sycl::queue& q, const GemvMx8Params& kp, const GemvMx8Confi
 // the products are those of the SIMT path, only the fp32 summation order differs). The sgs
 // sub-groups of a work-group sum through SLM in sub-group order, then the SIMT path's epilogue.
 struct Mx8XmxParams {
-  const B70_GLOBAL uint8_t* w;
-  const B70_GLOBAL uint8_t* s;
-  const B70_GLOBAL uint16_t* x;
-  B70_GLOBAL float* yf;
-  B70_GLOBAL uint16_t* yb;
-  const B70_GLOBAL float* add;
+  const CROCINFER_GLOBAL uint8_t* w;
+  const CROCINFER_GLOBAL uint8_t* s;
+  const CROCINFER_GLOBAL uint16_t* x;
+  CROCINFER_GLOBAL float* yf;
+  CROCINFER_GLOBAL uint16_t* yb;
+  const CROCINFER_GLOBAL float* add;
   int ldx, ldy, K, N, M, round, sgs;
   float clamp;
 };
@@ -318,7 +318,7 @@ struct Mx8XmxKernel {
     const int n0 = static_cast<int>(it.get_group(0)) * NC;
     const int kr = p.K / p.sgs, kbeg = sgi * kr, kend = kbeg + kr;
     const intptr_t wb = reinterpret_cast<intptr_t>(p.w), xb = reinterpret_cast<intptr_t>(p.x);
-    const B70_GLOBAL uint8_t* srow[NB];
+    const CROCINFER_GLOBAL uint8_t* srow[NB];
 #pragma unroll
     for (int b = 0; b < NB; ++b) srow[b] = p.s + static_cast<size_t>(sycl::min(n0 + 16 * b + ln, p.N - 1)) * (p.K / 32);
     typename V::f acc[NB];
@@ -336,8 +336,8 @@ struct Mx8XmxKernel {
                                                                              mx8_int2{(k0 + 32 * l) >> 2, n0 + 16 * b});
 #pragma unroll
       for (int b = 0; b < NB; ++b) {
-        if constexpr (NL == 4) sraw[b] = *reinterpret_cast<const B70_GLOBAL uint32_t*>(srow[b] + (k0 >> 5));
-        else if constexpr (NL == 2) sraw[b] = *reinterpret_cast<const B70_GLOBAL uint16_t*>(srow[b] + (k0 >> 5));
+        if constexpr (NL == 4) sraw[b] = *reinterpret_cast<const CROCINFER_GLOBAL uint32_t*>(srow[b] + (k0 >> 5));
+        else if constexpr (NL == 2) sraw[b] = *reinterpret_cast<const CROCINFER_GLOBAL uint16_t*>(srow[b] + (k0 >> 5));
         else sraw[b] = srow[b][k0 >> 5];
       }
 #pragma unroll
@@ -374,7 +374,7 @@ struct Mx8XmxKernel {
         for (int m = 0; m < MP; ++m) epilogue(n0, (b * MP + m) * 16 + ln, accm(b, m));
       return;
     }
-    B70_LOCAL float* sm = (B70_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL float* sm = (CROCINFER_LOCAL float*)red.template get_multi_ptr<sycl::access::decorated::no>().get();
 #pragma unroll
     for (int b = 0; b < NB; ++b)
 #pragma unroll
@@ -414,9 +414,9 @@ sycl::event dispatch_xmx(sycl::queue& q, const Mx8XmxParams& kp, const GemvMx8Co
 // reads 16 bytes (k chunk l % 4) of row n0 + l / 4 and writes 16 output columns (n chunk l % 4) of
 // row k0 + l / 4.
 struct Mx8ToKnParams {
-  const B70_GLOBAL uint8_t* w;
-  const B70_GLOBAL uint8_t* s;
-  B70_GLOBAL uint16_t* out;
+  const CROCINFER_GLOBAL uint8_t* w;
+  const CROCINFER_GLOBAL uint8_t* s;
+  CROCINFER_GLOBAL uint16_t* out;
   int N, K, ldo;
 };
 struct Mx8ToKnKernel {
@@ -425,7 +425,7 @@ struct Mx8ToKnKernel {
   void operator()(sycl::nd_item<2> it) const {
     const int l = static_cast<int>(it.get_local_id(1));
     const int n0 = static_cast<int>(it.get_group(1)) * 64, k0 = static_cast<int>(it.get_group(0)) * 64;
-    B70_LOCAL uint16_t* t = (B70_LOCAL uint16_t*)tile.template get_multi_ptr<sycl::access::decorated::no>().get();
+    CROCINFER_LOCAL uint16_t* t = (CROCINFER_LOCAL uint16_t*)tile.template get_multi_ptr<sycl::access::decorated::no>().get();
     constexpr int kPitch = 72;
     {
       const int n = n0 + l / 4, kc = k0 + (l % 4) * 16;
@@ -439,16 +439,16 @@ struct Mx8ToKnKernel {
     sycl::group_barrier(it.get_group());
     {
       const int kr = l / 4, nc = (l % 4) * 16;
-      B70_GLOBAL uint16_t* o = p.out + static_cast<size_t>(k0 + kr) * p.ldo + n0 + nc;
-      const B70_LOCAL uint16_t* src = t + kr * kPitch + nc;
+      CROCINFER_GLOBAL uint16_t* o = p.out + static_cast<size_t>(k0 + kr) * p.ldo + n0 + nc;
+      const CROCINFER_LOCAL uint16_t* src = t + kr * kPitch + nc;
       sycl::uint4 a, b;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         a[i] = static_cast<uint32_t>(src[2 * i]) | (static_cast<uint32_t>(src[2 * i + 1]) << 16);
         b[i] = static_cast<uint32_t>(src[8 + 2 * i]) | (static_cast<uint32_t>(src[8 + 2 * i + 1]) << 16);
       }
-      B70_GU4(o) = a;
-      B70_GU4(o + 8) = b;
+      CROCINFER_GU4(o) = a;
+      CROCINFER_GU4(o + 8) = b;
     }
   }
 };
@@ -582,4 +582,4 @@ sycl::event gemv_mx8(sycl::queue& q, const GemvMx8& d, const GemvMx8Config& c) {
   }
 }
 
-}  // namespace b70
+}  // namespace crocinfer

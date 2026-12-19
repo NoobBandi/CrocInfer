@@ -16,7 +16,7 @@
 #include "io/crc32c.h"
 #include "runtime/cluster.h"
 
-using namespace b70;
+using namespace crocinfer;
 
 static uint16_t f2bf(float f) {
   uint32_t u;

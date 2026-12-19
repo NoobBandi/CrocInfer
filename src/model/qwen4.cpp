@@ -9,22 +9,22 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "b70/attention.h"
-#include "b70/gdn.h"
-#include "b70/gemm.h"
-#include "b70/gemv_nk.h"
-#include "b70/linear.h"
+#include "crocinfer/attention.h"
+#include "crocinfer/gdn.h"
+#include "crocinfer/gemm.h"
+#include "crocinfer/gemv_nk.h"
+#include "crocinfer/linear.h"
 #include "model/hc_kn.h"
 #include "kernels/dev_util.h"
-#include "b70/hyper_connection.h"
-#include "b70/moe_decode.h"
-#include "b70/moe_glue.h"
-#include "b70/moe_prefill.h"
-#include "b70/ple.h"
-#include "b70/qsa.h"
-#include "b70/rmsnorm.h"
+#include "crocinfer/hyper_connection.h"
+#include "crocinfer/moe_decode.h"
+#include "crocinfer/moe_glue.h"
+#include "crocinfer/moe_prefill.h"
+#include "crocinfer/ple.h"
+#include "crocinfer/qsa.h"
+#include "crocinfer/rmsnorm.h"
 
-namespace b70::model {
+namespace crocinfer::model {
 
 using sycl::event;
 using D = Qwen4Dims;
@@ -289,12 +289,12 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     pf_in_host_[b] = sycl::malloc_host<int32_t>(3 * opt_.prefill_chunk, cl_.ctx);
     pf_emb_host_[b] = sycl::malloc_host<uint16_t>(static_cast<size_t>(opt_.prefill_chunk) * kPleDim, cl_.ctx);
   }
-  // B70_PF_COPY=0: prefill all-reduces as kernels on the compute queues (no overlap); B70_PF_PAIR=0:
-  // one micro-batch per pass; B70_PF_MIN_SPLIT: rows per micro-batch below which a pass stays whole.
-  if (const char* e = std::getenv("B70_PF_COPY"); !e || std::string(e) != "0")
+  // CROCINFER_PF_COPY=0: prefill all-reduces as kernels on the compute queues (no overlap); CROCINFER_PF_PAIR=0:
+  // one micro-batch per pass; CROCINFER_PF_MIN_SPLIT: rows per micro-batch below which a pass stays whole.
+  if (const char* e = std::getenv("CROCINFER_PF_COPY"); !e || std::string(e) != "0")
     pcx_ = std::make_unique<rt::CopyExchange>(cl_, static_cast<size_t>(opt_.prefill_chunk) * D::kHidden * 4, 4);
-  if (const char* e = std::getenv("B70_PF_PAIR")) pf_pair_ = std::string(e) != "0";
-  if (const char* e = std::getenv("B70_PF_MIN_SPLIT")) pf_min_split_ = std::max(1, std::atoi(e));
+  if (const char* e = std::getenv("CROCINFER_PF_PAIR")) pf_pair_ = std::string(e) != "0";
+  if (const char* e = std::getenv("CROCINFER_PF_MIN_SPLIT")) pf_min_split_ = std::max(1, std::atoi(e));
   for (int r = 0; r < 2; ++r) {
     rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
     rec_draft_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
@@ -782,9 +782,9 @@ void Qwen4::run_step(const int32_t* tokens, int M, const LmSampleParams& sp_in, 
 }
 
 namespace {
-// B70_SKIP=label,label: leave those sections out (timing ablation only; results are garbage).
+// CROCINFER_SKIP=label,label: leave those sections out (timing ablation only; results are garbage).
 bool skipped(const char* label) {
-  static const std::string skip = std::getenv("B70_SKIP") ? "," + std::string(std::getenv("B70_SKIP")) + "," : "";
+  static const std::string skip = std::getenv("CROCINFER_SKIP") ? "," + std::string(std::getenv("CROCINFER_SKIP")) + "," : "";
   return !skip.empty() && skip.find(std::string(",") + label + ",") != std::string::npos;
 }
 }  // namespace
@@ -1378,7 +1378,7 @@ void Qwen4::prefill(const int32_t* tokens, int n, int32_t next) {
   }
 }
 
-// Kernel all-reduce (B70_PF_COPY=0) of n elements of this rank's partial into pf.y (bf16). The sites
+// Kernel all-reduce (CROCINFER_PF_COPY=0) of n elements of this rank's partial into pf.y (bf16). The sites
 // are reused around a ring with a new tag per call (end_step): a rank starts a site's next use only
 // after the call before it, which waited for the peer's flag of that call, so the peer had finished
 // reading this site's data (in-order queues).
@@ -1707,9 +1707,9 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
   auto& R = *ranks_[0];
   auto& q = *R.q;
   q.wait();
-  // B70_FLUSH=1: read a 256 MB buffer before every call (weights and state come from DRAM, as in a
+  // CROCINFER_FLUSH=1: read a 256 MB buffer before every call (weights and state come from DRAM, as in a
   // real step); the flushes are timed alone and subtracted.
-  const bool flush = std::getenv("B70_FLUSH") != nullptr;
+  const bool flush = std::getenv("CROCINFER_FLUSH") != nullptr;
   const size_t fl_n = (size_t(256) << 20) / 16;
   sycl::uint4* fl = flush ? sycl::malloc_device<sycl::uint4>(fl_n, q) : nullptr;
   uint32_t* fl_sink = flush ? sycl::malloc_device<uint32_t>(1, q) : nullptr;
@@ -1825,4 +1825,4 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
   return out;
 }
 
-}  // namespace b70::model
+}  // namespace crocinfer::model

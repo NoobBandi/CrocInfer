@@ -33,7 +33,7 @@
 #include <string>
 #include <vector>
 
-namespace b70::gemv_kn {
+namespace crocinfer::gemv_kn {
 
 enum class Reduce : int { LastArriver = 0, TwoKernel = 1 };
 
@@ -78,4 +78,4 @@ size_t counter_words(const Desc& d, const Config& c);
 sycl::event run(sycl::queue& q, const Desc& d, const Config& c, float* scratch, uint32_t* counters,
                 std::vector<sycl::event>* events = nullptr);
 
-}  // namespace b70::gemv_kn
+}  // namespace crocinfer::gemv_kn

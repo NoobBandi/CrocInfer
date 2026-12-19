@@ -12,14 +12,14 @@ Everything builds and runs inside one pinned image (Intel oneAPI DPC++ 2026.1 wi
 host or in another image; results from other toolchains are hard to compare.
 
 ```sh
-docker/build-image.sh                     # prints the tag, b70-engine-dev:2026.1-26.35-<date>
-export B70_IMAGE=b70-engine-dev:<tag>
+docker/build-image.sh                     # prints the tag, crocinfer-dev:2026.1-26.35-<date>
+export CROCINFER_IMAGE=crocinfer-dev:<tag>
 scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j"
 ```
 
 `scripts/run.sh "<command>"` runs a command in the image with the repository mounted at `/src`.
 `CARDS` selects the cards (Level Zero indices, default `1`; `0,1` for two-card runs), and
-`B70_DOCKER_ARGS` adds docker options such as read-only mounts of a checkpoint or packs. See
+`CROCINFER_DOCKER_ARGS` adds docker options such as read-only mounts of a checkpoint or packs. See
 [README.md](README.md) for converting checkpoints and serving.
 
 ## Tests
@@ -34,8 +34,8 @@ labelled, so a subset can also be run directly with `ctest -L <label>` from the 
 - **Kernel tests** (`build/test_*`) run each kernel on a B70 and compare it with a CPU reference;
   most of them also time the kernel. Run the tests of every kernel you touch, and report the timing
   before and after for a performance change.
-- **Model checks** compare the full forward passes with reference activations (`b70-run --oracle`,
-  `b70-nano-check --full`, `ref/`). They need the checkpoint, packs and reference dumps; run them for
+- **Model checks** compare the full forward passes with reference activations (`crocinfer-run --oracle`,
+  `crocinfer-nano-check --full`, `ref/`). They need the checkpoint, packs and reference dumps; run them for
   changes to `src/model/` or to numerics shared by the models.
 - Some Python checkers in `tests/` (tokenizer, parsers, image preprocessing, packs) compare the C++
   code with the models' own Python code or with vLLM. Their docstrings say which image they need.
@@ -58,7 +58,7 @@ Please state in the pull request which tests you ran and on what hardware.
   Python, shell, CMake and Dockerfiles. Vendored third-party files under `third_party/` keep their own
   license. Code copied or translated from another project needs a comment naming its origin and
   license, and an entry in [NOTICE](NOTICE); its license must be compatible with Apache-2.0.
-- Kernel interfaces in `include/b70/` take raw device pointers, shapes and a `sycl::queue`, and do no
+- Kernel interfaces in `include/crocinfer/` take raw device pointers, shapes and a `sycl::queue`, and do no
   allocation inside. New kernels come with a test against a CPU reference.
 
 ## Commits and pull requests

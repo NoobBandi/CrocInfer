@@ -38,7 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace b70 {
+namespace crocinfer {
 
 struct GdnShape {
   int T;        // tokens in this call (1..8 decode / verify; any count for prefill)
@@ -93,4 +93,4 @@ sycl::event gdn_forward(sycl::queue& q, const GdnShape& s, const GdnArgs& a);
 size_t gdn_decode_workspace_bytes(const GdnShape& s);
 sycl::event gdn_decode(sycl::queue& q, const GdnShape& s, const GdnArgs& a, int lpc = 8);
 
-}  // namespace b70
+}  // namespace crocinfer

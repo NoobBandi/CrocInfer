@@ -15,7 +15,7 @@
 #include "io/safetensors.h"  // read_file
 #include "tokenizer/pretokenize.h"
 
-namespace b70::tok {
+namespace crocinfer::tok {
 namespace {
 
 constexpr int32_t kNumReservedSpecial = 276;  // tokenization_qwen4.py num_reserved_special_tokens
@@ -410,4 +410,4 @@ std::string StreamDecoder::finish() {
   return out;
 }
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

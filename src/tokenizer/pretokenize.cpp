@@ -3,7 +3,7 @@
 
 #include <algorithm>
 
-namespace b70::tok {
+namespace crocinfer::tok {
 namespace {
 
 struct CatRange {
@@ -54,7 +54,7 @@ size_t whitespace_match(size_t i, size_t e, size_t n, IsNl is_nl_at) {
 
 }  // namespace
 
-const char* unicode_version() { return B70_UNICODE_VERSION; }
+const char* unicode_version() { return CROCINFER_UNICODE_VERSION; }
 
 bool is_white_space(uint32_t cp) {
   // Unicode White_Space property (PropList.txt), what the regex crate uses for \s.
@@ -270,4 +270,4 @@ void pretokenize_tekken(std::string_view text, std::vector<std::pair<size_t, siz
   }
 }
 
-}  // namespace b70::tok
+}  // namespace crocinfer::tok

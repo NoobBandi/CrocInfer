@@ -15,7 +15,7 @@
 
 #include <cstdint>
 
-namespace b70::nano {
+namespace crocinfer::nano {
 
 constexpr float kWiScale = 0.044194173824159216f;  // 128^-0.5 * 4^-0.5
 
@@ -86,4 +86,4 @@ struct ScoreLaunch {
 // group; row groups whose last row sees at most 2048 positions are skipped.
 sycl::event submit_scores(sycl::queue& q, const ScoreLaunch& s);
 
-}  // namespace b70::nano
+}  // namespace crocinfer::nano
