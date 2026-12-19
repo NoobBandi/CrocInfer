@@ -36,6 +36,7 @@
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -46,7 +47,10 @@
 #include <string>
 #include <vector>
 
+#include "b70/nano_mqa.h"
+#include "b70/qsa.h"
 #include "io/json.h"
+#include "io/pack_reader.h"
 #include "model/nano.h"
 #include "model/qwen4.h"
 #include "model/qwen4_vision.h"
@@ -68,6 +72,19 @@ std::string arg(int argc, char** argv, const std::string& key, const std::string
   for (int i = 1; i + 1 < argc; ++i)
     if (key == argv[i]) return argv[i + 1];
   return def;
+}
+
+int int_arg(int argc, char** argv, const std::string& key, int def) {
+  const std::string v = arg(argc, argv, key, std::to_string(def));
+  size_t used = 0;
+  int x = 0;
+  try {
+    x = std::stoi(v, &used);
+  } catch (const std::exception&) {
+    used = 0;
+  }
+  if (used == 0 || used != v.size()) throw std::runtime_error(key + ": expected an integer, got '" + v + "'");
+  return x;
 }
 
 struct BadRequest : std::runtime_error {
@@ -901,6 +918,8 @@ void on_signal(int) {
 
 // config.json: Qwen4; params.json + tekken.json without config.json: NemoChonk Nano.
 Arch detect_arch(const std::string& dir) {
+  if (!std::filesystem::is_directory(dir))
+    throw std::runtime_error("model directory " + dir + " not found (--model: the checkpoint directory)");
   auto exists = [&](const char* f) { return std::ifstream(dir + "/" + f).good(); };
   if (exists("config.json")) return Arch::Qwen4;
   if (exists("params.json") && exists("tekken.json")) return Arch::Nano;
@@ -922,12 +941,12 @@ int run_server(Server& s, const std::string& host, int port, const std::function
 }
 
 int run_nano(int argc, char** argv, const std::string& packs, const std::string& model_dir, const std::string& host,
-             int port) {
+             int port, int capacity) {
   const auto tk = tok::Tokenizer::from_dir(model_dir);
-  rt::Cluster cl(2, false);
   model::NanoOptions opt;
-  opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
-  opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
+  opt.capacity = capacity;
+  opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
+  rt::Cluster cl(2, false);
   model::Nano nano(cl, packs, opt);
   std::fprintf(stderr, "loaded in %.1f s\n", nano.load_seconds());
   NanoEngine eng(nano);
@@ -937,7 +956,7 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   s.defaults.temperature = 1.0f, s.defaults.top_p = 1.0f, s.defaults.top_k = 0, s.defaults.min_p = 0.005f;
   s.spec = arg(argc, argv, "--spec", "1") != "0";
   s.reuse = arg(argc, argv, "--reuse", "1") != "0";
-  eng.spec_cfg.drafts = std::stoi(arg(argc, argv, "--drafts", std::to_string(eng.spec_cfg.drafts)));
+  eng.spec_cfg.drafts = int_arg(argc, argv, "--drafts", eng.spec_cfg.drafts);
   std::fprintf(stderr, "speculative decoding: %s\n",
                s.spec ? ("MTP, " + std::to_string(eng.spec_cfg.drafts) + " drafts per cycle").c_str() : "off");
   return run_server(s, host, port);
@@ -947,29 +966,48 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
 
 int main(int argc, char** argv) {
   const std::string packs = arg(argc, argv, "--packs"), model_dir = arg(argc, argv, "--model");
-  if (packs.empty() || model_dir.empty()) {
-    std::fprintf(stderr,
+  bool help = false;
+  for (int i = 1; i < argc; ++i) help |= std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h";
+  if (help || packs.empty() || model_dir.empty()) {
+    std::fprintf(help ? stdout : stderr,
                  "usage: b70-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
-                 "                 [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]\n"
-                 "                 [--images 1] [--image-max-pixels 4194304]\n");
-    return 2;
+                 "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
+                 "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
+                 "                 NemoChonk Nano: [--drafts 2]\n"
+                 "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"
+                 "  --packs     directory with qwen4-35b-a3b.{rank0,rank1,host}.b70pack or\n"
+                 "              nano-95b-a7b.{rank0,rank1,host}.b70pack (made by b70-pack)\n"
+                 "  --capacity  context length in tokens: a multiple of 64, at most %d (Qwen4) or %d (Nano)\n"
+                 "Needs two Arc Pro B70 cards (ONEAPI_DEVICE_SELECTOR=level_zero:0,1).\n",
+                 kQsaMaxCapacity, kNanoMaxCapacity);
+    return help ? 0 : 2;
   }
   try {
     const std::string host = arg(argc, argv, "--host", "127.0.0.1");
-    const int port = std::stoi(arg(argc, argv, "--port", "8000"));
-    if (detect_arch(model_dir) == Arch::Nano) return run_nano(argc, argv, packs, model_dir, host, port);
+    const int port = int_arg(argc, argv, "--port", 8000);
+    if (port < 1 || port > 65535) throw std::runtime_error("--port " + std::to_string(port) + ": must be 1..65535");
+    const Arch arch = detect_arch(model_dir);
+    // Argument and file checks before any GPU work, so that mistakes fail in a second.
+    const int capacity = int_arg(argc, argv, "--capacity", 8192);
+    const int max_capacity = arch == Arch::Nano ? kNanoMaxCapacity : kQsaMaxCapacity;
+    if (capacity < 64 || capacity % 64 || capacity > max_capacity)
+      throw std::runtime_error("--capacity " + std::to_string(capacity) + ": must be a multiple of 64 in 64.." +
+                               std::to_string(max_capacity) + " for " +
+                               (arch == Arch::Nano ? "NemoChonk Nano" : "Qwen4-35B-A3B"));
+    io::require_pack_set(packs, arch == Arch::Nano ? "nano-95b-a7b" : "qwen4-35b-a3b");
+    if (arch == Arch::Nano) return run_nano(argc, argv, packs, model_dir, host, port, capacity);
     const auto tk = tok::Tokenizer::from_dir(model_dir);
-    rt::Cluster cl(2, false);
     model::Qwen4Options opt;
-    opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
-    opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
+    opt.capacity = capacity;
+    opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
+    rt::Cluster cl(2, false);
     model::Qwen4 qwen(cl, packs, opt);
     std::fprintf(stderr, "loaded in %.1f s\n", qwen.load_seconds());
     Qwen4Engine eng(qwen);
     // Vision tower on both cards: each encodes into its own feature buffer (a few ms per image beats
     // a peer copy of the features). One image at a time, up to --image-max-pixels.
     const bool images = arg(argc, argv, "--images", "1") != "0";
-    const int64_t max_pixels = std::stoll(arg(argc, argv, "--image-max-pixels", "4194304"));
+    const int64_t max_pixels = int_arg(argc, argv, "--image-max-pixels", 4194304);
     const int max_patches = static_cast<int>(std::min<int64_t>(max_pixels / 256, 4 * opt.image_tokens));
     std::vector<std::unique_ptr<model::Qwen4Vision>> vis;
     std::vector<uint16_t*> patch_dev;
@@ -978,6 +1016,9 @@ int main(int argc, char** argv) {
       for (int r = 0; r < cl.world(); ++r) {
         vis.push_back(std::make_unique<model::Qwen4Vision>(cl.q[r], model_dir, max_patches));
         patch_dev.push_back(sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(max_patches) * 1536, cl.q[r]));
+        if (!patch_dev.back())
+          throw std::runtime_error(rt::device_alloc_error("vision", r, static_cast<size_t>(max_patches) * 1536 * 2, false) +
+                                   "; --images 0 turns image input off");
       }
       std::fprintf(stderr, "vision tower loaded in %.1f s (up to %d patches per image)\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count(), max_patches);
@@ -986,7 +1027,7 @@ int main(int argc, char** argv) {
     s.end_ids = {tk.eos_id(), tk.pad_id()};  // <|im_end|>, <|endoftext|>
     s.spec = arg(argc, argv, "--spec", "1") != "0";
     s.reuse = arg(argc, argv, "--reuse", "1") != "0";
-    eng.spec_cfg.max_draft = std::stoi(arg(argc, argv, "--max-draft", std::to_string(eng.spec_cfg.max_draft)));
+    eng.spec_cfg.max_draft = int_arg(argc, argv, "--max-draft", eng.spec_cfg.max_draft);
     s.image_tokens = opt.image_tokens;
     if (images)
       s.encode_image = [&](const Server::Image& im, int row) {

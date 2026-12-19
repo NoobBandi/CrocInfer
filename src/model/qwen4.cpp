@@ -82,7 +82,7 @@ struct Qwen4::Rank {
   template <typename T>
   T* dev(size_t n) {
     T* p = sycl::malloc_device<T>(n, *q);
-    if (!p) throw std::runtime_error("Qwen4: device allocation failed");
+    if (!p) throw std::runtime_error(rt::device_alloc_error("Qwen4", r, n * sizeof(T)));
     owned.push_back(p);
     return p;
   }
@@ -274,10 +274,13 @@ struct Qwen4::Rank {
 
 Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& opt) : cl_(cl), opt_(opt) {
   if (cl_.world() != 2) throw std::runtime_error("Qwen4: needs two ranks");
-  if (opt_.capacity % 64 || opt_.capacity > kQsaMaxCapacity) throw std::runtime_error("Qwen4: bad capacity");
+  if (opt_.capacity < 64 || opt_.capacity % 64 || opt_.capacity > kQsaMaxCapacity)
+    throw std::runtime_error("Qwen4: capacity " + std::to_string(opt_.capacity) + " must be a multiple of 64 in 64.." +
+                             std::to_string(kQsaMaxCapacity));
   if (opt_.prefill_chunk < 8 || opt_.prefill_chunk > 8192) throw std::runtime_error("Qwen4: prefill_chunk must be 8..8192");
   auto t0 = std::chrono::steady_clock::now();
   const std::string prefix = pack_dir + "/qwen4-35b-a3b.";
+  io::require_pack_set(pack_dir, "qwen4-35b-a3b");
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   // sites: 2 per layer, the sampling barrier, then the MTP layer's two all-reduces and barrier
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * D::kHidden, 2 * D::kLayers + 4);
