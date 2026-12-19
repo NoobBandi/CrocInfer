@@ -10,7 +10,8 @@
 //                                      blocks 0 and 4 for both TP = 2 ranks, inputs from the dumped
 //                                      pre-conv activations, weights from the checkpoint
 //   test_gdp time [iters]              decode per layer per rank (T = 1..8, device time and graph wall
-//                                      over 64 layer-sized states; B70_FLUSH=1 flushes L2 first)
+//                                      over 64 layer-sized states; B70_FLUSH=1 flushes L2 first,
+//                                      B70_H=24 times the whole layer on one card)
 //   test_gdp ptime                     prefill tokens/s per layer per rank
 //
 // Metric: rel_rms = sqrt(sum (x - ref)^2 / sum ref^2). The bf16 output alone costs ~1.6e-3 (round to
@@ -624,7 +625,7 @@ void l2_flush(sycl::queue& q) {
 int timing(sycl::queue& q, int iters) {
   namespace syclex = sycl::ext::oneapi::experimental;
   const bool flush = std::getenv("B70_FLUSH") != nullptr;
-  const int H = 12, C = chans(H), L = 64;  // 64 x 393 KB of state: more than the L2
+  const int H = std::getenv("B70_H") ? std::atoi(std::getenv("B70_H")) : 12, C = chans(H), L = 64;  // 64 x 393 KB: more than L2
   std::mt19937 g(7);
   Weights w = make_weights(H, g);
   Inputs in = make_inputs(H, 8, g);
