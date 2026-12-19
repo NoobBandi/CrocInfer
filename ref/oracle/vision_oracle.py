@@ -29,12 +29,14 @@ import numpy as np
 import torch
 
 CASES = {
-    # name: list of (t, h, w) grids, one per image (images of t = 1; the frame is doubled into
-    # the temporal patch as the image processor does)
+    # name: list of (t, h, w) grids, one per image or video (the frame is doubled into the temporal
+    # patch as the image processor does for images)
     "sq32": [(1, 32, 32)],
     "r24x40": [(1, 24, 40)],
     "batch2": [(1, 16, 20), (1, 28, 12)],
     "sq64": [(1, 64, 64)],
+    # a video of t = 2 temporal patches (each its own attention segment) followed by an image
+    "video2": [(2, 16, 20), (1, 12, 12)],
 }
 
 
@@ -120,9 +122,9 @@ def main():
         grids = CASES[case]
         rows = []
         for ii, (t, h, w) in enumerate(grids):
-            assert t == 1
-            img = synth_image(h * 16, w * 16, seed=1000 * list(CASES).index(case) + ii + 1)
-            rows.append(patchify(img))
+            for f in range(t):  # one synthetic image per temporal patch (frames doubled as for images)
+                img = synth_image(h * 16, w * 16, seed=1000 * list(CASES).index(case) + 10 * ii + f + 1)
+                rows.append(patchify(img))
         patches = torch.cat(rows, 0).to(torch.bfloat16)
         grid = torch.tensor(grids, dtype=torch.int64)
         d = os.path.join(args.out, case + ("_f32" if args.fp32 else ""))

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 #include "b70/gemm.h"
 #include "io/safetensors.h"
@@ -130,10 +132,16 @@ Qwen4Vision::Qwen4Vision(sycl::queue& q, const std::string& model_dir, int max_p
       host.resize(n);
       const int64_t R = pc.rows, C = pc.cols;
       constexpr int64_t B = 64;
-      for (int64_t r0 = 0; r0 < R; r0 += B)
-        for (int64_t c0 = 0; c0 < C; c0 += B)
-          for (int64_t r = r0; r < std::min(R, r0 + B); ++r)
-            for (int64_t c = c0; c < std::min(C, c0 + B); ++c) host[c * R + r] = src[r * C + c];
+      const int nt = static_cast<int>(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, 16u));
+      std::vector<std::thread> th;
+      for (int ti = 0; ti < nt; ++ti)
+        th.emplace_back([&, ti] {
+          for (int64_t r0 = ti * B; r0 < R; r0 += nt * B)
+            for (int64_t c0 = 0; c0 < C; c0 += B)
+              for (int64_t r = r0; r < std::min(R, r0 + B); ++r)
+                for (int64_t c = c0; c < std::min(C, c0 + B); ++c) host[c * R + r] = src[r * C + c];
+        });
+      for (auto& t : th) t.join();
       q.memcpy(wmem_ + pc.off, host.data(), n * 2).wait();
     } else {
       q.memcpy(wmem_ + pc.off, src, n * 2).wait();
