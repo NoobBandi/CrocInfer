@@ -167,7 +167,15 @@ Test model: Qwen4-35B-A3B-FP8 (official safetensors, block 128x128 e4m3), two ca
   and 256K tokens (0.1, 0.5, 0.9). Prefill 5103 / 3870 / 3285 tok/s at 32K / 140K / 256K (78 s for
   256K tokens); decode after a 256K prompt 184 tok/s (1000 tokens, MTP). Prompts over the capacity get
   HTTP 400.
-  Open before G4: image input (vision encoder).
+  Image input (2026-12-19): OpenAI image_url / image parts (data: URLs; PNG, JPEG, GIF, BMP) through
+  src/vision (CPU preprocessing, bit-identical to Qwen2VLImageProcessorFast except JPEG decoding) and
+  the 27-block vision tower on each card (src/model/qwen4_vision; 18 / 82 / 603 ms for 1024 / 4096 /
+  16384 patches, merged output at the bf16 floor against HF, 2e-2 rel_rms), M-RoPE rotary rows per
+  slot and image features over the prefill embeddings. Against the HF text model on an image prompt
+  (`b70-run --image-check`): 2 of 32 teacher-forced steps differ, both at near ties; the free-running
+  sentences agree. Through b70-serve: a 280-token image runs in 58 ms encode + 0.10 s prefill; prefix
+  reuse keys on image hashes (a later turn reuses the image, another image does not). Text speed
+  unchanged (spec-bench 165.9 / 151.3 / 240.1). Open: WebP, http(s) image URLs, video.
 
 ## Oracle
 
