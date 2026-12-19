@@ -614,9 +614,9 @@ even at "low".
 
 ## 14. Reference results (`ref/nano`)
 
-Every run is CPU only, inside `qwen4-vllm-xpu:dflash2-20261204` (torch 2.15), with 12
-threads, fp32 compute and MXFP8-dequantized weights. The prompts use system "You are a
-helpful assistant." and reasoning effort low.
+Every run is CPU only, with torch 2.15 and mistral_common 1.13 (the versions
+`ref/requirements.txt` pins), 12 threads, fp32 compute and MXFP8-dequantized weights. The
+prompts use system "You are a helpful assistant." and reasoning effort low.
 
 ### Unit cross-checks
 
