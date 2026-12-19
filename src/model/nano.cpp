@@ -296,7 +296,13 @@ struct Nano::Rank {
     GemvMx8 d;
     d.M = M, d.K = m.K, d.N = m.N, d.x = x, d.ldx = ldx, d.w = m.w, d.s = m.s, d.y = y, d.ldy = ldy, d.y_bf16 = y_bf16;
     d.act_clamp = act, d.add = add;
-    const auto c = gemv_mx8_choose(d);
+    // One row at a time takes the XMX kernel too (its K split depends on N and K only), so a row's
+    // sum has the same bits in a plain step and in a speculative verify step: speculation then never
+    // changes the greedy output. Costs ~1-2 % of an M = 1 step against the SIMT kernel.
+    GemvMx8 d2 = d;
+    d2.M = std::max(M, 2);
+    auto c = gemv_mx8_choose(d2);
+    if (!c.xmx || !gemv_mx8_supported(d, c)) c = gemv_mx8_choose(d);
     if (!gemv_mx8_supported(d, c)) throw std::runtime_error("Nano: gemv_mx8 unsupported shape");
     gemv_mx8(*q, d, c);
   }
