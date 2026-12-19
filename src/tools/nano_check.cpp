@@ -2,6 +2,7 @@
 // Block-by-block check of the Nano forward against the reference dumps (ref/nano).
 //
 //   b70-nano-check --packs DIR --dump ref/dumps/nano/en [--rows 8] [--core-from-dump] [--mtp]
+//                  [--full [--gen N]]
 //
 // --core-from-dump: every mixer's core output (the wo input: GDP gdp.norm_out, MQA attn.out, this
 // rank's columns) comes from the dump's prefill rows, so the residual, wo, router, experts, dense /
@@ -10,6 +11,9 @@
 // (mtp/teacher), its attention core from the dump as well; compares the draft with drafts.npy.
 // Prints the relative error of every probed tensor against the dump rows and the router overlap
 // (selected experts compared as sets; flips at near-ties are expected, see NANO_ARCH 13.9).
+// --full: the whole prompt through the engine's own mixers in steps of --rows rows (every probe
+// against its prompt row), then N generated tokens teacher-forced one per step: greedy agreement
+// and the logits at the reference's top-20 ids (greedy_top20_*).
 
 #include <algorithm>
 #include <cmath>
@@ -56,7 +60,8 @@ std::vector<float> dump_rows(const std::string& path, int64_t row0, int n, int64
 int main(int argc, char** argv) {
   std::string packs, dump;
   int rows = 8;
-  bool core_dump = false, mtp = false;
+  bool core_dump = false, mtp = false, full = false;
+  int gen = 32;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--packs" && i + 1 < argc) packs = argv[++i];
@@ -64,8 +69,10 @@ int main(int argc, char** argv) {
     else if (a == "--rows" && i + 1 < argc) rows = std::atoi(argv[++i]);
     else if (a == "--core-from-dump") core_dump = true;
     else if (a == "--mtp") mtp = true;
+    else if (a == "--full") full = true;
+    else if (a == "--gen" && i + 1 < argc) gen = std::atoi(argv[++i]);
     else {
-      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp]\n");
+      std::fprintf(stderr, "usage: b70-nano-check --packs DIR --dump DIR [--rows N] [--core-from-dump] [--mtp] [--full [--gen N]]\n");
       return 2;
     }
   }
@@ -113,7 +120,9 @@ int main(int argc, char** argv) {
 
     std::map<std::string, std::pair<double, std::string>> worst;
     int route_rows = 0, route_same = 0;
+    bool probing = true;
     nano.set_probe([&](int b, const char* name, int M, int width, char dt, const void* devp, sycl::queue& q) {
+      if (!probing) return;
       const std::string fn = fname(b, name);
       std::vector<uint8_t> raw(static_cast<size_t>(M) * width * 4);
       q.memcpy(raw.data(), devp, static_cast<size_t>(M) * width * (dt == 'b' ? 2 : 4)).wait();
@@ -146,7 +155,7 @@ int main(int argc, char** argv) {
         num += d * d, den += static_cast<double>(want[i]) * want[i];
       }
       const double rel = std::sqrt(num / std::max(den, 1e-30));
-      std::printf("%-26s rel %.2e\n", fn.c_str(), rel);
+      if (!full) std::printf("%-26s rel %.2e\n", fn.c_str(), rel);
       auto& s = worst[name];
       if (rel > s.first) s = {rel, fn};
     });
@@ -158,7 +167,48 @@ int main(int argc, char** argv) {
       route_rows = route_same = 0;
     };
 
-    if (!mtp) {
+    if (full) {
+      const auto t20i = oracle::to_i64(oracle::load_npy(dump + "/greedy_top20_ids.npy"));
+      const auto t20l = oracle::to_float(oracle::load_npy(dump + "/greedy_top20_logits.npy"));
+      const int ngen = static_cast<int>(t20l.size() / 20);
+      gen = std::min(gen, std::min(ngen - 1, static_cast<int>(seq.size()) - prompt - 1));
+      std::vector<float> logits(static_cast<size_t>(rows) * NanoDims::kVocab);
+      int agree = 0, total = 0;
+      double worst_abs = 0;
+      // row i of greedy_top20: the logits that chose generated token i
+      auto score = [&](const float* l, int i, int32_t got) {
+        const int64_t want = seq[prompt + i];
+        double mx = 0;
+        for (int j = 0; j < 20; ++j)
+          mx = std::max(mx, static_cast<double>(std::fabs(l[t20i[static_cast<size_t>(i) * 20 + j]] - t20l[static_cast<size_t>(i) * 20 + j])));
+        worst_abs = std::max(worst_abs, mx);
+        total++;
+        if (got == want) {
+          agree++;
+        } else {
+          std::printf("  gen %3d: engine %d, reference %lld (reference margin %.3f, engine logit gap %.3f), max |dlogit| %.3f\n", i,
+                      got, static_cast<long long>(want), t20l[static_cast<size_t>(i) * 20] - t20l[static_cast<size_t>(i) * 20 + 1],
+                      l[want] - l[got], mx);
+        }
+      };
+      std::vector<int32_t> next(rows);
+      for (int c = 0; c < prompt; c += rows) {
+        const int n = std::min(rows, prompt - c);
+        std::vector<int32_t> tok(seq.begin() + c, seq.begin() + c + n);
+        probe_row0 = c;
+        nano.step(tok.data(), n, next.data(), logits.data());
+        if (c + n == prompt) score(logits.data() + static_cast<size_t>(n - 1) * NanoDims::kVocab, 0, next[n - 1]);
+      }
+      report();
+      probing = false;
+      for (int i = 0; i < gen; ++i) {
+        const int32_t tok = static_cast<int32_t>(seq[prompt + i]);
+        nano.step(&tok, 1, next.data(), logits.data());
+        score(logits.data(), i + 1, next[0]);
+      }
+      std::printf("greedy agreement: %d/%d (prompt end + %d teacher-forced decode steps), max |dlogit| at the reference top-20: %.3f\n",
+                  agree, total, gen, worst_abs);
+    } else if (!mtp) {
       if (core_dump)
         for (int b = 0; b < NanoDims::kBlocks; ++b) {
           if (nano.blocks()[b].gdp) load_core(b, pf + fname(b, "gdp.norm_out") + ".npy", 0, rows, 1536);

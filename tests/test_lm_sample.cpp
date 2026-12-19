@@ -46,10 +46,16 @@ int ref_sample(const float* lg, const std::vector<int>& ord, const b70::LmSample
   const float s0 = lg[ord[0]] / T;
   int K = V;
   double denom = 0;
+  if (p.min_p > 0.0f) {  // vLLM order: min_p before top-k / top-p
+    const float thr = s0 + std::log(p.min_p);
+    K = 1;
+    while (K < V && lg[ord[K]] / T >= thr) ++K;
+  }
   if (p.top_k > 0) {
     const float kth = lg[ord[std::min(p.top_k, V) - 1]];
-    K = 0;
-    while (K < V && lg[ord[K]] >= kth) ++K;
+    int Kk = 0;
+    while (Kk < V && lg[ord[Kk]] >= kth) ++Kk;
+    K = std::min(K, Kk);
   }
   for (int i = 0; i < K; ++i) denom += std::exp(static_cast<double>(lg[ord[i]] / T - s0));
   int K2 = K;
@@ -173,15 +179,18 @@ int check(sycl::queue& q) {
     float T;
     int k;
     float p;
+    float min_p = 0.0f;
   } cases[] = {{0.f, 20, 0.95f}, {1.0f, 20, 0.95f}, {0.7f, 20, 0.8f}, {1.5f, 50, 1.0f}, {1.0f, 1, 0.95f},
-               {1.0f, 0, 0.5f}, {1.0f, 64, 0.99f}, {2.0f, 30, 0.3f}, {5.0f, 0, 0.95f}, {1.0f, 100, 0.99f}};
+               {1.0f, 0, 0.5f}, {1.0f, 64, 0.99f}, {2.0f, 30, 0.3f}, {5.0f, 0, 0.95f}, {1.0f, 100, 0.99f},
+               // min_p (NemoChonk's recommended T 1, top_p 1, min_p 0.005), alone and with top-k / top-p
+               {1.0f, 0, 1.0f, 0.005f}, {1.0f, 0, 1.0f, 0.05f}, {0.7f, 20, 0.9f, 0.01f}, {2.0f, 0, 0.95f, 0.1f}};
   std::vector<std::vector<int>> ords;
   for (int m = 0; m < M; ++m) ords.push_back(sorted_ids(&lg[static_cast<size_t>(m) * V]));
   for (auto c : cases) {
     int bad = 0, n = 0, approx = 0, approx_needed = 0;
     for (uint64_t step = 0; step < 40; ++step) {
       b70::LmSampleParams p{};
-      p.temperature = c.T, p.top_k = c.k, p.top_p = c.p, p.seed = 1234, p.step = step;
+      p.temperature = c.T, p.top_k = c.k, p.top_p = c.p, p.min_p = c.min_p, p.seed = 1234, p.step = step;
       d.run(p);
       auto tok = tu::download(q, d.tok, M);
       auto fl = tu::download(q, d.fl, M);
@@ -194,8 +203,8 @@ int check(sycl::queue& q) {
         ++n;
       }
     }
-    std::printf("T %.1f top_k %2d top_p %.2f: %d / %d tokens differ from the full-vocab reference (exact-flagged), "
-                "%d flagged approximate\n", c.T, c.k, c.p, bad, n, approx);
+    std::printf("T %.1f top_k %2d top_p %.2f min_p %.3f: %d / %d tokens differ from the full-vocab reference "
+                "(exact-flagged), %d flagged approximate\n", c.T, c.k, c.p, c.min_p, bad, n, approx);
     ok &= bad == 0;
   }
 

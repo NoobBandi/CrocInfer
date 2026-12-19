@@ -39,6 +39,10 @@ struct LmSampleParams {
   float temperature = 1.0f;  // <= 0: greedy (argmax, ties to the lower id)
   int top_k = 20;            // <= 0: disabled
   float top_p = 0.95f;       // >= 1: disabled
+  // min_p (vLLM order: before top-k / top-p): keep tokens with p >= min_p * p_max. 0: disabled.
+  // With min_p the kept set is renormalised over the candidates (exact while a rank's last
+  // candidate falls below the threshold; else flags bit 0).
+  float min_p = 0.0f;
   uint64_t seed = 0;
   uint64_t step = 0;         // decode step counter (part of the RNG counter)
   // Optional device word added to `step` when the kernel runs (a captured SYCL graph keeps the

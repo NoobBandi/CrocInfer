@@ -260,7 +260,7 @@ struct SampleParams {
   const B70_GLOBAL uint32_t* rb;
   B70_GLOBAL int32_t* token;
   B70_GLOBAL uint32_t* flags;
-  float temp, top_p;
+  float temp, top_p, min_p;
   int top_k;
   uint64_t seed, step;
   const B70_GLOBAL uint32_t* step_dev;
@@ -321,15 +321,28 @@ struct SampleKernel {
     uint32_t fl = 0;
     const float T = p.temp;
     const float s0 = sv[0] / T;
-    // top-k: keep every score >= the k-th largest
+    const float la = sycl::bit_cast<float>(ra[4 + na - 1]), lb = sycl::bit_cast<float>(rb[4 + nb - 1]);
+    // min_p: keep p_i >= min_p * p_max, i.e. s_i >= s_0 + log(min_p)
     int K = n;
+    const bool minp = p.min_p > 0.0f;
+    if (minp) {
+      const float thr = s0 + sycl::log(p.min_p);
+      K = 1;
+      while (K < n && sv[K] / T >= thr) ++K;
+      if (la / T >= thr || lb / T >= thr) fl |= 1u;  // the kept set may extend past the candidates
+    }
+    // top-k: keep every score >= the k-th largest
     float denom;
-    if (p.top_k > 0) {
-      const float kth = sv[sycl::min(p.top_k, n) - 1];
-      K = 0;
-      while (K < n && sv[K] >= kth) ++K;
-      const float la = sycl::bit_cast<float>(ra[4 + na - 1]), lb = sycl::bit_cast<float>(rb[4 + nb - 1]);
-      if (la >= kth || lb >= kth || p.top_k > n) fl |= 1u;  // the kept set may extend past the candidates
+    if (p.top_k > 0 || minp) {
+      if (p.top_k > 0) {
+        const float kth = sv[sycl::min(p.top_k, n) - 1];
+        int Kk = 0;
+        while (Kk < n && sv[Kk] >= kth) ++Kk;
+        if (Kk <= K) {  // top-k binds: its kept set may extend past the candidates
+          K = Kk;
+          if (la >= kth || lb >= kth || p.top_k > n) fl |= 1u;
+        }
+      }
       denom = 0.0f;
       for (int i = 0; i < K; ++i) denom += sycl::exp(sv[i] / T - s0);
     } else {
@@ -349,10 +362,10 @@ struct SampleKernel {
         ++K2;
       }
       kept = before;
-      if (K2 == K && p.top_k <= 0 && before < p.top_p) fl |= 1u;
+      if (K2 == K && p.top_k <= 0 && !minp && before < p.top_p) fl |= 1u;
     } else {
       for (int i = 0; i < K; ++i) kept += sycl::exp(sv[i] / T - s0) / denom;
-      if (p.top_k <= 0) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
+      if (p.top_k <= 0 && !minp) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
     }
     const uint64_t step = p.step + (p.step_dev ? static_cast<uint64_t>(*p.step_dev) : 0u);
     const uint64_t seed =
@@ -435,7 +448,7 @@ sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32
                       int32_t* token, uint32_t* flags) {
   SampleParams p{};
   p.ra = G(rec_a), p.rb = G(rec_b), p.token = G(token), p.flags = G(flags);
-  p.temp = sp.temperature, p.top_p = sp.top_p, p.top_k = sp.top_k, p.seed = sp.seed, p.step = sp.step;
+  p.temp = sp.temperature, p.top_p = sp.top_p, p.min_p = sp.min_p, p.top_k = sp.top_k, p.seed = sp.seed, p.step = sp.step;
   p.step_dev = G(sp.step_dev);
   p.seed_dev = G(sp.seed_dev);
   p.draft = G(sp.draft);
