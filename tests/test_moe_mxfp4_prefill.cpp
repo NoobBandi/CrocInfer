@@ -200,20 +200,19 @@ Run run_prefill(Dev& d, const Routing& r, int M, bool exact, int chunk, int iter
               ev.front().get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3 / iters;
     }
     res.us = dev;
-    // kernels: lut, then per pass count, plan, gather, up, down, sum
-    double cnt = 0, plan = 0, gat = 0, up = 0, dn = 0, sum = 0;
+    // kernels: lut, then per pass hist, scan, scatter (the plan), gather, up, down, sum
+    double plan = 0, gat = 0, up = 0, dn = 0, sum = 0;
     for (size_t k = 1; k < nk; ++k) {
-      switch ((k - 1) % 6) {
-        case 0: cnt += kt[k]; break;
-        case 1: plan += kt[k]; break;
-        case 2: gat += kt[k]; break;
-        case 3: up += kt[k]; break;
-        case 4: dn += kt[k]; break;
+      switch ((k - 1) % 7) {
+        case 0: case 1: case 2: plan += kt[k]; break;
+        case 3: gat += kt[k]; break;
+        case 4: up += kt[k]; break;
+        case 5: dn += kt[k]; break;
         default: sum += kt[k]; break;
       }
     }
-    std::printf("    device %.0f us (wall %.0f): lut %.0f count %.0f plan %.0f gather %.0f up %.0f down %.0f sum %.0f\n",
-                dev, wall, kt[0], cnt, plan, gat, up, dn, sum);
+    std::printf("    device %.0f us (wall %.0f): lut %.0f plan %.0f gather %.0f up %.0f down %.0f sum %.0f\n", dev, wall,
+                kt[0], plan, gat, up, dn, sum);
   }
   sycl::free(dx, d.q);
   sycl::free(dids, d.q);

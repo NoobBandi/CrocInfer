@@ -60,11 +60,12 @@ sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMx
 // Tokens are processed in passes of at most `chunk` tokens (0: kMoeMxfp4PrefillChunk); every pass
 // reads the touched experts' weights once. The workspace scales with min(M, chunk) (about 7 KB per
 // (token, slot) row: grouped x, h and the per-slot outputs). Pass the same chunk to both calls.
-// Shape: K % 64 == 0, I % 64 == 0, topk >= 1. Pointers: weights, x, out and workspace 64-byte aligned.
+// Shape: K % 128 == 0, I % 128 == 0, topk >= 1. Pointers: weights, x, out and workspace 64-byte aligned.
 constexpr int kMoeMxfp4PrefillChunk = 2048;
 bool moe_mxfp4_prefill_supported(const MoeMxfp4Shape& s);
 size_t moe_mxfp4_prefill_workspace_bytes(const MoeMxfp4Shape& s, int chunk = 0);
-// Kernels on q (in-order queue): activation table, then per pass count, plan, gather, up, down, sum.
+// Kernels on q (in-order queue): activation table, then per pass hist, scan, scatter (the plan), gather,
+// up, down, sum.
 // Returns the last event; ev (optional) receives every launch's event.
 sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a, int chunk = 0,
                               std::vector<sycl::event>* ev = nullptr);

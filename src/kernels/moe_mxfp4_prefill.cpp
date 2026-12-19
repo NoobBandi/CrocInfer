@@ -2,8 +2,8 @@
 // Grouped MXFP4 latent MoE experts for prefill, see include/b70/moe_mxfp4.h.
 //
 // Per pass (at most `chunk` tokens, R = tokens * topk rows):
-//   count / plan : per expert, its rows in (token, slot) order and the 32-row tiles they fill; written
-//                  on the device (fixed launch sizes, no host synchronisation), as moe_prefill
+//   plan         : per expert, its rows and the 32-row tiles they fill; written on the device (fixed
+//                  launch sizes, no host synchronisation): hist, scan, scatter
 //   gather       : x rows in grouped order, K permuted inside every group of 8 (see below)
 //   up           : per tile and 16 columns of W1, x @ W1[e]^T on DPAS; act through the table -> h
 //   down         : per tile and 16 columns of W2, h @ W2[e]^T on DPAS -> y[(token, slot)] fp32
@@ -43,6 +43,8 @@ using kc::G;
 constexpr int kRB = 4;        // 8-row DPAS blocks per tile
 constexpr int kTM = 8 * kRB;  // rows per tile
 constexpr int kPlanWg = 256;
+constexpr int kPlanRows = 1024;  // rows per plan block
+constexpr int kScanWg = 1024;
 constexpr int kGemmWg = 16;   // threads per work-group (16 column blocks of one tile)
 constexpr int kLut = 65536;
 
@@ -60,7 +62,7 @@ inline size_t up64(size_t b) { return (b + 63) / 64 * 64; }
 
 struct MoeMx4PfWs {
   uint16_t* lut;
-  int32_t *counts, *meta, *list, *tile_e, *tile_r0, *tile_n;
+  int32_t *hist, *meta, *list, *tile_e, *tile_r0, *tile_n;
   uint16_t *xg, *h;
   float* y;
   size_t bytes;
@@ -80,7 +82,7 @@ MoeMx4PfWs mx4pf_layout(const MoeMxfp4Shape& s, int mc, void* base) {
   };
   MoeMx4PfWs w{};
   w.lut = reinterpret_cast<uint16_t*>(take(kLut * 2));
-  w.counts = reinterpret_cast<int32_t*>(take(static_cast<size_t>(s.E) * 4));
+  w.hist = reinterpret_cast<int32_t*>(take(static_cast<size_t>((R + kPlanRows - 1) / kPlanRows) * s.E * 4));
   w.meta = reinterpret_cast<int32_t*>(take(64));
   w.list = reinterpret_cast<int32_t*>(take(R * 4));
   w.tile_e = reinterpret_cast<int32_t*>(take(T * 4));
@@ -111,52 +113,93 @@ struct MoeMx4PfLutKernel {
   }
 };
 
-struct MoeMx4PfCountKernel {
+// Plan, three launches without host synchronisation:
+//   hist    : per block of kPlanRows rows, its per-expert row counts (SLM histogram) -> hist[b][e]
+//   scan    : one work-group: expert offsets and tiles; hist[b][e] becomes block b's first position
+//   scatter : per block, list[position] = row, positions taken by SLM atomics
+// The order of an expert's rows inside a block can differ between runs; nothing depends on it (a row's
+// result does not depend on which tile or position it gets), so the output stays bit identical.
+struct MoeMx4PfHistKernel {
   const int32_t* ids;
-  int32_t* counts;
+  int32_t* hist;
   int R, E;
+  sycl::local_accessor<int32_t, 1> h;
   void operator()(sycl::nd_item<1> it) const {
-    const int e = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
-    int c = 0;
-    for (int i = l; i < R; i += kPlanWg) c += mx4pf_clamp_e(ids[i], E) == e;
-    c = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int>());
-    if (l == 0) counts[e] = c;
+    const int b = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
+    for (int e = l; e < E; e += kPlanWg) h[e] = 0;
+    sycl::group_barrier(it.get_group());
+    const int i1 = sycl::min(R, (b + 1) * kPlanRows);
+    for (int i = b * kPlanRows + l; i < i1; i += kPlanWg) {
+      sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                       sycl::access::address_space::local_space>(h[mx4pf_clamp_e(ids[i], E)])
+          .fetch_add(1);
+    }
+    sycl::group_barrier(it.get_group());
+    for (int e = l; e < E; e += kPlanWg) hist[static_cast<size_t>(b) * E + e] = h[e];
   }
 };
 
-// Per expert e (one work-group): its rows in ascending (token, slot) order at its offset in list, and
-// its tiles at its tile offset.
-struct MoeMx4PfPlanKernel {
-  const int32_t* ids;
-  const int32_t* counts;
-  int32_t *meta, *list, *tile_e, *tile_r0, *tile_n;
-  int R, E;
+struct MoeMx4PfScanKernel {
+  int32_t *hist, *meta, *tile_e, *tile_r0, *tile_n;
+  int nb, E;
+  sycl::local_accessor<int32_t, 1> cnt, ntl;  // [E]: rows, tiles; then their exclusive scans
   void operator()(sycl::nd_item<1> it) const {
     auto grp = it.get_group();
-    const int e = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
-    int off = 0, toff = 0, tall = 0;
-    for (int j = l; j < E; j += kPlanWg) {
-      const int c = counts[j], nt = (c + kTM - 1) / kTM;
-      if (j < e) off += c, toff += nt;
-      tall += nt;
+    const int l = static_cast<int>(it.get_local_id(0));
+    for (int e = l; e < E; e += kScanWg) {
+      int c = 0;
+      for (int b = 0; b < nb; ++b) c += hist[static_cast<size_t>(b) * E + e];
+      cnt[e] = c, ntl[e] = (c + kTM - 1) / kTM;
     }
-    off = sycl::reduce_over_group(grp, off, sycl::plus<int>());
-    toff = sycl::reduce_over_group(grp, toff, sycl::plus<int>());
-    tall = sycl::reduce_over_group(grp, tall, sycl::plus<int>());
-    if (e == 0 && l == 0) meta[0] = tall;
-    int run = 0;
-    for (int base = 0; base < R; base += kPlanWg) {
-      const int i = base + l;
-      const int hit = i < R && mx4pf_clamp_e(ids[i], E) == e;
-      const int pre = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>());
-      if (hit) list[off + run + pre] = i;
-      run += sycl::reduce_over_group(grp, hit, sycl::plus<int>());
+    sycl::group_barrier(grp);
+    int32_t* cp = cnt.get_multi_ptr<sycl::access::decorated::no>().get();
+    int32_t* np = ntl.get_multi_ptr<sycl::access::decorated::no>().get();
+    const int tall = sycl::joint_reduce(grp, np, np + E, sycl::plus<int>());
+    sycl::group_barrier(grp);
+    // exclusive scans in place (inputs kept in registers by their owners)
+    int myc[4], mynt[4];
+    int k = 0;
+    for (int e = l; e < E && k < 4; e += kScanWg, ++k) myc[k] = cnt[e], mynt[k] = ntl[e];
+    sycl::group_barrier(grp);
+    sycl::joint_exclusive_scan(grp, cp, cp + E, cp, sycl::plus<int>());
+    sycl::joint_exclusive_scan(grp, np, np + E, np, sycl::plus<int>());
+    sycl::group_barrier(grp);
+    if (l == 0) meta[0] = tall;
+    k = 0;
+    for (int e = l; e < E && k < 4; e += kScanWg, ++k) {
+      int run = cnt[e];
+      for (int b = 0; b < nb; ++b) {
+        int32_t& v = hist[static_cast<size_t>(b) * E + e];
+        const int c = v;
+        v = run;
+        run += c;
+      }
+      const int off = cnt[e], toff = ntl[e];
+      for (int t = 0; t < mynt[k]; ++t) {
+        tile_e[toff + t] = e;
+        tile_r0[toff + t] = off + t * kTM;
+        tile_n[toff + t] = sycl::min(kTM, myc[k] - t * kTM);
+      }
     }
-    const int c = counts[e], nt = (c + kTM - 1) / kTM;
-    for (int t = l; t < nt; t += kPlanWg) {
-      tile_e[toff + t] = e;
-      tile_r0[toff + t] = off + t * kTM;
-      tile_n[toff + t] = sycl::min(kTM, c - t * kTM);
+  }
+};
+
+struct MoeMx4PfScatterKernel {
+  const int32_t* ids;
+  const int32_t* hist;  // first positions
+  int32_t* list;
+  int R, E;
+  sycl::local_accessor<int32_t, 1> cur;
+  void operator()(sycl::nd_item<1> it) const {
+    const int b = static_cast<int>(it.get_group(0)), l = static_cast<int>(it.get_local_id(0));
+    for (int e = l; e < E; e += kPlanWg) cur[e] = hist[static_cast<size_t>(b) * E + e];
+    sycl::group_barrier(it.get_group());
+    const int i1 = sycl::min(R, (b + 1) * kPlanRows);
+    for (int i = b * kPlanRows + l; i < i1; i += kPlanWg) {
+      const int pos = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                       sycl::access::address_space::local_space>(cur[mx4pf_clamp_e(ids[i], E)])
+                          .fetch_add(1);
+      list[pos] = i;
     }
   }
 };
@@ -179,17 +222,22 @@ struct MoeMx4PfGatherKernel {
   }
 };
 
-// out[t] = sum over the slots in order of w * y (decode's step 3).
+// out[t] = sum over the slots in order of w * y (decode's step 3), four columns per work-item.
 struct MoeMx4PfSumKernel {
   const float *tw, *y;
   float* out;
   int K, topk;
   void operator()(sycl::id<1> idx) const {
-    const int tok = static_cast<int>(idx[0]) / K, k = static_cast<int>(idx[0]) % K;
-    float acc = 0.f;
-    for (int t = 0; t < topk; ++t)
-      acc += kc::ldg(tw + tok * topk + t) * kc::ldg(y + (static_cast<size_t>(tok) * topk + t) * K + k);
-    kc::stg(out + static_cast<size_t>(tok) * K + k, acc);
+    const int K4 = K / 4;
+    const int tok = static_cast<int>(idx[0]) / K4, k = (static_cast<int>(idx[0]) % K4) * 4;
+    sycl::float4 acc(0.f);
+    for (int t = 0; t < topk; ++t) {
+      const float w = kc::ldg(tw + tok * topk + t);
+      const sycl::float4 v = kc::ldg(reinterpret_cast<const sycl::float4*>(y + (static_cast<size_t>(tok) * topk + t) * K + k));
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[c] += w * v[c];
+    }
+    kc::stg(reinterpret_cast<sycl::float4*>(out + static_cast<size_t>(tok) * K + k), acc);
   }
 };
 
@@ -239,10 +287,11 @@ template <bool UP>
 struct MoeMx4PfGemmKernel {
   MoeMx4PfGemmParams p;
 
-  inline esimd::simd<uint16_t, kTM * 16> load_a(int r0, int k) const SYCL_ESIMD_FUNCTION {
-    return esimd::load_2d<uint16_t, 16, kTM, 1, false, false>(p.a, static_cast<uint32_t>(p.Kd) * 2 - 1,
-                                                              static_cast<uint32_t>(p.R) - 1,
-                                                              static_cast<uint32_t>(p.Kd) * 2 - 1, k, r0);
+  template <int RA>
+  inline esimd::simd<uint16_t, RA * 16> load_a(int r0, int k) const SYCL_ESIMD_FUNCTION {
+    return esimd::load_2d<uint16_t, 16, RA, 1, false, false>(p.a, static_cast<uint32_t>(p.Kd) * 2 - 1,
+                                                             static_cast<uint32_t>(p.R) - 1,
+                                                             static_cast<uint32_t>(p.Kd) * 2 - 1, k, r0);
   }
   inline esimd::simd<uint32_t, 128> load_w(const uint8_t* wb, int n0, int k) const SYCL_ESIMD_FUNCTION {
     return esimd::load_2d<uint32_t, 8, 16, 1, true, false>(reinterpret_cast<const uint32_t*>(wb),
@@ -251,36 +300,33 @@ struct MoeMx4PfGemmKernel {
                                                            static_cast<uint32_t>(p.Kd) / 2 - 1, k / 8, n0);
   }
 
-  template <int S>
-  inline void step(esimd::simd<float, 128> (&acc)[kRB], esimd::simd<uint32_t, 128>& raw,
-                   esimd::simd<float, 32>& sc2, esimd::simd<uint16_t, kTM * 16>& a,
-                   int nblk) const SYCL_ESIMD_FUNCTION {
+  template <int NB, int S>
+  inline void step(esimd::simd<float, 128> (&acc)[NB], esimd::simd<uint32_t, 128>& raw, esimd::simd<float, 32>& sc2,
+                   esimd::simd<uint16_t, NB * 128>& a) const SYCL_ESIMD_FUNCTION {
     esimd::simd<uint16_t, 256> B = mx4pf_decode<S>(raw, sc2);
     esimd::simd<bf16, 256> Bb = B.template bit_cast_view<bf16>().read();
 #pragma unroll
-    for (int i = 0; i < kRB; ++i) {
-      if (i >= nblk) break;
+    for (int i = 0; i < NB; ++i) {
       esimd::simd<uint16_t, 128> A = a.template select<128, 1>(i * 128);
       acc[i] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc[i], Bb, A.template bit_cast_view<bf16>().read());
     }
   }
 
-  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-    const int g = static_cast<int>(it.get_global_id(0));
-    const int t = g / p.nbc, n0 = (g % p.nbc) * 16;
-    if (t >= p.meta[0]) return;
-    const int e = p.tile_e[t], r0 = p.tile_r0[t], nrows = p.tile_n[t];
-    const int nblk = (nrows + 7) / 8;
+  // NB 8-row blocks of the tile hold rows; K in steps of 64 (one transposed load of the 16 weight
+  // rows), the next step's weights loaded before this step's work
+  template <int NB>
+  inline void run(int e, int r0, int nrows, int n0) const SYCL_ESIMD_FUNCTION {
+    constexpr int RA = 8 * NB;
     const int KB = p.Kd / 32;
     const uint8_t* wb = p.w + static_cast<size_t>(e) * p.N * (p.Kd / 2);
     const uint8_t* sb = p.s + (static_cast<size_t>(e) * p.N + n0) * KB;
     esimd::simd<uint32_t, 16> soff(0u, static_cast<uint32_t>(KB));  // byte offset of each row's scales
 
-    esimd::simd<float, 128> acc[kRB];
+    esimd::simd<float, 128> acc[NB];
 #pragma unroll
-    for (int i = 0; i < kRB; ++i) acc[i] = 0.f;
+    for (int i = 0; i < NB; ++i) acc[i] = 0.f;
 
-    esimd::simd<uint16_t, kTM * 16> a0 = load_a(r0, 0), a1;
+    esimd::simd<uint16_t, RA * 16> a0 = load_a<RA>(r0, 0), a1;
     esimd::simd<uint32_t, 128> w0 = load_w(wb, n0, 0), w1;
     for (int k0 = 0; k0 < p.Kd; k0 += 64) {
       const bool more = k0 + 64 < p.Kd;
@@ -288,24 +334,22 @@ struct MoeMx4PfGemmKernel {
       // two scale bytes (blocks k0 / 32 and k0 / 32 + 1) per weight row
       esimd::simd<uint16_t, 16> sv = esimd::gather<uint16_t, 16>(reinterpret_cast<const uint16_t*>(sb + k0 / 32), soff);
       esimd::simd<uint32_t, 16> svu = sv;
-      esimd::simd<float, 16> s_lo = mx4pf_scale(svu & 0xFFu), s_hi = mx4pf_scale(svu >> 8);
-      esimd::simd<float, 32> sc_lo = s_lo.template replicate_vs_w_hs<16, 1, 2, 0>(0);
-      esimd::simd<float, 32> sc_hi = s_hi.template replicate_vs_w_hs<16, 1, 2, 0>(0);
-      a1 = load_a(r0, k0 + 16);
-      step<0>(acc, w0, sc_lo, a0, nblk);
-      a0 = load_a(r0, k0 + 32);
-      step<1>(acc, w0, sc_lo, a1, nblk);
-      a1 = load_a(r0, k0 + 48);
-      step<2>(acc, w0, sc_hi, a0, nblk);
-      if (more) a0 = load_a(r0, k0 + 64);
-      step<3>(acc, w0, sc_hi, a1, nblk);
+      esimd::simd<float, 32> sc_lo = mx4pf_scale(svu & 0xFFu).template replicate_vs_w_hs<16, 1, 2, 0>(0);
+      esimd::simd<float, 32> sc_hi = mx4pf_scale(svu >> 8).template replicate_vs_w_hs<16, 1, 2, 0>(0);
+      a1 = load_a<RA>(r0, k0 + 16);
+      step<NB, 0>(acc, w0, sc_lo, a0);
+      a0 = load_a<RA>(r0, k0 + 32);
+      step<NB, 1>(acc, w0, sc_lo, a1);
+      a1 = load_a<RA>(r0, k0 + 48);
+      step<NB, 2>(acc, w0, sc_hi, a0);
+      if (more) a0 = load_a<RA>(r0, k0 + 64);
+      step<NB, 3>(acc, w0, sc_hi, a1);
       w0 = w1;
     }
 
     if constexpr (UP) {
 #pragma unroll
-      for (int i = 0; i < kRB; ++i) {
-        if (i >= nblk) break;
+      for (int i = 0; i < NB; ++i) {
         // a0 = bf16(acc) as decode rounds it, then the activation table
         esimd::simd<uint32_t, 128> u = acc[i].template bit_cast_view<uint32_t>().read();
         esimd::simd<uint32_t, 128> off = ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16) * 2u;
@@ -328,8 +372,7 @@ struct MoeMx4PfGemmKernel {
       }
     } else {
 #pragma unroll
-      for (int i = 0; i < kRB; ++i) {
-        if (i >= nblk) break;
+      for (int i = 0; i < NB; ++i) {
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
           if (8 * i + r >= nrows) break;
@@ -339,12 +382,23 @@ struct MoeMx4PfGemmKernel {
       }
     }
   }
+
+  void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    const int g = static_cast<int>(it.get_global_id(0));
+    const int t = g / p.nbc, n0 = (g % p.nbc) * 16;
+    if (t >= p.meta[0]) return;
+    const int e = p.tile_e[t], r0 = p.tile_r0[t], nrows = p.tile_n[t];
+    if (nrows > 24) run<4>(e, r0, nrows, n0);
+    else if (nrows > 16) run<3>(e, r0, nrows, n0);
+    else if (nrows > 8) run<2>(e, r0, nrows, n0);
+    else run<1>(e, r0, nrows, n0);
+  }
 };
 
 }  // namespace
 
 bool moe_mxfp4_prefill_supported(const MoeMxfp4Shape& s) {
-  return s.M >= 1 && s.E >= 1 && s.topk >= 1 && s.topk <= s.E && s.K % 64 == 0 && s.I % 64 == 0 &&
+  return s.M >= 1 && s.E >= 1 && s.topk >= 1 && s.topk <= s.E && s.E <= 4 * kScanWg && s.K % 128 == 0 && s.I % 128 == 0 &&
          (s.K / 16) % kGemmWg == 0 && (s.I / 16) % kGemmWg == 0;
 }
 
@@ -372,10 +426,20 @@ sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeM
     const int R = m * topk, T = mx4pf_tiles(R, E);
     const int32_t* ids = a.topk_ids + static_cast<size_t>(t0) * topk;
 
-    rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg),
-                       MoeMx4PfCountKernel{ids, w.counts, R, E}));
-    rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(E) * kPlanWg, kPlanWg),
-                       MoeMx4PfPlanKernel{ids, w.counts, w.meta, w.list, w.tile_e, w.tile_r0, w.tile_n, R, E}));
+    const int nb = (R + kPlanRows - 1) / kPlanRows;
+    rec(q.submit([&](sycl::handler& cg) {
+      sycl::local_accessor<int32_t, 1> h(sycl::range<1>(E), cg);
+      cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nb) * kPlanWg, kPlanWg), MoeMx4PfHistKernel{ids, w.hist, R, E, h});
+    }));
+    rec(q.submit([&](sycl::handler& cg) {
+      sycl::local_accessor<int32_t, 1> c(sycl::range<1>(E), cg), n(sycl::range<1>(E), cg);
+      cg.parallel_for(sycl::nd_range<1>(kScanWg, kScanWg),
+                      MoeMx4PfScanKernel{w.hist, w.meta, w.tile_e, w.tile_r0, w.tile_n, nb, E, c, n});
+    }));
+    rec(q.submit([&](sycl::handler& cg) {
+      sycl::local_accessor<int32_t, 1> c(sycl::range<1>(E), cg);
+      cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nb) * kPlanWg, kPlanWg), MoeMx4PfScatterKernel{ids, w.hist, w.list, R, E, c});
+    }));
     rec(q.parallel_for(sycl::range<2>(static_cast<size_t>(R), static_cast<size_t>(K / 8)),
                        MoeMx4PfGatherKernel{a.x + static_cast<size_t>(t0) * K, w.list, w.xg, K, topk}));
 
@@ -388,7 +452,7 @@ sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeM
     dn.a = w.h, dn.w = a.w2, dn.s = a.s2, dn.Kd = I, dn.N = K, dn.nbc = K / 16;
     rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(T) * dn.nbc, kGemmWg), MoeMx4PfGemmKernel<false>{dn}));
 
-    last = rec(q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * K),
+    last = rec(q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * K / 4),
                               MoeMx4PfSumKernel{a.topk_w + static_cast<size_t>(t0) * topk, w.y,
                                                 a.out + static_cast<size_t>(t0) * K, K, topk}));
   }
