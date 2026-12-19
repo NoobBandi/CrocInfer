@@ -36,12 +36,15 @@
 #include "io/pack_format.h"
 #include "io/pack_reader.h"
 #include "io/safetensors.h"
+#include "tools/nano_pack_plan.h"
 #include "tools/pack_plan.h"
 
 using namespace b70;
 namespace fs = std::filesystem;
 
 namespace {
+
+bool g_nano = false;  // the model directory holds params.json (NemoChonk Nano, tools/nano_pack_plan.h)
 
 struct Args {
   std::string model, out, prefix = "qwen4-35b-a3b";
@@ -155,7 +158,7 @@ void check_coverage(const io::SafetensorsModel& m, const std::vector<std::vector
   std::vector<std::string> missing;
   size_t ignored = 0, ignored_bytes = 0;
   for (const auto* t : m.tensors()) {
-    if (pack::ignored_source(t->name)) {
+    if (pack::ignored_source(t->name) || (g_nano && pack::nano_ignored_source(t->name))) {
       ignored++;
       ignored_bytes += t->nbytes;
       continue;
@@ -369,6 +372,44 @@ int main(int argc, char** argv) {
     io::SafetensorsModel model(a.model);
     if (a.inventory) {
       inventory(model);
+      return 0;
+    }
+    if (fs::exists(fs::path(a.model) / "params.json") && !fs::exists(fs::path(a.model) / "config.json")) {
+      g_nano = true;
+      if (a.prefix == "qwen4-35b-a3b") a.prefix = "nano-95b-a7b";
+      const json::Value params = json::parse(io::read_file((fs::path(a.model) / "params.json").string()));
+      std::fprintf(stderr, "model: %zu tensors, %s GB; NemoChonk Nano, %zu blocks\n", model.tensors().size(),
+                   gb(model.total_bytes()).c_str(), pack::nano_blocks(params).size());
+      std::vector<std::vector<pack::PlanEntry>> all;
+      for (int r = 0; r < a.world; ++r) all.push_back(pack::build_nano_plan(model, params, r, a.world, a.threads));
+      all.push_back(pack::build_nano_plan(model, params, pack::kHostRank, a.world, a.threads));
+      check_coverage(model, all);
+      if (a.plan) {
+        std::vector<int> ranks;
+        for (int r = 0; r < a.world; ++r) ranks.push_back(r);
+        ranks.push_back(pack::kHostRank);
+        print_plan(ranks, all);
+        return 0;
+      }
+      all.clear();
+      fs::create_directories(a.out);
+      for (int r : a.ranks) {
+        auto plan = pack::build_nano_plan(model, params, r, a.world, a.threads);
+        json::Value m = json::Value::make_object();
+        m.set("format", json::Value::make_string("b70pack"));
+        m.set("version", json::Value::make_int(pack::kVersion));
+        m.set("packer", json::Value::make_string("b70-pack 1 (nano)"));
+        m.set("arch", json::Value::make_string("nano"));
+        m.set("model", json::Value::make_string(fs::path(a.model).lexically_normal().filename().string()));
+        m.set("rank", json::Value::make_int(r));
+        m.set("world", json::Value::make_int(a.world));
+        m.set("tensors", json::Value::make_int(static_cast<int64_t>(plan.size())));
+        m.set("split", json::Value::make_string("see src/tools/nano_pack_plan.h"));
+        m.set("params", params);
+        const std::string path = (fs::path(a.out) /
+                                  (a.prefix + "." + file_label(r) + ".b70pack")).string();
+        write_pack(a, r, plan, json::dump(m), path);
+      }
       return 0;
     }
     const json::Value config = json::parse(io::read_file((fs::path(a.model) / "config.json").string()));

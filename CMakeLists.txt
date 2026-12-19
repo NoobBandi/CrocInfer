@@ -15,7 +15,7 @@ target_link_options(b70_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-
 add_library(b70_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
             src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
-            src/kernels/moe_mxfp4.cpp)
+            src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp)
 target_include_directories(b70_kernels PUBLIC include)
 target_link_libraries(b70_kernels PUBLIC b70_sycl)
 
@@ -25,6 +25,8 @@ target_link_libraries(test_moe_prefill b70_kernels)
 add_executable(test_gemm tests/test_gemm.cpp)
 target_include_directories(test_gemm PRIVATE tests)
 target_link_libraries(test_gemm b70_kernels)
+add_executable(test_gemv_mx8 tests/test_gemv_mx8.cpp)
+target_link_libraries(test_gemv_mx8 b70_kernels)
 add_executable(test_moe_mxfp4 tests/test_moe_mxfp4.cpp)
 target_link_libraries(test_moe_mxfp4 b70_kernels)
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
@@ -63,7 +65,7 @@ add_library(b70_io STATIC src/io/json.cpp src/io/crc32c.cpp src/io/safetensors.c
 target_include_directories(b70_io PUBLIC src)
 target_link_libraries(b70_io PUBLIC Threads::Threads)
 
-add_executable(b70-pack src/tools/pack.cpp src/tools/pack_plan.cpp)
+add_executable(b70-pack src/tools/pack.cpp src/tools/pack_plan.cpp src/tools/nano_pack_plan.cpp)
 target_link_libraries(b70-pack b70_io)
 # icpx defaults to -fp-model=fast (division by reciprocal multiply): the --dense-fp8 scales and FP8
 # bytes must be IEEE-exact to match torch's conversion bit for bit.
