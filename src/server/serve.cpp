@@ -886,10 +886,11 @@ struct Server {
   void log(const http::Request& rq, const Usage& u, double secs, const char* how) {
     ++served;
     const long ran = std::max(0L, u.prompt - reused - 1);
+    const double dec = std::max(secs - prefill_s - encode_s, 1e-9);  // secs is the whole request
     std::fprintf(stderr, "%s: prompt %ld (%ld reused, %ld run in %.2f s, %.0f tok/s%s), generated %ld in %.2f s (%.1f tok/s), %s\n",
                  rq.path.c_str(), u.prompt, reused, ran, prefill_s, ran / std::max(prefill_s, 1e-9),
                  encode_s > 0 ? (", images encoded in " + std::to_string(static_cast<int>(encode_s * 1000)) + " ms").c_str() : "",
-                 u.completion, secs, u.completion / std::max(secs, 1e-9), how);
+                 u.completion, dec, u.completion / dec, how);
   }
 };
 
