@@ -34,10 +34,10 @@ using kc::G;
 constexpr int kBins = 2048;
 constexpr int kHistChunks = 32;
 constexpr int kHistWg = 256;
-constexpr int kHistCopies = 4;
+constexpr int kHistCopies = 1;
 constexpr int kBitsChunks = 32;
 constexpr int kBitsWg = 256;
-constexpr int kListWg = 1024;
+constexpr int kListWg = 256;
 constexpr int kAttnWg = 256;
 constexpr int kTile = 64;
 constexpr int kCtr = kc::kCtrStride;
@@ -161,19 +161,27 @@ struct NanoHistKernel {
   int32_t* state;
   uint32_t* cnt;
   int pass, shift, width;
+  int chunks;  // kHistChunks; 1 when the score kernel already counted pass 0 (pick only)
   sycl::local_accessor<uint32_t, 1> h;
 
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-    const int lid = static_cast<int>(it.get_local_id(0));
     const int wg = static_cast<int>(it.get_group(0));
-    const int m = wg / kHistChunks, c = wg % kHistChunks;
+    const int m = wg / chunks, c = wg % chunks;
     const int nv = first_pos(first_dev, first_host) + m + 1;
     if (nv <= kNanoTopK) return;
+    if (pass > 0 && *G(state + m * 4 + 3)) return;  // the prefix bin was taken whole
+    uint32_t* gh = hist + static_cast<size_t>(m) * kBins;
+    if (chunks > 1) count_chunk(it, nv, c, m, gh);
+    if (chunks > 1 && !kc::last_arriver(it, cnt + static_cast<size_t>(m) * kCtr, chunks)) return;
+    pick(it, m, gh);
+  }
+
+  void count_chunk(sycl::nd_item<1> it, int nv, int c, int m, uint32_t* gh) const {
+    const int lid = static_cast<int>(it.get_local_id(0));
     auto grp = it.get_group();
     uint32_t prefix = 0;
     int pbits = 0, krem = kNanoTopK;
     if (pass > 0) {
-      if (*G(state + m * 4 + 3)) return;
       prefix = static_cast<uint32_t>(*G(state + m * 4 + 0));
       pbits = *G(state + m * 4 + 1);
       krem = *G(state + m * 4 + 2);
@@ -205,14 +213,25 @@ struct NanoHistKernel {
         }
     }
     sycl::group_barrier(grp);
-    uint32_t* gh = hist + static_cast<size_t>(m) * kBins;
     for (int i = lid; i < kBins; i += kHistWg) {
       uint32_t v = 0;
 #pragma unroll
       for (int cpy = 0; cpy < kHistCopies; ++cpy) v += h[cpy * kBins + i];
       if (v) kc::dev_atomic<uint32_t>(*G(gh + i)).fetch_add(v);
     }
-    if (!kc::last_arriver(it, cnt + static_cast<size_t>(m) * kCtr, kHistChunks)) return;
+  }
+
+  // the digit holding the krem-th largest key; resets the row's global histogram
+  void pick(sycl::nd_item<1> it, int m, uint32_t* gh) const {
+    const int lid = static_cast<int>(it.get_local_id(0));
+    auto grp = it.get_group();
+    uint32_t prefix = 0;
+    int pbits = 0, krem = kNanoTopK;
+    if (pass > 0) {
+      prefix = static_cast<uint32_t>(*G(state + m * 4 + 0));
+      pbits = *G(state + m * 4 + 1);
+      krem = *G(state + m * 4 + 2);
+    }
     // lane i covers the 8 bins [kBins - 8 (i + 1), kBins - 8 i), scanned from the top
     uint32_t v[8];
     uint32_t sum = 0;
@@ -254,6 +273,7 @@ struct NanoBitsKernel {
   uint32_t* gt;
   uint32_t* eq;
   int ldw;
+  int32_t* ccnt;  // [rows][kBitsChunks][2]: set bits of gt / eq per chunk
 
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
     const int lid = static_cast<int>(it.get_local_id(0));
@@ -265,8 +285,11 @@ struct NanoBitsKernel {
     const int pbits = *G(state + m * 4 + 1);
     const int sh = 32 - pbits;
     const int W = (nv + 31) / 32;
+    const int cw = (W + kBitsChunks - 1) / kBitsChunks;  // words of a chunk
+    const int wend = sycl::min(W, (c + 1) * cw);
     const float* sc = scores + static_cast<size_t>(m) * ld;
-    for (int w = c * kBitsWg + lid; w < W; w += kBitsWg * kBitsChunks) {
+    int ng = 0, ne = 0;
+    for (int w = c * cw + lid; w < wend; w += kBitsWg) {
       uint32_t g = 0, e = 0;
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
@@ -283,10 +306,18 @@ struct NanoBitsKernel {
       }
       *G(gt + static_cast<size_t>(m) * ldw + w) = g;
       *G(eq + static_cast<size_t>(m) * ldw + w) = e;
+      ng += sycl::popcount(g);
+      ne += sycl::popcount(e);
+    }
+    auto grp = it.get_group();
+    ng = sycl::reduce_over_group(grp, ng, sycl::plus<int>());
+    ne = sycl::reduce_over_group(grp, ne, sycl::plus<int>());
+    if (lid == 0) {
+      *G(ccnt + (static_cast<size_t>(m) * kBitsChunks + c) * 2) = ng;
+      *G(ccnt + (static_cast<size_t>(m) * kBitsChunks + c) * 2 + 1) = ne;
     }
   }
 };
-
 inline uint32_t take_low_bits(uint32_t e, int n) {  // the n lowest set bits of e
   uint32_t r = 0;
   while (n > 0 && e) {
@@ -305,30 +336,47 @@ struct NanoListKernel {
   const uint32_t* gt;
   const uint32_t* eq;
   int ldw;
+  const int32_t* ccnt;
   int32_t* list;
   int32_t* count;
 
+  // work-group (row m, chunk c) writes the selected positions of the chunk's words, in order, after
+  // those of the chunks before it; ties: the lowest positions of the eq bitmap
   [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int m = static_cast<int>(it.get_group(0));
+    const int wg = static_cast<int>(it.get_group(0));
+    const int m = wg / kBitsChunks, c = wg % kBitsChunks;
     const int nv = first_pos(first_dev, first_host) + m + 1;
     int32_t* o = list + static_cast<size_t>(m) * kNanoTopK;
     if (nv <= kNanoTopK) {
-      for (int i = lid; i < nv; i += kListWg) *G(o + i) = i;
-      if (lid == 0) *G(count + m) = nv;
+      for (int i = c * kListWg + lid; i < nv; i += kListWg * kBitsChunks) *G(o + i) = i;
+      if (c == 0 && lid == 0) *G(count + m) = nv;
       return;
     }
     auto grp = it.get_group();
-    const int r = *G(state + m * 4 + 2);
+    const int r = *G(state + m * 4 + 2);  // to take among the eq positions
+    int cg = 0, ce = 0;
+    if (lid < kBitsChunks) {
+      cg = *G(ccnt + (static_cast<size_t>(m) * kBitsChunks + lid) * 2);
+      ce = *G(ccnt + (static_cast<size_t>(m) * kBitsChunks + lid) * 2 + 1);
+    }
+    const int g_before = sycl::reduce_over_group(grp, lid < c ? cg : 0, sycl::plus<int>());
+    const int e_before = sycl::reduce_over_group(grp, lid < c ? ce : 0, sycl::plus<int>());
+    if (c == 0) {
+      const int g_all = sycl::reduce_over_group(grp, cg, sycl::plus<int>());
+      if (lid == 0) *G(count + m) = sycl::min(g_all + r, kNanoTopK);
+    }
     const int W = (nv + 31) / 32;
-    constexpr int kMaxR = (kNanoMaxCapacity / 32 + kListWg - 1) / kListWg;  // words per lane
-    const int R = (W + kListWg - 1) / kListWg;
-    const int w0 = sycl::min(W, lid * R), w1 = sycl::min(W, w0 + R);
+    const int cw = (W + kBitsChunks - 1) / kBitsChunks;
+    const int cb = c * cw, ce_w = sycl::min(W, cb + cw);
+    constexpr int kMaxR = ((kNanoMaxCapacity / 32 + kBitsChunks - 1) / kBitsChunks + kListWg - 1) / kListWg;
+    const int R = (cw + kListWg - 1) / kListWg;
+    const int w0 = sycl::min(ce_w, cb + lid * R), w1 = sycl::min(ce_w, w0 + R);
     const uint32_t* g = gt + static_cast<size_t>(m) * ldw;
     const uint32_t* e = eq + static_cast<size_t>(m) * ldw;
     uint32_t gw[kMaxR], ew[kMaxR];
 #pragma unroll
-    for (int j = 0; j < kMaxR; ++j) {  // all loads first
+    for (int j = 0; j < kMaxR; ++j) {
       const bool in = w0 + j < w1;
       gw[j] = in ? *G(g + w0 + j) : 0u;
       ew[j] = in ? *G(e + w0 + j) : 0u;
@@ -336,7 +384,7 @@ struct NanoListKernel {
     int eqc = 0;
 #pragma unroll
     for (int j = 0; j < kMaxR; ++j) eqc += sycl::popcount(ew[j]);
-    const int tie_off = sycl::exclusive_scan_over_group(grp, eqc, sycl::plus<int>());
+    const int tie_off = e_before + sycl::exclusive_scan_over_group(grp, eqc, sycl::plus<int>());
     int left = sycl::clamp(r - tie_off, 0, eqc);
     int cnt = 0;
 #pragma unroll
@@ -346,7 +394,7 @@ struct NanoListKernel {
       gw[j] |= t;
       cnt += sycl::popcount(gw[j]);
     }
-    int off = sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
+    int off = g_before + sycl::min(r, e_before) + sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
 #pragma unroll
     for (int j = 0; j < kMaxR; ++j) {
       uint32_t f = gw[j];
@@ -357,7 +405,6 @@ struct NanoListKernel {
         f &= f - 1u;
       }
     }
-    if (lid == kListWg - 1) *G(count + m) = sycl::min(off, kNanoTopK);
   }
 };
 
@@ -640,7 +687,7 @@ inline size_t align64(size_t x) { return (x + 63) & ~static_cast<size_t>(63); }
 inline int score_ld(int capacity) { return (capacity + 63) / 64 * 64; }
 
 struct Layout {
-  size_t params, q_op, w_eff, scores, hist, state, counters, gt, eq, list, count, attn, attn_ctr, total;
+  size_t params, q_op, w_eff, scores, hist, state, counters, gt, eq, ccnt, list, count, attn, attn_ctr, total;
   int ld, ldw, rows;
 };
 
@@ -667,6 +714,7 @@ Layout layout(int capacity, int rows, int qrows, int lrows, int prows, int parts
   L.counters = take(static_cast<size_t>(rows) * kCtr * 4);
   L.gt = take(static_cast<size_t>(rows) * L.ldw * 4);
   L.eq = take(static_cast<size_t>(rows) * L.ldw * 4);
+  L.ccnt = take(static_cast<size_t>(rows) * kBitsChunks * 2 * 4);
   L.list = take(static_cast<size_t>(lrows) * kNanoTopK * 4);
   L.count = take(static_cast<size_t>(lrows) * 4);
   L.attn = take(static_cast<size_t>(prows) * parts * kNanoQHeads * (kNanoHeadDim + 2) * 4);
@@ -689,6 +737,7 @@ NanoMqaScratchView make_view(void* scratch, const Layout& L, int prows, int part
   v.gt = reinterpret_cast<uint32_t*>(b + L.gt);
   v.eq = reinterpret_cast<uint32_t*>(b + L.eq);
   v.ldw = L.ldw;
+  v.ccnt = reinterpret_cast<int32_t*>(b + L.ccnt);
   v.list = reinterpret_cast<int32_t*>(b + L.list);
   v.count = reinterpret_cast<int32_t*>(b + L.count);
   v.attn = reinterpret_cast<float*>(b + L.attn);
@@ -723,19 +772,20 @@ void submit_append(sycl::queue& q, const NanoMqaInputs& in, const NanoMqaCache& 
 // top-k of `rows` score rows whose row 0 sits at position first (device or host), lists out
 void submit_topk(sycl::queue& q, const NanoMqaScratchView& v, int rows, const int32_t* first_dev, int first_host,
                  int32_t* list, int32_t* count, bool sparse, Events* ev) {
-  if (sparse) {
+  if (sparse) {  // the score kernel counted the first digit
     const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
     for (int p = 0; p < 3; ++p)
       rec(ev, q.submit([&](sycl::handler& cg) {
+        const int chunks = p == 0 ? 1 : kHistChunks;
         NanoHistKernel k{v.scores, v.ld, first_dev, first_host, v.hist, v.state, v.counters, p, shifts[p], widths[p],
-                     sycl::local_accessor<uint32_t, 1>(sycl::range<1>(kBins * kHistCopies), cg)};
-        cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kHistChunks * kHistWg, kHistWg), k);
+                         chunks, sycl::local_accessor<uint32_t, 1>(sycl::range<1>(p == 0 ? 1 : kBins * kHistCopies), cg)};
+        cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * chunks * kHistWg, kHistWg), k);
       }));
-    const NanoBitsKernel bk{v.scores, v.ld, first_dev, first_host, v.state, v.gt, v.eq, v.ldw};
+    const NanoBitsKernel bk{v.scores, v.ld, first_dev, first_host, v.state, v.gt, v.eq, v.ldw, v.ccnt};
     rec(ev, q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kBitsChunks * kBitsWg, kBitsWg), bk));
   }
-  const NanoListKernel lk{first_dev, first_host, v.state, v.gt, v.eq, v.ldw, list, count};
-  rec(ev, q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kListWg, kListWg), lk));
+  const NanoListKernel lk{first_dev, first_host, v.state, v.gt, v.eq, v.ldw, v.ccnt, list, count};
+  rec(ev, q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kBitsChunks * kListWg, kListWg), lk));
 }
 
 sycl::event submit_attn(sycl::queue& q, const NanoMqaInputs& in, const NanoMqaCache& c, int rows, const int32_t* list,
@@ -835,6 +885,7 @@ sycl::event nano_mqa_decode(sycl::queue& q, const NanoMqaDecode& d, std::vector<
   sl.rows = d.T;
   sl.row0 = 0;
   sl.capacity = d.cache.capacity;
+  sl.hist = v.hist;
   rec(ev, nano::submit_scores(q, sl));
   submit_topk(q, v, d.T, d.pos, 0, v.list, v.count, true, ev);
   const sycl::event e = submit_attn(q, d.in, d.cache, d.T, v.list, v.count, d.parts, v.attn, v.attn_ctr, d.out, d.ldo, ev);
@@ -874,6 +925,7 @@ sycl::event nano_mqa_prefill(sycl::queue& q, const NanoMqaPrefill& d, std::vecto
       sl.rows = rows;
       sl.row0 = r0;
       sl.capacity = d.cache.capacity;
+      sl.hist = v.hist;
       rec(ev, nano::submit_scores(q, sl));
     }
     submit_topk(q, v, rows, nullptr, d.pos0 + r0, v.list + static_cast<size_t>(r0) * kNanoTopK, v.count + r0, sparse, ev);

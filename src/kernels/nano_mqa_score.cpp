@@ -21,7 +21,7 @@ namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 
 constexpr int kKeys = 16;  // keys per tile
-constexpr int kWgThreads = 16;
+constexpr int kWgThreads = 64;  // one work-group per Xe core: few flushes of the digit histogram
 
 struct NanoScoreParams {
   const uint8_t* ik;
@@ -30,10 +30,14 @@ struct NanoScoreParams {
   const float* w_eff;
   const int32_t* params;
   float* scores;
+  uint32_t* hist;
   int first_host, ld, rows, row0, S, cap;
 };
 
-template <int NB>
+constexpr int kDigitBins = 2048;  // first radix digit: the top 11 bits of the score key
+
+// HR: rows of the SLM histogram (1, 2, 4 or 8 = the work-group's rows; fewer only when rows < 4 NB)
+template <int NB, int HR>
 struct NanoScoreKernel {
   NanoScoreParams p;
 
@@ -47,10 +51,24 @@ struct NanoScoreKernel {
       first = pv[0];
     }
     const int r_lo = rg * RG;
-    if (r_lo >= p.rows) return;
+    if (r_lo >= p.rows) return;  // whole work-groups: S is a multiple of the work-group size
     const int r_last = (p.rows < r_lo + RG ? p.rows : r_lo + RG) - 1;
     const int nk = first + r_last + 1;  // keys 0 .. nk - 1
     if (nk <= kNanoTopK) return;
+    // SLM digit histogram of the work-group's rows, [RG][2048] uint32
+    constexpr uint32_t kSlmWords = HR * kDigitBins;
+    constexpr uint32_t kPerThread = kSlmWords / kWgThreads;
+    esimd::slm_init<kSlmWords * 4>();
+    const int lt = static_cast<int>(it.get_local_id(0));
+    const bool count = p.hist != nullptr;
+    if (count) {
+      constexpr uint32_t kZ = kPerThread < 64 ? kPerThread : 64;
+#pragma unroll
+      for (uint32_t j = 0; j < kPerThread; j += kZ)
+        esimd::slm_block_store<uint32_t, kZ>((lt * kPerThread + j) * 4, esimd::simd<uint32_t, kZ>(0u));
+      esimd::barrier();
+    }
+    const esimd::simd<int32_t, kKeys> lane(0, 1);
     const int nb0 = (p.row0 + r_lo) / 4;  // global N-block of the group's first rows
     esimd::simd<float, 128> wrep[NB];
 #pragma unroll
@@ -116,9 +134,32 @@ struct NanoScoreKernel {
 #pragma unroll
         for (int tl = 0; tl < 4; ++tl) {
           const int r = r_lo + nb * 4 + tl;
-          if (r < p.rows) esimd::block_store<float, kKeys>(p.scores + static_cast<size_t>(r) * p.ld + key0, out[tl]);
+          if (r >= p.rows) continue;
+          esimd::block_store<float, kKeys>(p.scores + static_cast<size_t>(r) * p.ld + key0, out[tl]);
+          const int nv = first + r + 1;
+          if (!count || nv <= kNanoTopK || nb * 4 + tl >= HR) continue;
+          esimd::simd<uint32_t, kKeys> u = out[tl].template bit_cast_view<uint32_t>();
+          esimd::simd<uint32_t, kKeys> zero(0u);
+          u.merge(zero, u == 0x80000000u);  // -0 counts as +0
+          esimd::simd<uint32_t, kKeys> key = u | 0x80000000u;
+          key.merge(~u, (u & 0x80000000u) != 0);
+          const esimd::simd<uint32_t, kKeys> off = ((nb * 4 + tl) * kDigitBins + (key >> 21)) * 4;
+          esimd::slm_atomic_update<esimd::atomic_op::inc, uint32_t, kKeys>(off, (lane + key0) < nv);
         }
       }
+    }
+    if (!count) return;
+    esimd::barrier();
+    // flush: thread lt owns words [lt * kPerThread, + kPerThread) of the SLM histogram
+#pragma unroll
+    for (uint32_t j = 0; j < kPerThread; j += 16) {
+      const uint32_t w0 = lt * kPerThread + j;
+      const int r = r_lo + static_cast<int>(w0 / kDigitBins);
+      if (r >= p.rows || first + r + 1 <= kNanoTopK) continue;
+      const esimd::simd<uint32_t, 16> c = esimd::slm_block_load<uint32_t, 16>(w0 * 4);
+      const esimd::simd<uint32_t, 16> goff = (esimd::simd<uint32_t, 16>(0, 1) + (r * kDigitBins + w0 % kDigitBins)) * 4;
+      if ((c != 0).any())
+        esimd::atomic_update<esimd::atomic_op::add, uint32_t, 16>(p.hist, goff, c, c != 0);
     }
   }
 };
@@ -133,6 +174,7 @@ sycl::event submit_scores(sycl::queue& q, const ScoreLaunch& s) {
   p.w_eff = s.w_eff;
   p.params = s.params;
   p.scores = s.scores;
+  p.hist = s.hist;
   p.first_host = s.first_host;
   p.ld = s.ld;
   p.rows = s.rows;
@@ -145,8 +187,10 @@ sycl::event submit_scores(sycl::queue& q, const ScoreLaunch& s) {
   S = S < kWgThreads ? kWgThreads : S / kWgThreads * kWgThreads;
   p.S = S;
   const sycl::nd_range<1> nr(static_cast<size_t>(groups) * S, kWgThreads);
-  if (NB == 1) return q.parallel_for(nr, NanoScoreKernel<1>{p});
-  return q.parallel_for(nr, NanoScoreKernel<2>{p});
+  if (NB == 2) return q.parallel_for(nr, NanoScoreKernel<2, 8>{p});
+  if (s.rows == 1) return q.parallel_for(nr, NanoScoreKernel<1, 1>{p});
+  if (s.rows == 2) return q.parallel_for(nr, NanoScoreKernel<1, 2>{p});
+  return q.parallel_for(nr, NanoScoreKernel<1, 4>{p});
 }
 
 }  // namespace b70::nano

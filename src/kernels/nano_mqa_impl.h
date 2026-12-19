@@ -79,6 +79,8 @@ struct ScoreLaunch {
   int rows = 0;                   // score rows (local row r = chunk row row0 + r)
   int row0 = 0;                   // multiple of 8
   int capacity = 0;
+  uint32_t* hist = nullptr;       // optional [rows][2048]: += counts of the top 11 bits of score_key
+                                  //   (the first radix digit) of every sparse row's visible scores
 };
 // Scores of every local row r (position first + r) against keys 0 .. first + last row of its row
 // group; row groups whose last row sees at most 2048 positions are skipped.

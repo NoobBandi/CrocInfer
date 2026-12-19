@@ -142,6 +142,7 @@ struct NanoMqaScratchView {
   uint32_t* gt = nullptr;     // [rows][ldw]
   uint32_t* eq = nullptr;
   int ldw = 0;
+  int32_t* ccnt = nullptr;    // [rows][32][2] set bits of gt / eq per chunk
   int32_t* list = nullptr;    // [rows][2048]
   int32_t* count = nullptr;   // [rows]
   float* attn = nullptr;      // split-K partials
