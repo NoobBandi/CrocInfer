@@ -61,31 +61,41 @@ How the engine is built, and what these limits come from: [docs/ARCHITECTURE.md]
   - `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`consolidated-*.safetensors`, `params.json`, `tekken.json`)
   - `Qwen/Qwen4-35B-A3B-FP8` (safetensors, `config.json`, tokenizer files)
 
+## Quick start
+
+```sh
+docker/build-image.sh                                           # once: the pinned build image
+scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j"
+scripts/pack.sh  --model "$CKPT" --out "$PACKS"                 # once per model (Qwen4: add --dense-fp8)
+scripts/serve.sh --model "$CKPT" --packs "$PACKS" --port 8000   # OpenAI API on 127.0.0.1:8000
+```
+
+`$CKPT` is the downloaded checkpoint directory and `$PACKS` an empty directory with about 60 GB free.
+
 ## Build
 
 Everything builds and runs inside one pinned image: Intel oneAPI DPC++ 2026.1 with compute-runtime
 26.35 and IGC 2.41.5. Battlemage AOT needs that runtime and compiler; the oneAPI base image ships
-older ones.
-
-```sh
-docker/build-image.sh                     # -> b70-engine-dev:2026.1-26.35-<date>
-export B70_IMAGE=b70-engine-dev:<tag>     # the tag the script printed
-scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx && cmake --build build -j"
-```
+older ones. `docker/build-image.sh` tags it `b70-engine-dev:2026.1-26.35` (and a dated tag), which
+the scripts use by default; `B70_IMAGE` selects another tag.
 
 `scripts/run.sh "<command>"` runs a command in the image with the repository mounted at `/src`.
 - `CARDS` selects the cards as Level Zero indices: default `1`, use `0,1` for the models.
 - `B70_DOCKER_ARGS` adds docker options, such as read-only mounts of the checkpoint and the packs.
 
+The binaries find their shared library next to themselves, so the build directory can be used from
+anywhere; `scripts/run.sh "cmake --install build --prefix /src/dist"` makes a relocatable copy
+(`bin/`, `lib/`) that `scripts/serve.sh --bin` accepts.
+
 ## Convert a checkpoint into packs
 
 `b70-pack` converts a checkpoint once into three files: one per card, holding that card's half of
 every split tensor in the layout its kernel reads, and one host file. Loading then needs no
-conversion. It finds the model type from the directory.
+conversion. It finds the model type from the directory. It needs no GPU.
 
 ```sh
-B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs" scripts/run.sh \
-  "build/b70-pack --model /model --out /packs"              # Qwen4: add --dense-fp8
+scripts/pack.sh --model "$CKPT" --out "$PACKS"                 # NemoChonk Nano
+scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8     # Qwen4
 ```
 
 | model | files | size (rank 0 / rank 1 / host) |
@@ -101,16 +111,13 @@ B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs" scripts/run.sh \
 ## Serve
 
 ```sh
-docker run -d --name crocinfer --network host --init --device /dev/dri \
-  -v /dev/dri/by-path:/dev/dri/by-path:ro -e ONEAPI_DEVICE_SELECTOR=level_zero:0,1 \
-  --ulimit memlock=-1:-1 --group-add "$(stat -c %g /dev/dri/renderD128)" \
-  -v "$PWD/build:/src/build:ro" -v "$PACKS:/packs:ro" -v "$CKPT:/model:ro" \
-  --entrypoint bash "$B70_IMAGE" -c "source /opt/intel/oneapi/setvars.sh >/dev/null; \
-    exec /src/build/b70-serve --packs /packs --model /model --port 8000 --capacity 131072"
+scripts/serve.sh --model "$CKPT" --packs "$PACKS" --port 8000 --capacity 131072      # foreground
+scripts/serve.sh --model "$CKPT" --packs "$PACKS" --detach --name crocinfer          # returns once /health answers
+scripts/serve.sh --model "$CKPT" --packs "$PACKS" -- --spec 0 --served-model-name m  # b70-serve options after --
 ```
 
-The binary looks for its shared library in `/src/build`, which is why the build directory is
-mounted there.
+`--capacity` is the context length in tokens: a multiple of 64, at most 263168 for Nano (256K plus
+room for drafts) and 262144 for Qwen4. At 256K, Nano uses about 30.3 GB of each card.
 
 `b70-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
 authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
@@ -138,21 +145,29 @@ authentication, so put it behind a local proxy (llama-swap, nginx) rather than o
   Nano the turns must keep the same `reasoning_effort`. `--reuse 0` turns this off.
 - **Images:** Qwen4 only. Images arrive as `data:` URLs and go through its vision tower on the GPU.
 
-## Run and check without the server
+## Run and benchmark without the server
+
+`b70-run` takes the model type from `--model`, like the server.
 
 ```sh
 export CARDS=0,1 B70_DOCKER_ARGS="-v $CKPT:/model:ro -v $PACKS:/packs:ro"
 
-# Qwen4: a prompt, decode speed, speculative decoding, perplexity
+# a chat prompt (Nano: --reasoning-effort low|high|max, --greedy, --spec D drafts)
 scripts/run.sh "build/b70-run --packs /packs --model /model --prompt 'Hello' --max-new 128"
-scripts/run.sh "build/b70-run --packs /packs --decode-bench 200"
-scripts/run.sh "build/b70-run --packs /packs --model /model --spec-bench 300"
-scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"
+scripts/run.sh "build/b70-run --packs /packs --decode-bench 200"                 # plain decode speed
+scripts/run.sh "build/b70-run --packs /packs --model /model --prefill-bench 1024,8192,32768"
+scripts/run.sh "build/b70-run --packs /packs --model /model --ppl a.txt,b.txt"   # Qwen4: perplexity
 
-# Nano: checks against reference dumps (see ref/nano), decode and speculation benchmarks
-scripts/run.sh "build/b70-nano-check --packs /packs --dump /dumps/en --full --gen 64"
-scripts/run.sh "build/b70-nano-check --packs /packs --dump /dumps/code --bench 256 --spec 2"
+# the README's speed table: three chat prompts x draft counts, plus prefill
+scripts/bench.sh --model "$CKPT" --packs "$PACKS"
 ```
+
+The benchmark prompts and their exact settings are in [bench/prompts](bench/prompts/README.md).
+Run benchmarks on an idle host: speculation cycles are driven from the CPU, and a busy host costs
+a few percent.
+
+`b70-nano-check` compares Nano with reference activations made by `ref/nano` (layer by layer, MTP,
+teacher-forced decoding).
 
 ## Accuracy
 
@@ -171,11 +186,21 @@ mistral_common models: `ref/oracle`, `ref/nano`, `b70-run --oracle` and `b70-nan
 
 ## Tests and profiling
 
-- `build/test_*` test each kernel against a CPU reference. Examples: `test_gemv_mx8`,
-  `test_moe_mxfp4`, `test_moe_mxfp4_prefill`, `test_nano_mqa`, `test_gdp`, `test_gdn`,
-  `test_attention`, `test_lm_sample`. Most of them also time the kernel.
-- These tests need no GPU: `test_mistral_parser`, `test_tool_parser`, `test_io`,
-  `test_image_preprocess`.
+```sh
+scripts/test.sh                  # everything: cpu, gpu (card 1), gpu2 (both cards)
+scripts/test.sh gpu -- -LE slow  # the quick kernel pass
+scripts/test.sh cpu --host       # no GPU or Docker needed (CPU-only build with the host compiler)
+scripts/check_repo.sh            # SPDX headers, no weights / dumps / local paths (also run by CI)
+```
+
+- The tests are registered with CTest under the labels `cpu`, `gpu`, `gpu2`, `slow` and `needs-ref`
+  (tests that need local reference data, named by `B70_*` variables listed in `cmake/tests.cmake`;
+  they are skipped without it). `ctest -L` takes a regular expression: use `-L '^gpu$'`.
+- Each kernel test compares with a CPU reference, and most also time the kernel.
+- `-DB70_CPU_ONLY=ON` builds only what needs no SYCL compiler (tokenizers, parsers, pack I/O, image
+  preprocessing) with any C++20 compiler; GitHub Actions runs that build and its tests.
+- The Python checkers in `tests/` compare the chat rendering and the parsers with the models' own
+  Python code; they need the checkpoint and a transformers / vLLM environment (see each docstring).
 - `scripts/profile.sh` records a per-kernel device timeline of a real two-card decode with
   [unitrace](https://github.com/intel/pti-gpu). It must run on the legacy Level Zero adapter
   (`SYCL_UR_USE_LEVEL_ZERO_V2=0`).
@@ -192,7 +217,10 @@ src/io/          safetensors and pack readers, pack format
 src/tokenizer/   tiktoken BPE and tekken tokenizers, Qwen4 and Mistral chat rendering
 src/server/      b70-serve: HTTP, streamed text, reasoning and tool-call parsers
 src/vision/      image decode and preprocessing for the Qwen4 vision tower
-src/tools/       b70-pack, b70-run, b70-nano-check, b70-tokenize
+src/tools/       b70-pack, b70-run (both models), b70-nano-check, b70-tokenize
+scripts/         run.sh, pack.sh, serve.sh, bench.sh, test.sh, check_repo.sh, profile.sh
+bench/prompts/   the benchmark prompts and their reference results
+cmake/           test registration, CPU-only build
 tests/           kernel and model tests, parser and tokenizer checkers
 ref/             reference exporters (Hugging Face / mistral_common, CPU)
 docker/          pinned build image
@@ -209,8 +237,15 @@ third_party/stb/ stb_image.h v2.30 (public domain / MIT)
 - Weights, activation dumps, local paths and keys are never committed.
 - Every source file carries an SPDX header.
 
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the build, the tests and the development rules, and
+[SECURITY.md](SECURITY.md) for reporting a vulnerability and the server's threat model.
+
 ## License
 
-Apache-2.0. Every source file carries `SPDX-License-Identifier: Apache-2.0`. The vendored
-`third_party/stb/stb_image.h` keeps its own public domain / MIT license. Model weights are not part
-of this repository and keep their own licenses.
+Apache-2.0 ([LICENSE](LICENSE)). Every source file carries an SPDX header. A few files also hold code
+translated from MIT-licensed tiktoken or tables from the Unicode Character Database
+(`Apache-2.0 AND MIT`, `Apache-2.0 AND Unicode-3.0`); the vendored `third_party/stb/stb_image.h`
+keeps its public domain / MIT license. [NOTICE](NOTICE) lists the third-party components. Model
+weights are not part of this repository and keep their own licenses.
