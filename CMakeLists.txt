@@ -31,8 +31,11 @@ add_executable(test_gemv_mx8 tests/test_gemv_mx8.cpp)
 target_link_libraries(test_gemv_mx8 b70_kernels)
 add_executable(test_moe_mxfp4 tests/test_moe_mxfp4.cpp)
 target_link_libraries(test_moe_mxfp4 b70_kernels)
-            src/kernels/gdp_prefill.cpp src/kernels/nano_mqa.cpp src/kernels/nano_mqa_score.cpp
-            src/kernels/moe_mxfp4_prefill.cpp)
+add_executable(test_nano_mqa tests/test_nano_mqa.cpp)
+target_include_directories(test_nano_mqa PRIVATE tests)
+target_link_libraries(test_nano_mqa b70_kernels)
+add_executable(test_moe_mxfp4_prefill tests/test_moe_mxfp4_prefill.cpp)
+target_link_libraries(test_moe_mxfp4_prefill b70_kernels)
 add_executable(test_moe_decode tests/test_moe_decode.cpp)
 target_link_libraries(test_moe_decode b70_kernels)
 

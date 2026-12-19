@@ -214,6 +214,7 @@ struct Nano::Rank {
   const uint32_t* ctl = nullptr;   // the sampler step and seed words
   int32_t* mtp_pos_dev = nullptr;  // [8] MTP positions
   void* mqa_dec_ws = nullptr;
+  void* moe_pf_ws = nullptr;  // moe_mxfp4_prefill, sized for `rows`
   void* mqa_pf_ws = nullptr;
   int capacity = 0;
   float* part = nullptr;       // [8 * 3840]: mixer partial [M][3072] then latent partial [M][768]
@@ -406,7 +407,12 @@ struct Nano::Rank {
     pr(r, "router.topk_ids", D::kTopk, 'i', topk_ids);
     pr(r, "router.topk_weights", D::kTopk, 'f', topk_w);
     pr(r, "moe.latent_in", D::kLatent, 'b', lat);
-    // prefill: the decode kernel over slices of 8 rows (a grouped prefill kernel is in the works)
+    if (M > D::kMaxM) {  // prefill: rows grouped by expert, DPAS
+      MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
+      MoeMxfp4Args ma{lat_part, lat, m.w1, m.s1, m.w2, m.s2, topk_w, topk_ids, static_cast<float*>(moe_pf_ws)};
+      moe_mxfp4_prefill(*q, ms, ma);
+      return;
+    }
     for (int m0 = 0; m0 < M; m0 += D::kMaxM) {
       const int n = std::min(D::kMaxM, M - m0);
       MoeMxfp4Shape ms{n, D::kLatent, 2048, D::kExperts, D::kTopk};
@@ -519,6 +525,9 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
       const size_t pn = nano_mqa_prefill_scratch_bytes(opt_.capacity, M, kPfRowsPerPass);
       R->mqa_dec_ws = R->adev(dn);
       R->mqa_pf_ws = R->adev(pn);
+      const MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
+      if (!moe_mxfp4_prefill_supported(ms)) throw std::runtime_error("Nano: moe_mxfp4_prefill shape");
+      R->moe_pf_ws = R->adev(moe_mxfp4_prefill_workspace_bytes(ms));
       R->q->memset(R->mqa_dec_ws, 0, dn);  // zeroed once: its histograms and counters self-clean
       R->q->memset(R->mqa_pf_ws, 0, pn);
     }

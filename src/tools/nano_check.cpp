@@ -183,6 +183,20 @@ int main(int argc, char** argv) {
       nano.set_probe({});  // hooks force eager calls; the bench runs the graphs
       nano.set_core({});
       if (std::getenv("NANO_EAGER")) nano.set_graphs(false);
+      if (const char* e = std::getenv("NANO_PF_LEN")) {  // prefill speed: the prompt repeated to this length
+        const int n = std::atoi(e);
+        std::vector<int32_t> t(n);
+        for (int i = 0; i < n; ++i) t[i] = static_cast<int32_t>(seq[i % (prompt - 1)]);
+        nano.set_mtp(spec >= 0);
+        for (int rep = 0; rep < 2; ++rep) {
+          nano.reset();
+          const auto a0 = std::chrono::steady_clock::now();
+          nano.prefill(t.data(), n, t[0]);
+          const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - a0).count();
+          std::printf("prefill %d tokens%s: %.3f s = %.0f tok/s\n", n, spec >= 0 ? " (+ MTP rows)" : "", s, n / s);
+        }
+        nano.reset();
+      }
       std::vector<int32_t> tok(seq.begin(), seq.begin() + prompt - 1);
       nano.set_mtp(spec >= 0);
       auto t0 = std::chrono::steady_clock::now();
