@@ -1,0 +1,378 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0; generated from qwen4-vllm.json and qwen4-crocinfer.json (curve_bench.py) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4-35B-A3B-FP8: vLLM vs CrocInfer speed curves</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-1: #ffffff;
+  --page: #f9f9f9;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11,11,11,0.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-1: #191919;
+    --page: #0b0b0b;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255,255,255,0.10);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-1: #191919;
+  --page: #0b0b0b;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255,255,255,0.10);
+}
+html, body { margin: 0; padding: 0; background: #f9f9f9; }
+html[data-theme="dark"] body { background: #0b0b0b; }
+@media (prefers-color-scheme: dark) { html:not([data-theme="light"]) body { background: #0b0b0b; } }
+body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.viz-root { background: var(--page); color: var(--text-primary); padding: 28px 24px 32px; max-width: 1120px; margin: 0 auto; box-sizing: border-box; }
+header h1 { font-size: 21px; font-weight: 600; margin: 0 0 6px; }
+header p { margin: 0 0 3px; color: var(--text-secondary); font-size: 13px; }
+.toolbar { display: flex; gap: 8px; align-items: center; margin: 16px 0 12px; flex-wrap: wrap; }
+.toolbar button { font: inherit; font-size: 12px; padding: 4px 11px; border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary); border-radius: 6px; cursor: pointer; }
+.toolbar button:hover { background: var(--grid); }
+.toolbar button[aria-pressed="true"] { border-color: var(--text-secondary); font-weight: 600; }
+.toolbar .spacer { flex: 1; }
+body.static .toolbar { display: none; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 880px) { .grid2 { grid-template-columns: 1fr; } }
+figure.card { margin: 0; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 16px 16px 10px; }
+figure.card h2 { font-size: 15px; font-weight: 600; margin: 0 0 2px; }
+figure.card .sub { color: var(--text-secondary); font-size: 12.5px; margin: 0 0 8px; }
+.legend { display: flex; gap: 18px; font-size: 12px; color: var(--text-secondary); margin: 0 0 4px; }
+.legend .key { display: inline-flex; align-items: center; gap: 6px; }
+.legend .line { width: 18px; height: 0; border-top: 2px solid; border-radius: 1px; }
+.chart-wrap { position: relative; }
+svg { display: block; width: 100%; height: auto; overflow: visible; outline: none; }
+svg:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: 2px; border-radius: 4px; }
+svg text { font-family: inherit; }
+.tick { fill: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tick-y { text-anchor: end; }
+.tick-x { text-anchor: middle; }
+.axis-title { fill: var(--text-secondary); font-size: 12px; }
+.gridline { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.baseline { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
+.series-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.series-dot { stroke: var(--surface-1); stroke-width: 2; }
+.end-label { font-size: 12px; font-weight: 600; fill: var(--text-primary); }
+.end-label.name { font-weight: 400; fill: var(--text-secondary); font-size: 11px; }
+.hover-band { fill: transparent; cursor: crosshair; }
+.crosshair { stroke: var(--text-secondary); stroke-width: 1; opacity: 0.55; pointer-events: none; }
+.tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.14); padding: 8px 10px; font-size: 12px; min-width: 150px; opacity: 0; transition: opacity 0.08s; z-index: 5; }
+.tooltip.on { opacity: 1; }
+.tooltip .tt-h { color: var(--text-secondary); font-size: 11.5px; margin-bottom: 4px; }
+.tooltip .tt-row { display: flex; align-items: center; gap: 7px; white-space: nowrap; line-height: 1.55; }
+.tooltip .tt-key { width: 14px; height: 0; border-top: 2px solid; border-radius: 1px; flex: none; }
+.tooltip .tt-val { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.tooltip .tt-name { color: var(--text-secondary); }
+.tooltip .tt-sub { color: var(--text-secondary); font-size: 11px; }
+.tbl-wrap { overflow-x: auto; margin-top: 14px; }
+table { width: 100%; border-collapse: collapse; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; font-size: 12.5px; }
+caption { text-align: left; font-size: 12.5px; color: var(--text-secondary); padding: 0 0 8px; }
+th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+thead th { color: var(--text-secondary); font-weight: 600; }
+tbody tr:last-child td { border-bottom: 0; }
+.foot { color: var(--text-secondary); font-size: 12px; margin: 14px 0 0; line-height: 1.6; }
+.hidden { display: none; }
+@media print {
+  .toolbar { display: none; }
+  #tables { display: block !important; }
+  .viz-root { max-width: none; }
+}
+</style>
+</head>
+<body>
+<div class="viz-root">
+<header>
+  <h1>Qwen4-35B-A3B-FP8: vLLM vs CrocInfer speed against prompt length</h1>
+  <p>Same machine (2 × Intel Arc Pro B70), same official checkpoint, both with MTP speculative decoding enabled.</p>
+  <p>Each point is the mean of 2 runs at one prompt length; the prompt is a slice of the Python standard library source, with a random nonce in front so the prefix cache stays cold.</p>
+</header>
+
+<div class="toolbar">
+  <button id="btn-light" type="button">Light</button>
+  <button id="btn-dark" type="button">Dark</button>
+  <span class="spacer"></span>
+  <button id="btn-table" type="button" aria-pressed="false">Show table</button>
+</div>
+
+<div class="grid2">
+  <figure class="card">
+    <h2>Decode speed (generation)</h2>
+    <p class="sub">tok/s, higher is better; x axis: prompt tokens, log scale</p>
+    <div class="legend" data-legend="decode"></div>
+    <div class="chart-wrap"><svg id="svg-decode" role="img" tabindex="0" aria-label="Decode speed against prompt length, vLLM and CrocInfer"></svg><div class="tooltip" id="tt-decode"></div></div>
+  </figure>
+  <figure class="card">
+    <h2>Prefill speed (prompt processing)</h2>
+    <p class="sub">tok/s, higher is better; x axis: prompt tokens, log scale</p>
+    <div class="legend" data-legend="prefill"></div>
+    <div class="chart-wrap"><svg id="svg-prefill" role="img" tabindex="0" aria-label="Prefill speed against prompt length, vLLM and CrocInfer"></svg><div class="tooltip" id="tt-prefill"></div></div>
+  </figure>
+</div>
+
+<div id="tables" class="hidden">
+  <div class="tbl-wrap">
+    <table id="tbl">
+      <caption>Values (mean of the two runs; prompt tokens are the tokenizer's count)</caption>
+      <thead>
+        <tr>
+          <th>Prompt tokens (vLLM / CrocInfer)</th>
+          <th>vLLM decode tok/s</th><th>CrocInfer decode tok/s</th><th>CrocInfer</th>
+          <th>vLLM prefill tok/s</th><th>CrocInfer prefill tok/s</th><th>CrocInfer</th>
+          <th>vLLM TTFT s</th><th>CrocInfer TTFT s</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+
+<p class="foot" id="foot"></p>
+</div>
+
+<script id="curve-data" type="application/json">{"vllm":[{"target":1000,"prompt":1039,"ttft":0.8172084093093872,"total":4.889248013496399,"prefill":1273.314743004874,"decode":125.49729415046482,"runs":[{"prompt":1042,"ttft":0.8242092132568359,"total":4.927423477172852,"prefill":1264.2421162493085,"decode":124.53651384812478},{"prompt":1039,"ttft":0.8102076053619385,"total":4.851072549819946,"prefill":1282.387369760439,"decode":126.45807445280488}]},{"target":2000,"prompt":2258,"ttft":1.938574194908142,"total":5.977174401283264,"prefill":1164.2671780586315,"decode":126.59243738804878,"runs":[{"prompt":2256,"ttft":1.9326069355010986,"total":5.880792617797852,"prefill":1167.3351464068144,"decode":129.42653692587712},{"prompt":2258,"ttft":1.9445414543151855,"total":6.073556184768677,"prefill":1161.1992097104487,"decode":123.75833785022043}]},{"target":4000,"prompt":4317,"ttft":3.964020252227783,"total":7.7068575620651245,"prefill":1088.9204526460767,"decode":136.5723861730233,"runs":[{"prompt":4316,"ttft":3.9606313705444336,"total":7.771367311477661,"prefill":1089.7252473680016,"decode":134.09483310325066},{"prompt":4317,"ttft":3.967409133911133,"total":7.642347812652588,"prefill":1088.1156579241515,"decode":139.04993924279592}]},{"target":8000,"prompt":8068,"ttft":7.548121333122253,"total":11.413801074028015,"prefill":1068.809700264495,"decode":132.2075626747052,"runs":[{"prompt":8067,"ttft":7.541765213012695,"total":11.361531257629395,"prefill":1069.6434816190056,"decode":133.77782671275543},{"prompt":8068,"ttft":7.5544774532318115,"total":11.466070890426636,"prefill":1067.975918909984,"decode":130.63729863665498}]},{"target":16000,"prompt":15888,"ttft":15.280524849891663,"total":19.208080172538757,"prefill":1039.7221676481313,"decode":130.1083204401,"runs":[{"prompt":15887,"ttft":15.282779693603516,"total":19.225507974624634,"prefill":1039.536021490212,"decode":129.60568509368778},{"prompt":15888,"ttft":15.27827000617981,"total":19.19065237045288,"prefill":1039.9083138060503,"decode":130.61095578651216}]},{"target":32000,"prompt":32030,"ttft":31.905933141708374,"total":35.787126898765564,"prefill":1003.9051397930903,"decode":131.70134268136758,"runs":[{"prompt":32031,"ttft":31.93720030784607,"total":35.750065088272095,"prefill":1002.9370042223421,"decode":134.0199638401297},{"prompt":32030,"ttft":31.87466597557068,"total":35.82418870925903,"prefill":1004.8732753638383,"decode":129.3827215226055}]},{"target":64000,"prompt":64148,"ttft":66.97442591190338,"total":71.07977223396301,"prefill":957.7985611000304,"decode":124.4725488778425,"runs":[{"prompt":64148,"ttft":66.9496636390686,"total":71.06482481956482,"prefill":958.1526853641474,"decode":124.17496607955036},{"prompt":64148,"ttft":66.99918818473816,"total":71.0947196483612,"prefill":957.4444368359133,"decode":124.77013167613464}]},{"target":128000,"prompt":127885,"ttft":142.3579624891281,"total":146.55769193172455,"prefill":898.3345345098724,"decode":121.98265511258606,"runs":[{"prompt":127885,"ttft":142.46622776985168,"total":146.4548740386963,"prefill":897.6513381584929,"decode":128.1136419620439},{"prompt":127885,"ttft":142.24969720840454,"total":146.6605098247528,"prefill":899.0177308612518,"decode":115.85166826312822}]},{"target":224000,"prompt":226118,"ttft":272.5564237833023,"total":276.76725447177887,"prefill":829.6135855548125,"decode":121.40767773544093,"runs":[{"prompt":226115,"ttft":272.6183171272278,"total":276.9179127216339,"prefill":829.4196897065973,"decode":118.84838673312036},{"prompt":226118,"ttft":272.49453043937683,"total":276.6165962219238,"prefill":829.8074814030279,"decode":123.9669687377615}]}],"crocinfer":[{"target":1000,"prompt":1041,"ttft":0.20229780673980713,"total":3.1530872583389282,"prefill":5150.84737566051,"decode":173.18761626367842,"runs":[{"prompt":1043,"ttft":0.2019357681274414,"total":3.126556873321533,"prefill":5165.008703865498,"decode":174.72348780239264},{"prompt":1041,"ttft":0.20265984535217285,"total":3.1796176433563232,"prefill":5136.6860474555215,"decode":171.6517447249642}]},{"target":2000,"prompt":2255,"ttft":0.40446901321411133,"total":3.33050000667572,"prefill":5578.060755653538,"decode":174.75564911264894,"runs":[{"prompt":2257,"ttft":0.40788769721984863,"total":3.258418560028076,"prefill":5533.3858201256135,"decode":179.26485437052364},{"prompt":2255,"ttft":0.401050329208374,"total":3.4025814533233643,"prefill":5622.735691181462,"decode":170.2464438547742}]},{"target":4000,"prompt":4315,"ttft":0.7576843500137329,"total":3.7669581174850464,"prefill":5695.969481678079,"decode":170.04059697648125,"runs":[{"prompt":4316,"ttft":0.7634596824645996,"total":3.661534070968628,"prefill":5653.212735565936,"decode":176.32397637100533},{"prompt":4315,"ttft":0.7519090175628662,"total":3.872382164001465,"prefill":5738.726227790224,"decode":163.75721758195715}]},{"target":8000,"prompt":8068,"ttft":1.4035720825195312,"total":4.254708766937256,"prefill":5746.90111782776,"decode":179.24931343730557,"runs":[{"prompt":8064,"ttft":1.4102118015289307,"total":4.293327331542969,"prefill":5718.289969816684,"decode":177.2388219203661},{"prompt":8068,"ttft":1.3969323635101318,"total":4.216090202331543,"prefill":5775.5122658388345,"decode":181.25980495424506}]},{"target":16000,"prompt":15886,"ttft":2.935145139694214,"total":5.9590336084365845,"prefill":5413.0650920183825,"decode":169.25180371790543,"runs":[{"prompt":15890,"ttft":2.943782329559326,"total":6.087117671966553,"prefill":5397.817576538914,"decode":162.5661739318804},{"prompt":15886,"ttft":2.9265079498291016,"total":5.830949544906616,"prefill":5428.312607497851,"decode":175.93743350393046}]},{"target":32000,"prompt":32032,"ttft":6.290717601776123,"total":9.209261655807495,"prefill":5091.561611136705,"decode":175.09229001543474,"runs":[{"prompt":32027,"ttft":6.300181150436401,"total":9.203145503997803,"prefill":5083.504622368128,"decode":176.0269633945375},{"prompt":32032,"ttft":6.281254053115845,"total":9.215377807617188,"prefill":5099.618599905281,"decode":174.15761663633202}]},{"target":64000,"prompt":64147,"ttft":13.769215703010559,"total":16.875327825546265,"prefill":4658.76208851198,"decode":164.51631520301189,"runs":[{"prompt":64148,"ttft":13.76983094215393,"total":16.886693239212036,"prefill":4658.5902375621845,"decode":163.9469284486243},{"prompt":64147,"ttft":13.768600463867188,"total":16.863962411880493,"prefill":4658.933939461776,"decode":165.08570195739946}]},{"target":128000,"prompt":127885,"ttft":31.44729518890381,"total":34.704357504844666,"prefill":4066.6775591988167,"decode":157.00216211310567,"runs":[{"prompt":127887,"ttft":31.456053972244263,"total":34.62600040435791,"prefill":4065.576696709736,"decode":161.20146221501824},{"prompt":127885,"ttft":31.438536405563354,"total":34.78271460533142,"prefill":4067.778421687897,"decode":152.8028620111931}]},{"target":224000,"prompt":226116,"ttft":63.41369676589966,"total":66.70519530773163,"prefill":3565.720290067542,"decode":155.272466018815,"runs":[{"prompt":226115,"ttft":63.40398550033569,"total":66.65453672409058,"prefill":3566.2584649162604,"decode":157.20410626531122},{"prompt":226116,"ttft":63.42340803146362,"total":66.75585389137268,"prefill":3565.1821152188236,"decode":153.34082577231882}]}]}</script>
+<script>
+(function () {
+  "use strict";
+  const DATA = JSON.parse(document.getElementById("curve-data").textContent);
+  const SERIES = [
+    { key: "vllm", name: "vLLM" },
+    { key: "crocinfer", name: "CrocInfer" },
+  ];
+  const LIGHT = { vllm: "#257de0", crocinfer: "#f47230" };
+  const DARK = { vllm: "#338ced", crocinfer: "#e76624" };
+  if (location.hash.indexOf("static") >= 0) document.body.classList.add("static");
+  if (location.hash.indexOf("table") >= 0) {
+    document.getElementById("tables").classList.remove("hidden");
+    document.getElementById("btn-table").setAttribute("aria-pressed", "true");
+  }
+
+  const isDark = () => {
+    const t = document.documentElement.getAttribute("data-theme");
+    if (t === "dark") return true;
+    if (t === "light") return false;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  };
+  const colorOf = s => isDark() ? DARK[s.key] : LIGHT[s.key];
+  const fmt = n => n.toLocaleString("en-US");
+
+  const CHARTS = [
+    { id: "decode", field: "decode" },
+    { id: "prefill", field: "prefill" },
+  ];
+  const W = 560, H = 364;
+  const M = { l: 58, r: 96, t: 16, b: 54 };
+  const PW = W - M.l - M.r, PH = H - M.t - M.b;
+  const X_MIN = 1000, X_MAX = 250000;
+  const xOf = v => M.l + (Math.log10(v) - Math.log10(X_MIN)) / (Math.log10(X_MAX) - Math.log10(X_MIN)) * PW;
+
+  function niceMax(v) {
+    const p = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const s of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (s * p >= v) return s * p;
+    return 10 * p;
+  }
+  const Y_MAX = {
+    decode: niceMax(Math.max(...DATA.vllm.map(r => r.decode), ...DATA.crocinfer.map(r => r.decode)) * 1.06),
+    prefill: niceMax(Math.max(...DATA.vllm.map(r => r.prefill), ...DATA.crocinfer.map(r => r.prefill)) * 1.06),
+  };
+  // the two servers tokenize the same text a few tokens apart, so points are paired by target length
+  const TARGETS = DATA.vllm.map(r => r.target).sort((a, b) => a - b);
+  const rowAt = (s, target) => DATA[s.key].find(r => r.target === target);
+
+  function draw(cfg) {
+    const svg = document.getElementById("svg-" + cfg.id);
+    const wrap = svg.parentElement;
+    const yMax = Y_MAX[cfg.id];
+    const yOf = v => M.t + PH - v / yMax * PH;
+    const NS = "http://www.w3.org/2000/svg";
+    const el = (tag, attrs) => {
+      const e = document.createElementNS(NS, tag);
+      for (const k in attrs) e.setAttribute(k, attrs[k]);
+      svg.appendChild(e);
+      return e;
+    };
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.innerHTML = "";
+
+    // gridlines and y ticks
+    for (const t of [yMax / 4, yMax / 2, 3 * yMax / 4, yMax]) {
+      el("line", { x1: M.l, x2: M.l + PW, y1: yOf(t), y2: yOf(t), "class": "gridline" });
+      const tx = el("text", { x: M.l - 8, y: yOf(t) + 4, "class": "tick tick-y" });
+      tx.textContent = fmt(Math.round(t));
+    }
+    {
+      const tx = el("text", { x: M.l - 8, y: yOf(0) + 4, "class": "tick tick-y" });
+      tx.textContent = "0";
+    }
+    el("line", { x1: M.l, x2: M.l + PW, y1: M.t + PH, y2: M.t + PH, "class": "baseline" });
+
+    // x ticks: 2K .. 200K; the first data point (1K) sits on the axis and stays unlabeled
+    for (const t of [2000, 5000, 10000, 20000, 50000, 100000, 200000]) {
+      el("line", { x1: xOf(t), x2: xOf(t), y1: M.t + PH, y2: M.t + PH + 5, "class": "baseline" });
+      const tx = el("text", { x: xOf(t), y: M.t + PH + 19, "class": "tick tick-x" });
+      tx.textContent = (t / 1000) + "K";
+    }
+    {
+      const xa = el("text", { x: M.l + PW / 2, y: H - 12, "class": "axis-title", "text-anchor": "middle" });
+      xa.textContent = "Prompt length (tokens, log scale)";
+      const ya = el("text", { x: 13, y: M.t + PH / 2, "class": "axis-title", "text-anchor": "middle", transform: "rotate(-90 13 " + (M.t + PH / 2) + ")" });
+      ya.textContent = "tok/s";
+    }
+
+    // series lines and dots
+    const labels = [];
+    for (const s of SERIES) {
+      const pts = TARGETS.map(t => rowAt(s, t)).filter(Boolean);
+      const d = pts.map((p, i) => (i ? "L" : "M") + xOf(p.prompt).toFixed(1) + " " + yOf(p[cfg.field]).toFixed(1)).join(" ");
+      el("path", { d: d, "class": "series-line", stroke: colorOf(s) });
+      for (const p of pts) el("circle", { cx: xOf(p.prompt), cy: yOf(p[cfg.field]), r: 4, fill: colorOf(s), "class": "series-dot" });
+      const last = pts[pts.length - 1];
+      labels.push({ lx: xOf(last.prompt) + 10, ly: yOf(last[cfg.field]), name: s.name, val: Math.round(last[cfg.field]) });
+    }
+    // direct end labels: value over name; keep the two labels apart if their points are close
+    labels.sort((a, b) => a.ly - b.ly);
+    for (let i = 1; i < labels.length; i++) if (labels[i].ly - labels[i - 1].ly < 38) labels[i].ly = labels[i - 1].ly + 38;
+    for (const L of labels) {
+      const a = el("text", { x: L.lx, y: L.ly - 1, "class": "end-label" });
+      a.textContent = L.val;
+      const b = el("text", { x: L.lx, y: L.ly + 19, "class": "end-label name" });
+      b.textContent = L.name;
+    }
+
+    // hover and keyboard layer: crosshair snaps to the nearest prompt length
+    const tt = document.getElementById("tt-" + cfg.id);
+    const chLine = el("line", { x1: 0, x2: 0, y1: M.t, y2: M.t + PH, "class": "crosshair", visibility: "hidden" });
+    const band = el("rect", { x: M.l, y: M.t, width: PW, height: PH, "class": "hover-band" });
+    let active = -1;
+    const showAt = (idx, clientX, clientY) => {
+      active = idx;
+      const target = TARGETS[idx];
+      const cx = xOf(target);
+      chLine.setAttribute("x1", cx); chLine.setAttribute("x2", cx); chLine.setAttribute("visibility", "visible");
+      tt.textContent = "";
+      const h = document.createElement("div"); h.className = "tt-h"; h.textContent = "About " + fmt(target) + " prompt tokens"; tt.appendChild(h);
+      for (const s of SERIES) {
+        const r = rowAt(s, target);
+        if (!r) continue;
+        const row = document.createElement("div"); row.className = "tt-row";
+        const key = document.createElement("span"); key.className = "tt-key"; key.style.borderTopColor = colorOf(s); row.appendChild(key);
+        const val = document.createElement("span"); val.className = "tt-val"; val.textContent = fmt(Math.round(r[cfg.field])) + " tok/s"; row.appendChild(val);
+        const nm = document.createElement("span"); nm.className = "tt-name"; nm.textContent = s.name + " (" + fmt(r.prompt) + ")"; row.appendChild(nm);
+        tt.appendChild(row);
+      }
+      const v = rowAt(SERIES[0], target), c = rowAt(SERIES[1], target);
+      if (v && c) {
+        const sub = document.createElement("div"); sub.className = "tt-sub";
+        sub.textContent = "CrocInfer is " + (c[cfg.field] / v[cfg.field]).toFixed(2) + "× vLLM";
+        tt.appendChild(sub);
+      }
+      tt.classList.add("on");
+      const wr = wrap.getBoundingClientRect();
+      const tw = tt.offsetWidth || 170, th = tt.offsetHeight || 60;
+      let left, top;
+      if (clientX === undefined) {
+        // keyboard: anchor to the point
+        const box = svg.getBoundingClientRect();
+        left = (cx / W) * box.width + 14; top = (M.t / H) * box.height;
+      } else {
+        left = clientX - wr.left + 14; top = clientY - wr.top - 12;
+      }
+      if (left + tw > wr.width) left = Math.max(0, left - tw - 28);
+      if (top < 0) top = 0; if (top + th > wr.height) top = Math.max(0, wr.height - th);
+      tt.style.left = left + "px"; tt.style.top = top + "px";
+    };
+    const hide = () => { active = -1; chLine.setAttribute("visibility", "hidden"); tt.classList.remove("on"); };
+    band.addEventListener("pointermove", (evt) => {
+      const box = svg.getBoundingClientRect();
+      const px = (evt.clientX - box.left) / box.width * W;
+      let best = 0, bd = Infinity;
+      TARGETS.forEach((t, i) => { const dd = Math.abs(xOf(t) - px); if (dd < bd) { bd = dd; best = i; } });
+      showAt(best, evt.clientX, evt.clientY);
+    });
+    band.addEventListener("pointerleave", hide);
+    svg.addEventListener("focus", () => showAt(active < 0 ? TARGETS.length - 1 : active));
+    svg.addEventListener("blur", hide);
+    svg.addEventListener("keydown", (evt) => {
+      if (evt.key === "ArrowLeft" || evt.key === "ArrowRight") {
+        evt.preventDefault();
+        const i = active < 0 ? 0 : Math.min(TARGETS.length - 1, Math.max(0, active + (evt.key === "ArrowLeft" ? -1 : 1)));
+        showAt(i);
+      } else if (evt.key === "Escape") hide();
+    });
+  }
+
+  function legends() {
+    for (const d of document.querySelectorAll(".legend")) {
+      d.textContent = "";
+      for (const s of SERIES) {
+        const k = document.createElement("span"); k.className = "key";
+        const l = document.createElement("span"); l.className = "line"; l.style.borderTopColor = colorOf(s);
+        k.appendChild(l); k.appendChild(document.createTextNode(s.name)); d.appendChild(k);
+      }
+    }
+  }
+
+  function table() {
+    const tb = document.querySelector("#tbl tbody");
+    tb.textContent = "";
+    const rows = TARGETS.map((t) => ({ v: rowAt(SERIES[0], t), c: rowAt(SERIES[1], t) })).filter(r => r.v && r.c);
+    for (const { v, c } of rows) {
+      const tr = document.createElement("tr");
+      const cells = [
+        fmt(v.prompt) + " / " + fmt(c.prompt),
+        Math.round(v.decode).toString(), Math.round(c.decode).toString(), (c.decode / v.decode).toFixed(2) + "×",
+        Math.round(v.prefill).toString(), Math.round(c.prefill).toString(), (c.prefill / v.prefill).toFixed(2) + "×",
+        v.ttft.toFixed(2), c.ttft.toFixed(2),
+      ];
+      for (const t of cells) { const td = document.createElement("td"); td.textContent = t; tr.appendChild(td); }
+      tb.appendChild(tr);
+    }
+  }
+
+  function redrawAll() {
+    const theme = document.documentElement.getAttribute("data-theme");
+    document.getElementById("btn-light").setAttribute("aria-pressed", theme === "light" ? "true" : "false");
+    document.getElementById("btn-dark").setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
+    legends();
+    for (const cfg of CHARTS) draw(cfg);
+  }
+
+  document.getElementById("btn-light").addEventListener("click", () => { document.documentElement.setAttribute("data-theme", "light"); redrawAll(); });
+  document.getElementById("btn-dark").addEventListener("click", () => { document.documentElement.setAttribute("data-theme", "dark"); redrawAll(); });
+  document.getElementById("btn-table").addEventListener("click", (e) => {
+    const on = !document.getElementById("tables").classList.toggle("hidden");
+    e.currentTarget.setAttribute("aria-pressed", on ? "true" : "false");
+    e.currentTarget.textContent = on ? "Hide table" : "Show table";
+  });
+  if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redrawAll);
+
+  table();
+  redrawAll();
+  document.getElementById("foot").textContent =
+    "Measured 2026-12-20 on tenks-01-home (2 × Intel Arc Pro B70). vLLM 0.35.0rc1.dev111 (qwen4-vllm-xpu:dflash2-20261204, TP=2, FULL_DECODE_ONLY, MTP 2, max-model-len 262144, gpu-memory-utilization 0.92); " +
+    "CrocInfer (crocinfer-dev:2026.1-26.35, TP=2, --max-draft 7, --capacity 262144, Qwen4 b70-pack-fp8). " +
+    "Request: temperature 0, ignore_eos, max_tokens 512, enable_thinking false. During the first vLLM pass other LAN clients shared the server; the 128K and 224K points were re-measured on an idle server and the chart shows those. " +
+    "Runs per point: 2, mean shown.";
+})();
+</script>
+</body>
+</html>

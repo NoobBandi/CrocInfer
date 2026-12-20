@@ -176,6 +176,15 @@ The benchmark prompts and their exact settings are in [bench/prompts](bench/prom
 Run benchmarks on an idle host: speculation cycles are driven from the CPU, and a busy host costs
 a few percent.
 
+### Compared with vLLM, by prompt length
+
+![Qwen4-35B-A3B-FP8 decode and prefill speed against prompt length, vLLM and CrocInfer](bench/curves/qwen4-curves.png)
+
+Decode and prefill speed of Qwen4-35B-A3B-FP8 on the same two B70s under CrocInfer and vLLM
+(`qwen4-vllm-xpu`, TP=2, MTP 2), 1K to 226K-token prompts: CrocInfer decodes 1.25-1.38x faster and
+prefills 4.05-5.38x faster. The interactive chart, the numbers as a table and the method are in
+[bench/curves](bench/curves/README.md).
+
 `crocinfer-nano-check` compares Nano with reference activations made by `ref/nano` (layer by layer, MTP,
 teacher-forced decoding).
 
@@ -230,6 +239,7 @@ src/vision/      image decode and preprocessing for the Qwen4 vision tower
 src/tools/       crocinfer-pack, crocinfer-run (both models), crocinfer-nano-check, crocinfer-tokenize
 scripts/         run.sh, pack.sh, serve.sh, bench.sh, test.sh, check_repo.sh, profile.sh
 bench/prompts/   the benchmark prompts and their reference results
+bench/curves/    vLLM vs CrocInfer speed curves (Qwen4), the measurement script and the chart
 cmake/           test registration, CPU-only build
 tests/           kernel and model tests, parser and tokenizer checkers
 ref/             reference exporters (Hugging Face / mistral_common, CPU)
