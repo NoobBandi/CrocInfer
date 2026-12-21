@@ -170,6 +170,16 @@ add_executable(probe_graph2 tests/probe_graph2.cpp)
 target_include_directories(probe_graph2 PRIVATE src)
 target_link_libraries(probe_graph2 crocinfer_rt)
 
+# Research probes for EXL3-style mul1 trellis weights (docs/research/exl3-trellis.md): a DPAS GEMV
+# microbenchmark (one card) and a host-only requantization-error check on Nano's MXFP4 experts.
+add_executable(probe_trellis_gemv probes/trellis_gemv.cpp)
+target_link_libraries(probe_trellis_gemv crocinfer_sycl)
+add_executable(probe_trellis_quality probes/trellis_quality.cpp)
+target_include_directories(probe_trellis_quality PRIVATE src)
+target_link_libraries(probe_trellis_quality crocinfer_io)
+find_package(OpenMP REQUIRED)
+target_link_libraries(probe_trellis_quality OpenMP::OpenMP_CXX)
+
 # ---- tests (CTest labels cpu / gpu / gpu2 / slow / needs-ref) and the CROCINFER_CPU_ONLY build ----------------
 include(cmake/tests.cmake)
 # Ninja: the icpx -fsycl link reports its temporary device objects (/tmp/icpx-*) as link inputs, so the
