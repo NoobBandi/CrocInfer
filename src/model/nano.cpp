@@ -43,6 +43,7 @@ constexpr size_t kGdpState = static_cast<size_t>(kGdpHeads) * 64 * 128;  // fp32
 // all-reduce sites: 2 per block, then the MTP head's three
 constexpr int kMtpSite = 2 * D::kBlocks;
 constexpr int kPfSites = 4;       // prefill all-reduces: a ring of sites, end_step() after each
+constexpr int kMaxMb = 3;         // prefill micro-batches per pass
 constexpr size_t kMx8TmpElems = static_cast<size_t>(9216) * 3072;  // largest MXFP8 matrix (fp8 GDP in_proj)
 constexpr int kGdpProjQ = 9216;   // in_proj columns quantised to MXFP8 (conv channels | gate); the rest bf16
 
@@ -245,12 +246,12 @@ struct Nano::Rank {
   // prefill
   int rows = D::kMaxM;         // activation buffer rows: max(8, prefill chunk)
   // What a prefill micro-batch keeps between its phases: S, emb, x_mix, x_sc, part, part2 of its own
-  // (mb[0] is the allocation above, mb[1] exists with pairing); fin rows [row0, row0 + n) of a
-  // buffer of 2 * rows. The other activations are scratch of one phase.
+  // (mb[0] is the allocation above, the others exist with pairing); fin rows [row0, row0 + n) of a
+  // buffer of kMaxMb * rows. The other activations are scratch of one phase.
   struct Mb {
     float *S = nullptr, *part = nullptr, *part2 = nullptr;
     uint16_t *emb = nullptr, *x_mix = nullptr, *x_sc = nullptr;
-  } mb[2];
+  } mb[kMaxMb];
   uint16_t* fin0 = nullptr;
   void use(int b, int row0) {
     S = mb[b].S, part = mb[b].part, part2 = mb[b].part2;
@@ -470,8 +471,10 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   const bool pf_copy = !e_copy || std::string(e_copy) != "0";
   if (const char* e = std::getenv("CROCINFER_PF_PAIR")) pf_pair_ = std::string(e) != "0";
   if (const char* e = std::getenv("CROCINFER_PF_MIN_SPLIT")) pf_min_split_ = std::max(D::kMaxM + 1, std::atoi(e));
+  if (const char* e = std::getenv("CROCINFER_PF_MBS")) pf_mbs_ = std::clamp(std::atoi(e), 1, kMaxMb);
+  if (!pf_pair_ || !pf_copy || opt_.prefill_chunk <= D::kMaxM) pf_mbs_ = 1;
   if (pf_copy && opt_.prefill_chunk > D::kMaxM)
-    pcx_ = std::make_unique<rt::CopyExchange>(cl_, static_cast<size_t>(opt_.prefill_chunk) * kPartW * 4, 4);
+    pcx_ = std::make_unique<rt::CopyExchange>(cl_, static_cast<size_t>(opt_.prefill_chunk) * kPartW * 4, 2 * kMaxMb);
   for (int r = 0; r < 2; ++r) rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
   tok_host_ = sycl::malloc_host<int32_t>(D::kMaxM, cl_.ctx);
   in_host_ = static_cast<int32_t*>(sycl::malloc_host(kInWords * 4 + D::kMaxM * D::kD * 2, cl_.ctx));
@@ -578,10 +581,10 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->hid = R->dev<uint16_t>(M * kFfnHidden);
     R->part2 = R->dev<float>(M * D::kD);
     R->u = R->dev<float>(M * D::kD);
-    R->fin0 = R->fin = R->dev<uint16_t>(2 * static_cast<size_t>(M) * D::kD);
+    R->fin0 = R->fin = R->dev<uint16_t>(static_cast<size_t>(pf_mbs_) * M * D::kD);
     R->mb[0] = {R->S, R->part, R->part2, R->emb, R->x_mix, R->x_sc};
-    if (pf_pair_ && pf_copy && opt_.prefill_chunk > D::kMaxM) {
-      auto& b1 = R->mb[1];
+    for (int m = 1; m < pf_mbs_; ++m) {
+      auto& b1 = R->mb[m];
       b1.S = R->dev<float>(static_cast<size_t>(M) * 3 * D::kD);
       b1.part = R->dev<float>(M * kPartW);
       b1.part2 = R->dev<float>(M * D::kD);
@@ -778,11 +781,11 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
   // partial crosses the link on the copy engines. Probes and core hooks take the kernel path, one
   // chunk at a time.
   const bool copy = pcx_ && !probe_ && !core_;
-  const bool pair = copy && pf_pair_ && ranks_[0]->mb[1].S;
+  const bool pair = copy && pf_mbs_ > 1;
   const char* e_short = std::getenv("CROCINFER_PF_SPLIT_SHORT");
   const bool split_short = !e_short || std::string(e_short) != "0";
   for (int i = 0; i < n;) {
-    const int r = std::min(pair ? 2 * C : C, n - i);
+    const int r = std::min(pair ? pf_mbs_ * C : C, n - i);
     const int32_t nx = i + r < n ? tokens[i + r] : next;
     if (r <= D::kMaxM) {  // decode-sized tail: the step kernels
       use_mb(0, 0);
@@ -802,14 +805,27 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
       pos_ += r;
       last_rows_ = r;
     } else {
-      // A pass of more than C rows splits on the unpaired chunk grid (C rows, then the rest): long
-      // prompts give the same bits paired or not. A shorter pass splits in halves once each has
-      // pf_min_split_ rows (CROCINFER_PF_SPLIT_SHORT=0: never). One micro-batch alone gains nothing
-      // from the copy engines and takes the kernel all-reduce.
-      int na = r;
-      if (pair && r > C) na = r - C > D::kMaxM ? C : (r + 1) / 2;
-      else if (pair && split_short && r >= 2 * pf_min_split_) na = (r + 1) / 2;
-      prefill_pass(tokens + i, na, r - na, nx, copy && na < r);
+      // A pass of more than C rows splits on the unpaired chunk grid (C rows at a time, then the
+      // rest): long prompts give the same bits paired or not (unless a rest of at most 8 rows has to
+      // join its neighbour). A shorter pass splits in halves once each has pf_min_split_ rows
+      // (CROCINFER_PF_SPLIT_SHORT=0: never). One micro-batch alone gains nothing from the copy
+      // engines and takes the kernel all-reduce.
+      std::vector<int> mbs;
+      if (pair && r > C) {
+        int left = r;
+        while (left > C) mbs.push_back(C), left -= C;
+        if (left > D::kMaxM) {
+          mbs.push_back(left);
+        } else {  // too few rows for a micro-batch of their own: halve them with the last C
+          mbs.back() = (C + left + 1) / 2;
+          mbs.push_back(C + left - mbs.back());
+        }
+      } else if (pair && split_short && r >= 2 * pf_min_split_) {
+        mbs = {(r + 1) / 2, r / 2};
+      } else {
+        mbs = {r};
+      }
+      prefill_pass(tokens + i, mbs, nx, copy && mbs.size() > 1);
     }
     i += r;
   }
@@ -819,9 +835,11 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
 // Per block the micro-batches take turns: A's phase A, B's phase A (while A's partial crosses), A's
 // phase B (while B's crosses), B's phase B, then the next block's A starts with A's phase C. Every
 // state and cache (GDP, conv, MQA KV and indexer) is written by A before B reads it, in queue order.
-void Nano::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next, bool copy) {
-  const int nmb = nb > 0 ? 2 : 1;
-  const int ns[2] = {na, nb}, r0[2] = {0, na};
+void Nano::prefill_pass(const int32_t* tokens, const std::vector<int>& ns, int32_t next, bool copy) {
+  const int nmb = static_cast<int>(ns.size());
+  std::vector<int> r0(nmb, 0);
+  for (int m = 1; m < nmb; ++m) r0[m] = r0[m - 1] + ns[m - 1];
+  const int rows = r0[nmb - 1] + ns[nmb - 1];
   const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
   for (int m = 0; m < nmb; ++m) {
     use_mb(m, r0[m]);
@@ -846,15 +864,15 @@ void Nano::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next, boo
   if (mtp_)  // MTP rows: (token i + 1, the final hidden of row i), fin rows of the whole pass
     for (int m = 0; m < nmb; ++m) {
       std::vector<int32_t> t(tokens + r0[m] + 1, tokens + r0[m] + ns[m]);
-      t.push_back(r0[m] + ns[m] < na + nb ? tokens[r0[m] + ns[m]] : next);
+      t.push_back(r0[m] + ns[m] < rows ? tokens[r0[m] + ns[m]] : next);
       mtp_step(t.data(), ns[m], pos_ + r0[m], MtpIn::Target, r0[m], nullptr);
     }
   for (auto& R : ranks_) R->q->wait();
   if (pcx_) pcx_->wait();
   par_->check();
   ar_->check();
-  pos_ += na + nb;
-  last_rows_ = na + nb;
+  pos_ += rows;
+  last_rows_ = rows;
 }
 
 void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {

@@ -194,17 +194,19 @@ phase C: write the FFN output, fused with the next block's reads (or the final r
 readout -> lm_head (vocabulary half) -> candidates -> rendezvous -> sample
 ```
 
-**Prefill** runs passes of up to 2 x `prefill_chunk` rows (default 1024) through all 40 blocks: BF16
+**Prefill** runs passes of up to 3 x `prefill_chunk` rows (default 1024) through all 40 blocks: BF16
 projections on the DPAS GEMM, MXFP8 projections dequantised (exactly) to a BF16 buffer for the same
 GEMM, the chunked GDP kernel, the MXFP4 experts grouped by expert on DPAS, and sparse-MQA scoring in
 passes of 128 rows. Each block runs in three phases: A (reads, routed experts, mixer), B (mixer write,
 FFN) and C (FFN write fused with the next block's reads). The phases end and start at the two
-all-reduces. A pass runs as two micro-batches that take turns per phase (A of the first, A of the
-second, B of the first, B of the second, then C), so that one computes while the other's partial
-crosses on `rt::CopyExchange`. A pass longer than `prefill_chunk` splits on the chunk grid (its first
-`prefill_chunk` rows, then the rest), so a long prompt gives the same bits paired or not. A shorter
+all-reduces. A pass runs as up to three micro-batches that take turns per phase (A of each, then B of
+each; C of each opens the next block), so that the others compute while one's partial crosses on
+`rt::CopyExchange`. A pass longer than `prefill_chunk` splits on the chunk grid (`prefill_chunk` rows
+at a time, then the rest), so a long prompt gives the same bits as without micro-batches. A shorter
 pass splits in halves once each half has 256 rows. A pass that stays whole uses kernel all-reduces.
-Switches: `CROCINFER_PF_COPY=0` (kernel all-reduces throughout), `CROCINFER_PF_PAIR=0`,
+Measured on an 8K prompt: one micro-batch 2843 tok/s, two 3914, three 4427; with all transfers
+removed (wrong results, a bound) 5002. The third micro-batch costs about 175 MB per card. Switches:
+`CROCINFER_PF_COPY=0` (kernel all-reduces throughout), `CROCINFER_PF_MBS=1..3` (default 3),
 `CROCINFER_PF_SPLIT_SHORT=0`, `CROCINFER_PF_MIN_SPLIT`. With MTP on, the MTP layer then runs
 teacher-forced over each micro-batch to fill its own caches.
 

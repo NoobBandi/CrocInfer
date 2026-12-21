@@ -102,6 +102,16 @@ void Cluster::check_resident(const std::string& model) const {
   }
 }
 
+std::string Cluster::free_summary() const {
+  std::string s;
+  for (int r = 0; r < world(); ++r) {
+    const size_t f = free_bytes(r);
+    if (f == SIZE_MAX) return "";
+    s += (r ? ", card " : "card ") + std::to_string(r) + " " + std::to_string(f >> 20) + " MiB free";
+  }
+  return s;
+}
+
 Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_(cluster), rank_(rank) {
   pack_ = std::make_unique<io::PackFile>(pack_path);
   const bool host = pack_->rank() == pack::kHostRank;

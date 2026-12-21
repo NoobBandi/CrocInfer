@@ -343,7 +343,8 @@ int run_nano(int argc, char** argv) {
   opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
   opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
   Nano nano(cl, packs, opt);
-  std::printf("NemoChonk Nano: loaded in %.1f s (capacity %d)\n", nano.load_seconds(), opt.capacity);
+  std::printf("NemoChonk Nano: loaded in %.1f s (capacity %d; %s)\n", nano.load_seconds(), opt.capacity,
+              cl.free_summary().c_str());
   std::fflush(stdout);
 
   if (dec_n > 0) return decode_bench(nano, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));

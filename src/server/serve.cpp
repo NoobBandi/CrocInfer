@@ -948,7 +948,7 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
   rt::Cluster cl(2, false);
   model::Nano nano(cl, packs, opt);
-  std::fprintf(stderr, "loaded in %.1f s\n", nano.load_seconds());
+  std::fprintf(stderr, "loaded in %.1f s (%s)\n", nano.load_seconds(), cl.free_summary().c_str());
   NanoEngine eng(nano);
   Server s(eng, Arch::Nano, tk, arg(argc, argv, "--served-model-name", "nemochonk-nano"), opt.capacity);
   s.mchat = std::make_unique<tok::MistralChat>(tok::MistralChat::from_dir(tk, model_dir));
@@ -1002,7 +1002,7 @@ int main(int argc, char** argv) {
     opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
     rt::Cluster cl(2, false);
     model::Qwen4 qwen(cl, packs, opt);
-    std::fprintf(stderr, "loaded in %.1f s\n", qwen.load_seconds());
+    std::fprintf(stderr, "loaded in %.1f s (%s)\n", qwen.load_seconds(), cl.free_summary().c_str());
     Qwen4Engine eng(qwen);
     // Vision tower on both cards: each encodes into its own feature buffer (a few ms per image beats
     // a peer copy of the features). One image at a time, up to --image-max-pixels.

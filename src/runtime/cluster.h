@@ -46,6 +46,8 @@ struct Cluster {
   // After a model is loaded: throws if a card has (almost) no memory left, i.e. allocations may have
   // spilled to system memory.
   void check_resident(const std::string& model) const;
+  // "card 0 N MiB free, card 1 M MiB free" (empty when the driver does not report it), for load logs
+  std::string free_summary() const;
 };
 
 // The message for a failed device allocation of `bytes` on rank `rank` by `who`: names the size and,

@@ -159,8 +159,9 @@ class Nano {
   void phase_a(int b, int M, int pos0, bool copy, int mb);
   void phase_b(int b, int M, bool copy, int mb);
   void phase_c(int b, int M, bool copy, int mb);
-  // One prefill pass of na rows, then (nb > 0) nb more as a second micro-batch (needs pcx_).
-  void prefill_pass(const int32_t* tokens, int na, int nb, int32_t next, bool copy);
+  // One prefill pass of micro-batches of ns rows each, taking turns per phase (more than one needs
+  // copy, the all-reduces on pcx_).
+  void prefill_pass(const int32_t* tokens, const std::vector<int>& ns, int32_t next, bool copy);
   void use_mb(int mb, int row0);  // the ranks' activation pointers for micro-batch mb
   void allreduce(int r, int site, int M, const float* in, float* out, int n);
   void upload_positions(int pos0, int M, bool mtp);
@@ -187,7 +188,8 @@ class Nano {
   uint64_t pf_calls_[2] = {};
   // prefill all-reduces on the copy engines, sites 2 * mb + phase (CROCINFER_PF_COPY=0: kernel path)
   std::unique_ptr<rt::CopyExchange> pcx_;
-  bool pf_pair_ = true;      // two micro-batches per pass (CROCINFER_PF_PAIR=0: one)
+  bool pf_pair_ = true;      // micro-batches per pass (CROCINFER_PF_PAIR=0: one)
+  int pf_mbs_ = 3;           // at most this many (CROCINFER_PF_MBS, 1..3)
   int pf_min_split_ = 256;   // rows per micro-batch below which a pass stays whole (CROCINFER_PF_MIN_SPLIT)
   NanoProbe probe_;
   NanoCore core_;

@@ -35,7 +35,7 @@ XPU would need four B70s (estimated, not measured here).
   distribution as plain sampling. Under greedy decoding, speculation does not change the output: for
   Nano it is checked to be bit-identical to plain decoding.
 - **Fast prefill.** Prompts run in chunks on DPAS: GEMMs, expert-grouped MoE, chunked recurrences,
-  sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano 3.9K tok/s on an 8K prompt and 3.7K on a 32K prompt.
+  sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano 4.4K tok/s on an 8K prompt, 4.2K on 13K, 3.4K on 246K.
 - **An OpenAI-compatible server** (`crocinfer-serve`). It has reasoning and tool-call parsing that matches
   vLLM's parsers, prefix reuse across conversation turns, streaming, and image input for Qwen4.
 
@@ -119,15 +119,17 @@ scripts/serve.sh --model "$CKPT" --packs "$PACKS" -- --spec 0 --served-model-nam
 `--capacity` is the context length in tokens (prompt plus output): a multiple of 64. Qwen4 takes up
 to 262144. Nano takes up to 1049600 (its 1M positions plus room for drafts), but its caches need about
 7 KB per token on each card, so two B70s hold about 512K: `--capacity 513024` (500K plus room for
-drafts) leaves about 550 MiB free on each card. The server refuses a capacity the cards cannot hold.
+drafts) leaves about 460 MiB free on each card (the load line prints it). The server refuses a capacity
+the cards cannot hold.
 
-Nano at 500K (`--capacity 513024`), measured through the server:
+Nano at 500K (`--capacity 513024`). Decode and the needles were measured through the server; prefill
+with `crocinfer-run --prefill-bench` (MTP rows included, as the server runs them):
 
 | prompt | prefill | decode after it |
 |---|---|---|
-| 7.3K tokens | 2768 tok/s | 150 tok/s |
-| 246K tokens | 2473 tok/s (99 s) | 132 tok/s sustained over 8192 sampled tokens |
-| 473K tokens | 2251 tok/s (210 s) | 161 tok/s (short answer); 3 of 3 needles at depths 0.1 / 0.5 / 0.9 found |
+| 8K tokens | 4115 tok/s | 150 tok/s (on a 7.3K prompt) |
+| 246K tokens | 3424 tok/s (72 s) | 132 tok/s sustained over 8192 sampled tokens |
+| 471K tokens | 2983 tok/s (158 s) | 161 tok/s (short answer); 3 of 3 needles at depths 0.1 / 0.5 / 0.9 found |
 
 `crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
 authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
