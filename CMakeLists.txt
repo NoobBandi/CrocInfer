@@ -177,8 +177,10 @@ target_link_libraries(probe_trellis_gemv crocinfer_sycl)
 add_executable(probe_trellis_quality probes/trellis_quality.cpp)
 target_include_directories(probe_trellis_quality PRIVATE src)
 target_link_libraries(probe_trellis_quality crocinfer_io)
-find_package(OpenMP REQUIRED)
-target_link_libraries(probe_trellis_quality OpenMP::OpenMP_CXX)
+find_package(OpenMP)  # optional: without it the probe runs on one thread
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(probe_trellis_quality OpenMP::OpenMP_CXX)
+endif()
 
 # ---- tests (CTest labels cpu / gpu / gpu2 / slow / needs-ref) and the CROCINFER_CPU_ONLY build ----------------
 include(cmake/tests.cmake)

@@ -4,7 +4,6 @@
 // Viterbi (MSE) with the mul1 codebook over 256-weight tiles of a row. Reports the relative squared error
 // sum (W' - What')^2 / sum W'^2 for K = 2, 3, 4 bits, and, as a yardstick, the error of MXFP4-quantizing
 // the rotated W' (the size of error MXFP4 itself introduces on such data).
-#include <omp.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
