@@ -35,7 +35,7 @@ XPU would need four B70s (estimated, not measured here).
   distribution as plain sampling. Under greedy decoding, speculation does not change the output: for
   Nano it is checked to be bit-identical to plain decoding.
 - **Fast prefill.** Prompts run in chunks on DPAS: GEMMs, expert-grouped MoE, chunked recurrences,
-  sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano about 2.8K tok/s on a 36K prompt.
+  sparse attention. Measured: Qwen4 6.2K tok/s on a 4K prompt; Nano 3.9K tok/s on an 8K prompt and 3.7K on a 32K prompt.
 - **An OpenAI-compatible server** (`crocinfer-serve`). It has reasoning and tool-call parsing that matches
   vLLM's parsers, prefix reuse across conversation turns, streaming, and image input for Qwen4.
 

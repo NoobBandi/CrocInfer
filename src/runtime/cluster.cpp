@@ -391,8 +391,16 @@ CopyExchange::CopyExchange(Cluster& cluster, size_t max_bytes, int sites)
   for (int r = 0; r < kWorld; ++r) cq_.emplace_back(cl_.ctx, cl_.dev[r], sycl::property::queue::in_order());
   host_.resize(sites), sent_.resize(sites), got_.resize(sites), cons_.resize(sites);
   posted_.assign(sites, {false, false});
+  const char* e = std::getenv("CROCINFER_CX_P2P");
+  p2p_ = !(e && std::string(e) == "0");
+  for (int r = 0; r < kWorld; ++r)
+    p2p_ = p2p_ && cl_.dev[r].ext_oneapi_can_access_peer(cl_.dev[1 - r], sycl::ext::oneapi::peer_access::access_supported);
   for (int s = 0; s < sites; ++s)
     for (int r = 0; r < kWorld; ++r) {
+      if (p2p_) {
+        host_[s][r] = nullptr;
+        continue;
+      }
       host_[s][r] = static_cast<char*>(sycl::malloc_host(max_bytes, cl_.ctx));
       if (!host_[s][r]) throw std::runtime_error("CopyExchange: malloc_host failed");
     }
@@ -406,13 +414,23 @@ CopyExchange::CopyExchange(Cluster& cluster, size_t max_bytes, int sites)
 CopyExchange::~CopyExchange() {
   for (auto& q : cq_) q.wait();
   for (auto& s : host_)
-    for (char* p : s) sycl::free(p, cl_.ctx);
+    for (char* p : s)
+      if (p) sycl::free(p, cl_.ctx);
   for (auto& v : dev_)
     for (char* p : v) sycl::free(p, cl_.ctx);
 }
 
 void CopyExchange::send(int rank, int site, const void* part, size_t bytes, const event& dep) {
   if (site < 0 || site >= sites_ || bytes > max_bytes_) throw std::runtime_error("CopyExchange: bad send");
+  if (p2p_) {  // straight into the peer's receive buffer, once the peer's last sum of it ran
+    char* pdst = dev_[1 - rank][site];
+    const event peer_used = cons_[site][1 - rank];
+    sent_[site][rank] = cq_[rank].submit([&](sycl::handler& h) {
+      h.depends_on({dep, peer_used});
+      h.memcpy(pdst, part, bytes);
+    });
+    return;
+  }
   char* dst = host_[site][rank];
   const event peer_read = got_[site][1 - rank];  // the peer's last read of this slot
   sent_[site][rank] = cq_[rank].submit([&](sycl::handler& h) {
@@ -425,6 +443,10 @@ void CopyExchange::post(int rank, int site, size_t bytes) {
   if (site < 0 || site >= sites_ || bytes > max_bytes_) throw std::runtime_error("CopyExchange: bad post");
   if (posted_[site][rank]) throw std::runtime_error("CopyExchange: posted twice");
   posted_[site][rank] = true;
+  if (p2p_) {
+    got_[site][rank] = sent_[site][1 - rank];
+    return;
+  }
   char* dst = dev_[rank][site];
   const char* src = host_[site][1 - rank];
   const event peer_sent = sent_[site][1 - rank], last_use = cons_[site][rank];
@@ -434,15 +456,18 @@ void CopyExchange::post(int rank, int site, size_t bytes) {
   });
 }
 
-event CopyExchange::recv(int rank, int site, size_t bytes) {
+std::vector<event> CopyExchange::recv(int rank, int site, size_t bytes) {
   if (!posted_[site][rank]) post(rank, site, bytes);
   posted_[site][rank] = false;
-  return got_[site][rank];
+  // p2p: the peer's send wrote the receive buffer; this rank's own send must also be done before
+  // the caller may change `mine` (host path: the post follows it on the same copy queue)
+  if (p2p_) return {got_[site][rank], sent_[site][rank]};
+  return {got_[site][rank]};
 }
 
 event CopyExchange::reduce(int rank, int site, const float* mine, uint16_t* out, int n) {
   if (n <= 0 || n % 8) throw std::runtime_error("CopyExchange: bad n");
-  const event got = recv(rank, site, static_cast<size_t>(n) * 4);
+  const std::vector<event> got = recv(rank, site, static_cast<size_t>(n) * 4);
   const float* peer = reinterpret_cast<const float*>(dev_[rank][site]);
   using V = sycl::vec<float, 8>;
   cons_[site][rank] = cl_.q[rank].submit([&](sycl::handler& h) {
@@ -457,9 +482,24 @@ event CopyExchange::reduce(int rank, int site, const float* mine, uint16_t* out,
   return cons_[site][rank];
 }
 
+event CopyExchange::reduce_f32(int rank, int site, const float* mine, float* out, int n) {
+  if (n <= 0 || n % 8) throw std::runtime_error("CopyExchange: bad n");
+  const std::vector<event> got = recv(rank, site, static_cast<size_t>(n) * 4);
+  const float* peer = reinterpret_cast<const float*>(dev_[rank][site]);
+  using V = sycl::vec<float, 8>;
+  cons_[site][rank] = cl_.q[rank].submit([&](sycl::handler& h) {
+    h.depends_on(got);
+    h.parallel_for(sycl::range<1>(n / 8), [=](sycl::id<1> i) {
+      const V x = reinterpret_cast<const V*>(mine)[i], y = reinterpret_cast<const V*>(peer)[i];
+      reinterpret_cast<V*>(out)[i] = rank == 0 ? x + y : y + x;
+    });
+  });
+  return cons_[site][rank];
+}
+
 event CopyExchange::reduce_bf16in(int rank, int site, const uint16_t* mine, uint16_t* out, int n) {
   if (n <= 0 || n % 8) throw std::runtime_error("CopyExchange: bad n");
-  const event got = recv(rank, site, static_cast<size_t>(n) * 2);
+  const std::vector<event> got = recv(rank, site, static_cast<size_t>(n) * 2);
   const uint16_t* peer = reinterpret_cast<const uint16_t*>(dev_[rank][site]);
   using U = sycl::vec<uint16_t, 8>;
   cons_[site][rank] = cl_.q[rank].submit([&](sycl::handler& h) {

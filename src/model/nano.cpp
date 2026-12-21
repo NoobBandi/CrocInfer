@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -243,6 +244,19 @@ struct Nano::Rank {
   float* moe_ws = nullptr;
   // prefill
   int rows = D::kMaxM;         // activation buffer rows: max(8, prefill chunk)
+  // What a prefill micro-batch keeps between its phases: S, emb, x_mix, x_sc, part, part2 of its own
+  // (mb[0] is the allocation above, mb[1] exists with pairing); fin rows [row0, row0 + n) of a
+  // buffer of 2 * rows. The other activations are scratch of one phase.
+  struct Mb {
+    float *S = nullptr, *part = nullptr, *part2 = nullptr;
+    uint16_t *emb = nullptr, *x_mix = nullptr, *x_sc = nullptr;
+  } mb[2];
+  uint16_t* fin0 = nullptr;
+  void use(int b, int row0) {
+    S = mb[b].S, part = mb[b].part, part2 = mb[b].part2;
+    emb = mb[b].emb, x_mix = mb[b].x_mix, x_sc = mb[b].x_sc;
+    fin = fin0 + static_cast<size_t>(row0) * D::kD;
+  }
   uint16_t* kn_tmp = nullptr;  // [6144 * 3072] bf16: an MXFP8 matrix dequantised to KN for the GEMM
   float* ftmp = nullptr;       // [rows][3072] fp32
   void* gemm_ws = nullptr;
@@ -452,6 +466,12 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, kMtpSite + 4);
   par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * kPartW, kPfSites);
+  const char* e_copy = std::getenv("CROCINFER_PF_COPY");
+  const bool pf_copy = !e_copy || std::string(e_copy) != "0";
+  if (const char* e = std::getenv("CROCINFER_PF_PAIR")) pf_pair_ = std::string(e) != "0";
+  if (const char* e = std::getenv("CROCINFER_PF_MIN_SPLIT")) pf_min_split_ = std::max(D::kMaxM + 1, std::atoi(e));
+  if (pf_copy && opt_.prefill_chunk > D::kMaxM)
+    pcx_ = std::make_unique<rt::CopyExchange>(cl_, static_cast<size_t>(opt_.prefill_chunk) * kPartW * 4, 4);
   for (int r = 0; r < 2; ++r) rec_[r] = sycl::malloc_host<uint32_t>(D::kMaxM * kLmRecordWords, cl_.ctx);
   tok_host_ = sycl::malloc_host<int32_t>(D::kMaxM, cl_.ctx);
   in_host_ = static_cast<int32_t*>(sycl::malloc_host(kInWords * 4 + D::kMaxM * D::kD * 2, cl_.ctx));
@@ -558,7 +578,17 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->hid = R->dev<uint16_t>(M * kFfnHidden);
     R->part2 = R->dev<float>(M * D::kD);
     R->u = R->dev<float>(M * D::kD);
-    R->fin = R->dev<uint16_t>(M * D::kD);
+    R->fin0 = R->fin = R->dev<uint16_t>(2 * static_cast<size_t>(M) * D::kD);
+    R->mb[0] = {R->S, R->part, R->part2, R->emb, R->x_mix, R->x_sc};
+    if (pf_pair_ && pf_copy && opt_.prefill_chunk > D::kMaxM) {
+      auto& b1 = R->mb[1];
+      b1.S = R->dev<float>(static_cast<size_t>(M) * 3 * D::kD);
+      b1.part = R->dev<float>(M * kPartW);
+      b1.part2 = R->dev<float>(M * D::kD);
+      b1.emb = R->dev<uint16_t>(M * D::kD);
+      b1.x_mix = R->dev<uint16_t>(M * D::kD);
+      b1.x_sc = R->dev<uint16_t>(M * D::kD);
+    }
     R->logits = R->dev<float>(static_cast<size_t>(D::kMaxM) * D::kVocabRank);
     R->cand_ws = R->dev<uint8_t>(lm_candidates_workspace_bytes(D::kMaxM, D::kVocabRank));
     R->sampled = R->dev<int32_t>(D::kMaxM);
@@ -743,28 +773,88 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
   if (pos_ + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
   if (mtp_ && next < 0) throw std::runtime_error("Nano: prefill with the MTP layer needs the next token");
   mtp_fix(tokens[0]);
-  for (int c = 0; c < n; c += opt_.prefill_chunk) {
-    const int T = std::min(opt_.prefill_chunk, n - c);
-    upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + c, T, {ranks_[0]->q, ranks_[1]->q},
-                      {ranks_[0]->emb, ranks_[1]->emb});
-    if (T <= D::kMaxM) upload_positions(pos_, T, false);  // decode kernels read device positions
-    for (int b = 0; b < D::kBlocks; ++b) run_block(b, T);
-    if (T <= D::kMaxM) {  // the decode all-reduce sites: close the step (no head)
-      ar_->end_step(0);
+  const int C = opt_.prefill_chunk;
+  // Paired: passes of up to 2C rows as two micro-batches, so that one computes while the other's
+  // partial crosses the link on the copy engines. Probes and core hooks take the kernel path, one
+  // chunk at a time.
+  const bool copy = pcx_ && !probe_ && !core_;
+  const bool pair = copy && pf_pair_ && ranks_[0]->mb[1].S;
+  const char* e_short = std::getenv("CROCINFER_PF_SPLIT_SHORT");
+  const bool split_short = !e_short || std::string(e_short) != "0";
+  for (int i = 0; i < n;) {
+    const int r = std::min(pair ? 2 * C : C, n - i);
+    const int32_t nx = i + r < n ? tokens[i + r] : next;
+    if (r <= D::kMaxM) {  // decode-sized tail: the step kernels
+      use_mb(0, 0);
+      upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + i, r, {ranks_[0]->q, ranks_[1]->q},
+                        {ranks_[0]->emb, ranks_[1]->emb});
+      upload_positions(pos_, r, false);  // decode kernels read device positions
+      for (int b = 0; b < D::kBlocks; ++b) run_block(b, r);
+      ar_->end_step(0);  // the decode all-reduce sites: close the step (no head)
       ar_->end_step(1);
+      if (mtp_) {
+        std::vector<int32_t> t(tokens + i + 1, tokens + i + r);
+        t.push_back(nx);
+        mtp_step(t.data(), r, pos_, MtpIn::Target, 0, nullptr);
+      }
+      for (auto& R : ranks_) R->q->wait();
+      ar_->check();
+      pos_ += r;
+      last_rows_ = r;
+    } else {
+      // A pass of more than C rows splits on the unpaired chunk grid (C rows, then the rest): long
+      // prompts give the same bits paired or not. A shorter pass splits in halves once each has
+      // pf_min_split_ rows (CROCINFER_PF_SPLIT_SHORT=0: never). One micro-batch alone gains nothing
+      // from the copy engines and takes the kernel all-reduce.
+      int na = r;
+      if (pair && r > C) na = r - C > D::kMaxM ? C : (r + 1) / 2;
+      else if (pair && split_short && r >= 2 * pf_min_split_) na = (r + 1) / 2;
+      prefill_pass(tokens + i, na, r - na, nx, copy && na < r);
     }
-    if (mtp_) {
-      std::vector<int32_t> nx(tokens + c + 1, tokens + c + T);
-      nx.push_back(c + T < n ? tokens[c + T] : next);
-      mtp_step(nx.data(), T, pos_, MtpIn::Target, 0, nullptr);
-    }
-    for (auto& R : ranks_) R->q->wait();
-    par_->check();
-    ar_->check();
-    pos_ += T;
-    last_rows_ = T;
+    i += r;
   }
   mtp_next_ = mtp_ ? next : -1;
+}
+
+// Per block the micro-batches take turns: A's phase A, B's phase A (while A's partial crosses), A's
+// phase B (while B's crosses), B's phase B, then the next block's A starts with A's phase C. Every
+// state and cache (GDP, conv, MQA KV and indexer) is written by A before B reads it, in queue order.
+void Nano::prefill_pass(const int32_t* tokens, int na, int nb, int32_t next, bool copy) {
+  const int nmb = nb > 0 ? 2 : 1;
+  const int ns[2] = {na, nb}, r0[2] = {0, na};
+  const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
+  for (int m = 0; m < nmb; ++m) {
+    use_mb(m, r0[m]);
+    upload_embeddings(table, tokens + r0[m], ns[m], {ranks_[0]->q, ranks_[1]->q}, {ranks_[0]->emb, ranks_[1]->emb});
+  }
+  for (int b = 0; b < D::kBlocks; ++b) {
+    for (int m = 0; m < nmb; ++m) {
+      use_mb(m, r0[m]);
+      if (b > 0) phase_c(b - 1, ns[m], copy, m);
+      phase_a(b, ns[m], pos_ + r0[m], copy, m);
+    }
+    for (int m = 0; m < nmb; ++m) {
+      use_mb(m, r0[m]);
+      phase_b(b, ns[m], copy, m);
+    }
+  }
+  for (int m = 0; m < nmb; ++m) {
+    use_mb(m, r0[m]);
+    phase_c(D::kBlocks - 1, ns[m], copy, m);
+  }
+  use_mb(0, 0);
+  if (mtp_)  // MTP rows: (token i + 1, the final hidden of row i), fin rows of the whole pass
+    for (int m = 0; m < nmb; ++m) {
+      std::vector<int32_t> t(tokens + r0[m] + 1, tokens + r0[m] + ns[m]);
+      t.push_back(r0[m] + ns[m] < na + nb ? tokens[r0[m] + ns[m]] : next);
+      mtp_step(t.data(), ns[m], pos_ + r0[m], MtpIn::Target, r0[m], nullptr);
+    }
+  for (auto& R : ranks_) R->q->wait();
+  if (pcx_) pcx_->wait();
+  par_->check();
+  ar_->check();
+  pos_ += na + nb;
+  last_rows_ = na + nb;
 }
 
 void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {
@@ -836,10 +926,19 @@ void Nano::spec_cycle(std::vector<int32_t>& out) {
 }
 
 void Nano::run_block(int b, int M) {
+  phase_a(b, M, pos_, false, 0);
+  phase_b(b, M, false, 0);
+  phase_c(b, M, false, 0);
+}
+
+void Nano::use_mb(int mb, int row0) {
+  for (auto& R : ranks_) R->use(mb, row0);
+}
+
+// ---- phase A: reads, routed experts, mixer, all-reduce [mixer | latent] ----
+void Nano::phase_a(int b, int M, int pos0, bool copy, int mb) {
   const Block& bk = blocks_[b];
   Probes pr{&probe_, ranks_[0]->q, b, M, {}};
-  float* lat_red = ranks_[0]->red + M * D::kD;
-  // ---- phase A: reads, routed experts, mixer, all-reduce [mixer | latent] ----
   for (auto& R : ranks_) {
     auto& q = *R->q;
     const auto& k = R->blk[b];
@@ -860,18 +959,28 @@ void Nano::run_block(int b, int M) {
     else q.memset(lat_part, 0, static_cast<size_t>(M) * D::kLatent * 4);
     if (!core_ || !core_(b, r, M, R->x_mix, R->core, q)) {
       if (bk.gdp) R->gdp_core(k.gdp, M, R->x_mix);
-      else R->mqa_core(k.mqa, M, R->x_mix, pos_, R->pos_dev);
+      else R->mqa_core(k.mqa, M, R->x_mix, pos0, R->pos_dev);
     }
     if (bk.gdp) R->gemv_kn(k.gdp.wo, M, R->core, kGdpCore, R->part, D::kD);
     else R->mx8(k.mqa.wo, M, R->core, kMqaCore, R->part, D::kD, false, 0.f, nullptr);
-    allreduce(r, 2 * b, M, R->part, R->red, M * kPartW);
+    if (copy) pcx_->send(r, 2 * mb, R->part, static_cast<size_t>(M) * kPartW * 4, q.ext_oneapi_submit_barrier());
+    else allreduce(r, 2 * b, M, R->part, R->red, M * kPartW);
   }
   pr.flush();
-  // ---- phase B: mixer write + ffn read, FFN, all-reduce ----
+  if (copy)
+    for (auto& R : ranks_) pcx_->post(R->r, 2 * mb, static_cast<size_t>(M) * kPartW * 4);
+}
+
+// ---- phase B: mixer write + ffn read, FFN, all-reduce ----
+void Nano::phase_b(int b, int M, bool copy, int mb) {
+  const Block& bk = blocks_[b];
+  Probes pr{&probe_, ranks_[0]->q, b, M, {}};
+  float* lat_red = ranks_[0]->red + M * D::kD;
   for (auto& R : ranks_) {
     auto& q = *R->q;
     const auto& k = R->blk[b];
     const int r = R->r;
+    if (copy) pcx_->reduce_f32(r, 2 * mb, R->part, R->red, M * kPartW);
     NanoResidual wr;
     wr.M = M, wr.S = R->S, wr.u = R->red, wr.ldu = D::kD, wr.write_logit = k.attn_write, wr.retain_logit = k.attn_retain;
     if (bk.ffn != '.') wr.read[0] = {k.ffn_read, k.ffn_norm, R->x_ffn, D::kD}, wr.nreads = 1;
@@ -890,13 +999,21 @@ void Nano::run_block(int b, int M) {
       R->mx8(k.ff1, M, R->x_ffn, D::kD, R->hid, k.ff1.N, true, 16.0f, nullptr);
       R->mx8(k.ff2, M, R->hid, k.ff1.N, R->part2, D::kD, false, 0.f, nullptr);
     }
-    allreduce(r, 2 * b + 1, M, R->part2, R->u, M * D::kD);
+    if (copy) pcx_->send(r, 2 * mb + 1, R->part2, static_cast<size_t>(M) * D::kD * 4, q.ext_oneapi_submit_barrier());
+    else allreduce(r, 2 * b + 1, M, R->part2, R->u, M * D::kD);
   }
   pr.flush();
-  if (bk.ffn == '.') return;
-  // ---- phase C: FFN write fused with the next block's reads (or the final readout) ----
+  if (copy && bk.ffn != '.')
+    for (auto& R : ranks_) pcx_->post(R->r, 2 * mb + 1, static_cast<size_t>(M) * D::kD * 4);
+}
+
+// ---- phase C: FFN write fused with the next block's reads (or the final readout) ----
+void Nano::phase_c(int b, int M, bool copy, int mb) {
+  if (blocks_[b].ffn == '.') return;
+  Probes pr{&probe_, ranks_[0]->q, b, M, {}};
   for (auto& R : ranks_) {
     const auto& k = R->blk[b];
+    if (copy) pcx_->reduce_f32(R->r, 2 * mb + 1, R->part2, R->u, M * D::kD);
     NanoResidual fw;
     fw.M = M, fw.S = R->S, fw.u = R->u, fw.ldu = D::kD, fw.write_logit = k.ffn_write, fw.retain_logit = k.ffn_retain;
     if (b + 1 < D::kBlocks) {

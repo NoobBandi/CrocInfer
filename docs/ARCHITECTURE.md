@@ -62,10 +62,14 @@ flags. Properties that matter for graphs:
   records an error that `check()` turns into an exception on the host.
 
 **`rt::CopyExchange`** all-reduces the large partials of prefill on a second in-order queue per card
-that carries only copies, so the transfer overlaps compute: `send()` copies the rank's partial into
-host USM (D2H), `post()` copies the peer's slot into this card (H2D) behind a cross-device event, and
-`reduce()` sums both on the compute queue in the same fixed order as `AllReduce`. Peer-to-peer copies
-were measured no faster than this host-USM path on the tested boards.
+that carries only copies, so the transfer overlaps compute. When the cards can reach each other
+(`ext_oneapi_can_access_peer`), `send()` copies the rank's partial straight into the peer's receive
+buffer. Otherwise `send()` copies it into host USM (D2H) and `post()` copies the peer's slot into this
+card (H2D) behind a cross-device event. `reduce()` sums both on the compute queue in the same fixed
+order as `AllReduce`. Each B70 has a single copy engine, which runs both directions one after the
+other, so the peer-to-peer path does half the copies. A single peer-to-peer copy is no faster than a
+host copy (14.2 GB/s against 14.2-14.4); with both cards sending at once it reaches 8.5 GB/s each way.
+`CROCINFER_CX_P2P=0` forces the host path.
 
 ## Weight packs
 
@@ -190,11 +194,19 @@ phase C: write the FFN output, fused with the next block's reads (or the final r
 readout -> lm_head (vocabulary half) -> candidates -> rendezvous -> sample
 ```
 
-**Prefill** runs chunks of `prefill_chunk` rows through all 40 blocks: BF16 projections on the DPAS
-GEMM, MXFP8 projections dequantised (exactly) to a BF16 buffer for the same GEMM, the chunked GDP
-kernel, the MXFP4 experts grouped by expert on DPAS, sparse-MQA scoring in passes of 128 rows, and
-kernel all-reduces on a ring of sites. With MTP on, the MTP layer then runs teacher-forced over the
-chunk to fill its own caches.
+**Prefill** runs passes of up to 2 x `prefill_chunk` rows (default 1024) through all 40 blocks: BF16
+projections on the DPAS GEMM, MXFP8 projections dequantised (exactly) to a BF16 buffer for the same
+GEMM, the chunked GDP kernel, the MXFP4 experts grouped by expert on DPAS, and sparse-MQA scoring in
+passes of 128 rows. Each block runs in three phases: A (reads, routed experts, mixer), B (mixer write,
+FFN) and C (FFN write fused with the next block's reads). The phases end and start at the two
+all-reduces. A pass runs as two micro-batches that take turns per phase (A of the first, A of the
+second, B of the first, B of the second, then C), so that one computes while the other's partial
+crosses on `rt::CopyExchange`. A pass longer than `prefill_chunk` splits on the chunk grid (its first
+`prefill_chunk` rows, then the rest), so a long prompt gives the same bits paired or not. A shorter
+pass splits in halves once each half has 256 rows. A pass that stays whole uses kernel all-reduces.
+Switches: `CROCINFER_PF_COPY=0` (kernel all-reduces throughout), `CROCINFER_PF_PAIR=0`,
+`CROCINFER_PF_SPLIT_SHORT=0`, `CROCINFER_PF_MIN_SPLIT`. With MTP on, the MTP layer then runs
+teacher-forced over each micro-batch to fill its own caches.
 
 ### Speculative decoding and roll-back
 

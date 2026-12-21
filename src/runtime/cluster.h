@@ -148,16 +148,18 @@ class AllReduce {
 };
 
 // All-reduce of large partials (prefill) on the copy engines, so that the transfer runs while the
-// compute queues keep working (on other rows): send() copies this rank's partial into its host slot
-// (D2H) once `dep` is done; post() copies the peer's slot into this rank's receive buffer (H2D) once
-// the peer's send is done (a cross-device event dependency: nothing spins); reduce() sums both
-// partials on the compute queue in a fixed order (rank 0's first, so both ranks get the same bits;
-// the same bits as AllReduce) into out (bf16), after the post (it posts itself if not yet done).
-// `mine` must stay unchanged until that sum ran. A site's host slot is reused only after the peer
-// has read it and its receive buffer only after the last sum, so any number of sites >= 1 works as a
-// ring. Per site, call send() for both ranks before post() or reduce() for either. One in-order
-// copy queue per card serves both directions in submission order: post each site right after its
-// sends, so that a later send waiting for its producer does not hold the receive back.
+// compute queues keep working (on other rows). Peer to peer when both cards can reach each other
+// (CROCINFER_CX_P2P=0: never): send() copies this rank's partial straight into the peer's receive
+// buffer once `dep` is done, one copy per partial. Otherwise through host memory: send() copies it
+// into this rank's host slot (D2H) and post() copies the peer's slot into this rank's receive buffer
+// (H2D) once the peer's send is done (a cross-device event dependency: nothing spins). reduce()
+// sums both partials on the compute queue in a fixed order (rank 0's first, so both ranks get the
+// same bits; the same bits as AllReduce) once both sends (and the post) are done; the caller may
+// change `mine` after that sum. A receive buffer (and host slot) is reused only after its last
+// reader is done, so any number of sites >= 1 works as a ring. Per site, call send() for both ranks
+// before post() or reduce() for either. Each card has one copy engine, serving both directions in
+// submission order: post each site right after its sends, so that a later send waiting for its
+// producer does not hold the receive back.
 class CopyExchange {
  public:
   CopyExchange(Cluster& cluster, size_t max_bytes, int sites);
@@ -169,17 +171,20 @@ class CopyExchange {
   void post(int rank, int site, size_t bytes);
   // n elements (n % 8 == 0) of fp32 partials
   sycl::event reduce(int rank, int site, const float* mine, uint16_t* out, int n);
+  // the same into fp32 (the bits AllReduce::run writes to out_f32)
+  sycl::event reduce_f32(int rank, int site, const float* mine, float* out, int n);
   // n elements (n % 8 == 0) of bf16 partials, summed in fp32
   sycl::event reduce_bf16in(int rank, int site, const uint16_t* mine, uint16_t* out, int n);
   int sites() const { return sites_; }
   void wait();  // both copy queues
 
  private:
-  sycl::event recv(int rank, int site, size_t bytes);  // the post's event (posting it if needed)
+  std::vector<sycl::event> recv(int rank, int site, size_t bytes);  // what a sum waits for (posts if needed)
   Cluster& cl_;
   size_t max_bytes_;
   int sites_;
   std::vector<sycl::queue> cq_;                          // copy queue per rank
+  bool p2p_ = false;
   std::vector<std::array<char*, kWorld>> host_;          // [site][rank] host USM slots
   std::array<std::vector<char*>, kWorld> dev_;           // [rank][site] receive buffers
   std::vector<std::array<sycl::event, kWorld>> sent_, got_, cons_;  // [site][rank]
