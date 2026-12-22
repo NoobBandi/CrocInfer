@@ -71,7 +71,10 @@ Decode is given for English / Chinese / code chat prompts.
 - Prompts and settings: [bench/prompts](bench/prompts/README.md). The vLLM measurements are in
   [bench/curves](bench/curves/README.md) and [bench/baselines](bench/baselines/RESULTS.md).
 
-![Qwen4-35B-A3B-FP8 decode and prefill speed against prompt length, vLLM and CrocInfer](bench/curves/qwen4-curves.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="bench/curves/qwen4-curves-dark.png">
+  <img alt="Qwen4-35B-A3B-FP8 decode and prefill speed against prompt length: CrocInfer 1.25-1.38x vLLM's decode and 4.05-5.38x its prefill" src="bench/curves/qwen4-curves.png">
+</picture>
 
 Against vLLM, by prompt length (1K to 226K tokens, same model and cards): CrocInfer decodes 1.25-1.38x
 faster and prefills 4.05-5.38x faster.

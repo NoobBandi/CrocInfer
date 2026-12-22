@@ -6,7 +6,8 @@ prompt length.
 
 Open `qwen4-curves.html` in a browser: it is one self-contained file (no network), with light and
 dark themes, a hover / arrow-key readout and a table toggle. The same numbers are in
-`qwen4-curves.csv` and `qwen4-curves.txt`.
+`qwen4-curves.csv` and `qwen4-curves.txt`. `plot_curves.py` draws the README images from the CSV
+(`qwen4-curves.png`, `qwen4-curves-dark.png`): `uv run --with matplotlib python bench/curves/plot_curves.py`.
 
 | prompt tokens (vLLM / CrocInfer) | vLLM decode tok/s | CrocInfer decode tok/s | vLLM prefill tok/s | CrocInfer prefill tok/s | vLLM TTFT s | CrocInfer TTFT s |
 |---|---|---|---|---|---|---|
