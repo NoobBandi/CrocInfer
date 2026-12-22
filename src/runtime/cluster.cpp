@@ -247,9 +247,13 @@ const Tensor& Weights::get(std::string_view name, pack::Layout layout, io::DType
 // ---------------------------------------------------------------------------------------------------
 namespace {
 
-constexpr int kLanes = 256;              // work-items per work-group
-constexpr int kPerLane = 4;              // fp32 per lane: one 16-byte access
-constexpr int kChunk = kLanes * kPerLane;  // elements per work-group, one flag each
+constexpr int kPerLane = 4;              // elements per vector: one 16-byte fp32 access
+constexpr int kChunk = 1024;             // elements per work-group, one flag each
+// Small exchanges (decode) use few work-items per chunk: every work-item that stored to host memory
+// issues a system release fence, and those serialise (3840 floats: 256 work-items x 1 vector 12.2 us
+// per call, 64 x 4 vectors 8.2 us). Large ones (prefill) are bandwidth-bound and keep all 256
+// (8 MiB: 1121 us vs 1268 us with 64).
+constexpr int kSmallMax = 64 * 1024;
 constexpr int kLine = 16;                // uint32 per 64-byte line
 
 inline void fence_rel() {
@@ -322,33 +326,53 @@ event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uin
   uint32_t* err = error_ + rank * kLine;
   const uint32_t* step = step_[rank];
   const uint32_t spin_max = max_spins_;
+  const uint32_t zero = 0;
   using V = sycl::vec<float, kPerLane>;
-  return cl_.q[rank].submit([&](sycl::handler& h) {
+  using B = sycl::vec<uint16_t, kPerLane>;
+  auto launch = [&](auto lanes_c) {
+   using LC = decltype(lanes_c);  // a type, not a capture (constexpr captures break the kernel layout)
+   return cl_.q[rank].submit([&](sycl::handler& h) {
     h.depends_on(deps);
-    h.parallel_for(sycl::nd_range<1>(groups * kLanes, kLanes), [=](sycl::nd_item<1> it) {
+    h.parallel_for(sycl::nd_range<1>(groups * LC::value, LC::value), [=](sycl::nd_item<1> it) {
+      constexpr int kLanes = LC::value, kVecs = kChunk / (kLanes * kPerLane);
       auto g = it.get_group();
       const int wg = it.get_group(0);
       const int lane = it.get_local_id(0);
-      const int base = wg * kChunk + lane * kPerLane;
-      const bool active = base < n;
       const uint32_t tag = *step + 1;  // 0 never used: flags start at 0
-      V x{};
-      if (active) {
+      V x[kVecs];
+#pragma unroll
+      for (int k = 0; k < kVecs; ++k) {
+        const int base = wg * kChunk + (k * kLanes + lane) * kPerLane;
+        x[k] = V{0.f};
+        if (base >= n) continue;
         if constexpr (std::is_same_v<TIn, float>) {
-          x = *reinterpret_cast<const V*>(in + base);
-          *reinterpret_cast<V*>(mine + base) = x;
+          x[k] = *reinterpret_cast<const V*>(in + base);
+        } else {
+          const B b = *reinterpret_cast<const B*>(in + base);
+          for (int i = 0; i < kPerLane; ++i) x[k][i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kVecs; ++k) {
+        const int base = wg * kChunk + (k * kLanes + lane) * kPerLane;
+        if (base >= n) continue;
+        // Through an XOR with a zero the compiler cannot see: a plain copy may become a memmove whose
+        // lowering scatters 4-byte stores when the source is below the destination, and partial-line
+        // writes to host memory cost ~40 us per 4 KiB page.
+        if constexpr (std::is_same_v<TIn, float>) {
+          *reinterpret_cast<sycl::vec<uint32_t, kPerLane>*>(mine + base) =
+              sycl::bit_cast<sycl::vec<uint32_t, kPerLane>>(x[k]) ^ sycl::vec<uint32_t, kPerLane>{zero};
         } else {
           // bf16 partials cross the link as they are: half the bytes, the same fp32 sum
-          const sycl::vec<uint16_t, kPerLane> b = *reinterpret_cast<const sycl::vec<uint16_t, kPerLane>*>(in + base);
-          for (int i = 0; i < kPerLane; ++i) x[i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
-          *reinterpret_cast<sycl::vec<uint16_t, kPerLane>*>(reinterpret_cast<uint16_t*>(mine) + base) = b;
+          B b;
+          for (int i = 0; i < kPerLane; ++i) b[i] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(x[k][i]) >> 16);
+          *reinterpret_cast<B*>(reinterpret_cast<uint16_t*>(mine) + base) = b ^ B{static_cast<uint16_t>(zero)};
         }
       }
       fence_rel();
-      sycl::group_barrier(g, sycl::memory_scope::system);
+      it.barrier(sycl::access::fence_space::local_space);  // the fence above ordered the stores
       uint32_t ok = 1;
       if (lane == 0) {
-        fence_rel();
         *reinterpret_cast<volatile uint32_t*>(my_flags + wg * kLine) = tag;
         fence_rel();
         uint32_t spins = 0;
@@ -368,30 +392,41 @@ event AllReduce::run_impl(int rank, int site, const TIn* in, float* out_f32, uin
           e[0] = 1;
         }
       }
-      sycl::group_barrier(g, sycl::memory_scope::system);
-      ok = sycl::group_broadcast(g, ok, 0);
-      if (ok && active) {
-        fence_acq();
-        V y;
+      ok = sycl::group_broadcast(g, ok, 0);  // a work-group barrier
+      if (!ok) return;
+      fence_acq();
+      V y[kVecs];
+#pragma unroll
+      for (int k = 0; k < kVecs; ++k) {
+        const int base = wg * kChunk + (k * kLanes + lane) * kPerLane;
+        y[k] = V{0.f};
+        if (base >= n) continue;
         if constexpr (std::is_same_v<TIn, float>) {
-          y = *reinterpret_cast<const V*>(peer + base);
+          y[k] = *reinterpret_cast<const V*>(peer + base);
         } else {
-          const sycl::vec<uint16_t, kPerLane> b =
-              *reinterpret_cast<const sycl::vec<uint16_t, kPerLane>*>(reinterpret_cast<const uint16_t*>(peer) + base);
-          for (int i = 0; i < kPerLane; ++i) y[i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
+          const B b = *reinterpret_cast<const B*>(reinterpret_cast<const uint16_t*>(peer) + base);
+          for (int i = 0; i < kPerLane; ++i) y[k][i] = sycl::bit_cast<float>(static_cast<uint32_t>(b[i]) << 16);
         }
+      }
+#pragma unroll
+      for (int k = 0; k < kVecs; ++k) {
+        const int base = wg * kChunk + (k * kLanes + lane) * kPerLane;
+        if (base >= n) continue;
         // Fixed summation order (rank 0's value first) so both ranks produce identical bits.
         V s;
-        for (int i = 0; i < kPerLane; ++i) s[i] = rank == 0 ? x[i] + y[i] : y[i] + x[i];
+        for (int i = 0; i < kPerLane; ++i) s[i] = rank == 0 ? x[k][i] + y[k][i] : y[k][i] + x[k][i];
         if (out_f32) *reinterpret_cast<V*>(out_f32 + base) = s;
         if (out_bf16) {
-          sycl::vec<uint16_t, kPerLane> b;
+          B b;
           for (int i = 0; i < kPerLane; ++i) b[i] = f2bf(s[i]);
-          *reinterpret_cast<sycl::vec<uint16_t, kPerLane>*>(out_bf16 + base) = b;
+          *reinterpret_cast<B*>(out_bf16 + base) = b;
         }
       }
     });
-  });
+   });
+  };
+  if (n <= kSmallMax) return launch(std::integral_constant<int, 64>{});
+  return launch(std::integral_constant<int, 256>{});
 }
 
 CopyExchange::CopyExchange(Cluster& cluster, size_t max_bytes, int sites)

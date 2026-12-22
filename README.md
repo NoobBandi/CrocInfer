@@ -9,8 +9,8 @@ It runs two models. Each has its own forward pass and kernels, tuned for the B70
 
 | model | weights | cards | context | decode, batch 1 (en / zh / code) |
 |---|---|---|---|---|
-| **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano) | MXFP4 experts, MXFP8 / BF16 dense | 2 × B70 | 500K | **150 / 133 / 172 tok/s** with MTP speculation, 104 without |
-| **Qwen4-35B-A3B-FP8** | block FP8, dense projections FP8 | 2 × B70 | 256K | **166 / 152 / 240 tok/s** with MTP speculation, 130 without |
+| **NemoChonk-Nano-95B-A7B** (Mistral 5 Nano) | MXFP4 experts, MXFP8 / BF16 dense | 2 × B70 | 500K | **156 / 139 / 181 tok/s** with MTP speculation, 109 without |
+| **Qwen4-35B-A3B-FP8** | block FP8, dense projections FP8 | 2 × B70 | 256K | **172 / 157 / 246 tok/s** with MTP speculation, 137 without |
 
 The numbers are greedy decoding on short chat prompts. For comparison, the vLLM XPU path runs
 Qwen4-35B-A3B at 123 / 114 / 172 tok/s with MTP 2 on the same machine. For NemoChonk Nano, vLLM on

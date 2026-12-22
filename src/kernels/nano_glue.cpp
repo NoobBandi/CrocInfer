@@ -85,7 +85,11 @@ struct NanoResidualKernel {
           CROCINFER_G4(S + s * kNanoD + c * 1024 + l * 4) =
               sycl::float4{v[s][c * 4], v[s][c * 4 + 1], v[s][c * 4 + 2], v[s][c * 4 + 3]};
     }
-    for (int r = 0; r < p.nreads; ++r) {
+    // unrolled: a runtime index into the parameter arrays puts the whole parameter block in private
+    // memory (scratch stores at the start of every thread)
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      if (r >= p.nreads) break;
       float f[kNanoStreams];
 #pragma unroll
       for (int s = 0; s < kNanoStreams; ++s) f[s] = sigm(bf16_to_float(p.rd_logit[r][s]));

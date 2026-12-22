@@ -63,16 +63,16 @@ speculates; best of two runs. For Qwen4: best of three runs, at the default micr
 
 ## Reference results
 
-`scripts/bench.sh` on the development machine (two B70s, decode tok/s, 2026-12):
+`scripts/bench.sh` on the development machine (two B70s, decode tok/s, 2026-12-22):
 
 | prompt | Nano plain | Nano 1 / 2 / 3 drafts | Qwen4 plain | Qwen4 max 7 drafts |
 |---|---|---|---|---|
-| en | 103.6 | 147.0 / 151.9 / 149.6 | 129.0 | 166.0 |
-| zh | 103.8 | 131.8 / 135.0 / 122.1 | 129.0 | 151.3 |
-| code | 103.8 | 155.8 / 175.9 / 172.9 | 126.3 | 240.4 |
+| en | 109.4 | 153.2 / 156.3 / 153.2 | 137.2 | 171.9 |
+| zh | 109.7 | 137.1 / 138.8 / 124.9 | 137.1 | 156.9 |
+| code | 109.7 | 162.1 / 180.9 / 176.9 | 137.3 | 246.3 |
 
-Prefill tok/s at 1K / 8K / 32K tokens: Nano 3248 / 2845 / 2746 (with the MTP rows), Qwen4
-6118 / 6063 / 5195.
+Prefill tok/s at 1K / 8K / 32K tokens: Nano 3985 / 4103 / 3954 (with the MTP rows), Qwen4
+6111 / 6059 / 5202.
 
 - Nano's greedy output with speculation equals plain decoding for all 256 tokens (the
   "same as plain" column). Qwen4's verify steps run M > 1 kernels that round differently, so its

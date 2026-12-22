@@ -51,7 +51,17 @@ rebound the whole range before the next submission, which stalled decode steps f
 Each rank stores its partial into a host-USM slot, publishes per-work-group flags with system-scope
 fences, spins on the peer's flags and sums both partials in a fixed order (rank 0's first), so both
 ranks get the same bits. The boards have no PCIe atomics to the CPU, hence plain stores, fences and
-flags. Properties that matter for graphs:
+flags. Each 1024-element chunk is one work-group with its own flag. For decode-sized calls (up to
+64K elements) a chunk is exchanged by 64 work-items of 16 elements each: every work-item that stored
+to host memory issues a system release fence, and those fences serialise, so 256 work-items of 4
+elements took 12.2 us for 3840 floats where 64 take 8.2 us (decode +5 % on both models). Larger
+calls keep 256 work-items, which move bulk data faster. The slot store goes through an XOR with a
+zero the compiler cannot see: a plain copy can be turned into a memmove whose lowering scatters
+4-byte stores when the source address is below the destination (device memory lies below host
+memory), and partial-line writes to host memory cost about 40 us per 4 KiB page. Fusing Nano's
+decode all-reduces into the residual kernel (the last work-group of a row to finish does the row's
+residual) was tried: bit-identical, faster in an eager loop, no faster in graph replay, so it was
+dropped. Properties that matter for graphs:
 
 - every call site in a step has its own slot (`site`), and the step number comes from a per-rank
   device counter that `end_step()` increments on the device, so kernel arguments never change between
