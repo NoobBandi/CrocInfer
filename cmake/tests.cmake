@@ -18,7 +18,8 @@
 #   CROCINFER_QWEN4_PACKS         Qwen4 packs written with crocinfer-pack --dense-fp8
 #   CROCINFER_QWEN4_BF16_PACKS    Qwen4 packs written without --dense-fp8
 #   CROCINFER_NANO_MODEL          mistralai/NemoChonk-Nano-95B-A7B-Preview checkpoint directory (tekken.json)
-#   CROCINFER_NANO_DUMPS          Nano reference dumps (ref/nano/run.sh output: en/, zh/, code/, long/)
+#   CROCINFER_NANO_DUMPS          Nano reference dumps (ref/nano/run.sh output: en/, zh/, code/, long/; the
+#                                 vision encoder's in/ and vision/ from SCRIPT=vision_ref.py, with --fp32 too)
 #   CROCINFER_NANO_FP8_DUMPS      the same made with ref/nano --emulate-fp8 (the served FP8 KV and indexer)
 #   CROCINFER_NANO_KNORM          Nano indexer k_norm weights of the MQA blocks as B<nn>.k_norm.{weight,bias}.npy
 #
@@ -165,6 +166,7 @@ crocinfer_test(test_gdp TARGET test_gdp LABELS gpu ARGS check)
 crocinfer_test(test_nano_mqa TARGET test_nano_mqa LABELS gpu slow ARGS --no-timing)  # ~40 s: caches up to 256K
 crocinfer_test(test_lm_sample TARGET test_lm_sample LABELS gpu ARGS check)
 crocinfer_test(test_vision TARGET test_vision LABELS gpu ARGS unit)
+crocinfer_test(test_nano_vision TARGET test_nano_vision LABELS gpu ARGS unit)
 crocinfer_test(test_persistent TARGET test_persistent LABELS gpu ARGS chain)
 
 # ---- gpu2: both cards ---------------------------------------------------------------------------------
@@ -184,6 +186,8 @@ crocinfer_test(test_gemv_kn_pack TARGET test_gemv_kn LABELS gpu NEEDS CROCINFER_
          ARGS pack @CROCINFER_QWEN4_BF16_PACKS@/qwen4-35b-a3b.rank0.b70pack @CROCINFER_QWEN4_PACKS@/qwen4-35b-a3b.rank0.b70pack)
 crocinfer_test(test_gdp_dumps TARGET test_gdp LABELS gpu NEEDS CROCINFER_NANO_DUMPS,CROCINFER_NANO_MODEL
          ARGS dumps @CROCINFER_NANO_DUMPS@ @CROCINFER_NANO_MODEL@ TIMEOUT 1800)
+crocinfer_test(test_nano_vision_dumps TARGET test_nano_vision LABELS gpu NEEDS CROCINFER_NANO_MODEL,CROCINFER_NANO_DUMPS
+         ARGS oracle @CROCINFER_NANO_MODEL@ @CROCINFER_NANO_DUMPS@ chart shapes)
 crocinfer_test(test_nano_mqa_dumps TARGET test_nano_mqa LABELS gpu NEEDS CROCINFER_NANO_FP8_DUMPS,CROCINFER_NANO_KNORM
          ARGS --dumps @CROCINFER_NANO_FP8_DUMPS@/en --knorm @CROCINFER_NANO_KNORM@)
 crocinfer_test(test_cluster_packs TARGET test_cluster LABELS gpu2 NEEDS CROCINFER_QWEN4_PACKS ARGS --packs @CROCINFER_QWEN4_PACKS@)

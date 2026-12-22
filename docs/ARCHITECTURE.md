@@ -255,12 +255,23 @@ GDN recurrent and conv states of the 30 GDN layers plus the PLE conv window and 
 hidden. Because the caches are positional, restoring the snapshot is all it takes to continue from that
 position. There is one snapshot.
 
-### Images (Qwen4 only)
+### Images
 
-src/vision decodes and preprocesses images on the CPU (`data:` URLs; PNG, JPEG, GIF, BMP). The vision
-tower (src/model/qwen4_vision.cpp) runs on both cards, each into its own feature buffer; the features
-replace the image-pad embeddings during prefill, and `set_image_layout()` writes the M-RoPE positions of
-the image slots. The Nano vision tower is not packed.
+src/vision decodes and preprocesses images on the CPU (`data:` URLs; PNG, JPEG, GIF, BMP).
+
+- **Qwen4.** The vision tower (src/model/qwen4_vision.cpp) runs on both cards, each into its own
+  feature buffer. The features replace the image-pad embeddings during prefill, and
+  `set_image_layout()` writes the M-RoPE positions of the image slots.
+- **Nano.** The Pixtral-style encoder (src/model/nano_vision.cpp, 30 blocks of width 2048, 3.3 GB of
+  BF16) is not packed: at 500K context the cards have no room for it. Its weights stay in pinned host
+  memory, transposed at startup from the checkpoint. Per image they are copied to card 0 matrix by
+  matrix through four 25 MB slots on a second queue (the copy engine), overlapping the previous
+  matrices' GEMMs. The activations (up to 325 MB for a 1540 x 1540 image) borrow card 0's MQA and MoE
+  prefill workspaces, which are idle between requests (`Nano::rank0_scratch()`; the MQA one is zeroed
+  again afterwards). The features land in host memory and `Nano::set_embed_spans()` makes every
+  embedding upload (prefill rows, decode steps, MTP rows for the token after theirs) take them for the
+  [IMG] positions. Encoding takes about 0.25 s for a typical image (the weight copy is the floor) and
+  1.5 s for the largest. The math is in [NANO_ARCH.md](NANO_ARCH.md#15-vision-encoder).
 
 ## Server (src/server)
 
@@ -325,5 +336,4 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
   64); the caches are allocated for the capacity at load. Nano's caches take about 7 KB per token on
   each card (8 sparse MQA blocks at 660 B, the MTP block at 1156 B, scores scratch), so two B70s
   hold about 512K of it next to the weights.
-- **API:** no `logprobs`, no `n > 1`, no structured output; images only for Qwen4 and only as `data:`
-  URLs.
+- **API:** no `logprobs`, no `n > 1`, no structured output; images only as `data:` URLs.

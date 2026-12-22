@@ -23,5 +23,7 @@ safetensors==0.8.0
 numpy==2.3.5
 # Nano tokenizer and chat rendering (tekken.json, InstructTokenizerV15)
 mistral_common==1.13.0
-# image decoding for ref/oracle/run_vision_oracle.py
+# image decoding for ref/oracle/run_vision_oracle.py and ref/nano/vision_ref.py
 pillow==13.0.0
+# mistral_common's image resize (ImageEncoder: cv2.resize INTER_CUBIC) for ref/nano/vision_ref.py
+opencv-python-headless==5.1.0.95

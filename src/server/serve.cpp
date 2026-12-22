@@ -53,6 +53,7 @@
 #include "io/pack_reader.h"
 #include "model/nano.h"
 #include "model/qwen4.h"
+#include "model/nano_vision.h"
 #include "model/qwen4_vision.h"
 #include "runtime/cluster.h"
 #include "server/http.h"
@@ -63,6 +64,7 @@
 #include "tokenizer/chat_template.h"
 #include "tokenizer/tokenizer.h"
 #include "vision/image_preprocess.h"
+#include "vision/mistral_preprocess.h"
 
 using namespace crocinfer;
 
@@ -205,11 +207,13 @@ class Qwen4Engine final : public Engine {
   model::Qwen4& m_;
 };
 
-// NemoChonk Nano: prefix snapshot and MTP speculative decoding (no image input).
+// NemoChonk Nano: prefix snapshot, MTP speculative decoding and image input (the encoder's feature
+// rows replace the [IMG] token embeddings; Nano's rotary positions do not depend on the layout).
 class NanoEngine final : public Engine {
  public:
   explicit NanoEngine(model::Nano& m) : m_(m) {}
   model::Nano::SpecConfig spec_cfg;
+  const uint16_t* features = nullptr;  // host image feature rows [Server::image_tokens][3072]; null: no images
   void reset() override { m_.reset(); }
   int position() const override { return m_.position(); }
   void prefill(const int32_t* tokens, int n, int32_t next) override { m_.prefill(tokens, n, next); }
@@ -223,6 +227,12 @@ class NanoEngine final : public Engine {
   void spec_begin(bool on) override { m_.set_mtp(on); }
   void spec_start(int32_t first, const LmSampleParams& sp) override { m_.spec_start(first, spec_cfg, &sp); }
   void spec_cycle(std::vector<int32_t>& out) override { m_.spec_cycle(out); }
+  bool has_images() const override { return features != nullptr; }
+  void set_image_features(const std::vector<ImageFeatures>& f) override {
+    std::vector<model::Nano::EmbedSpan> v;
+    for (const auto& x : f) v.push_back({x.slot, x.count, features + static_cast<size_t>(x.row) * 3072});
+    m_.set_embed_spans(std::move(v));
+  }
 
  private:
   model::Nano& m_;
@@ -259,11 +269,20 @@ struct Server {
 
   // Images: each one fills gh x gw slots of the prompt with the image pad token. The snapshot also
   // records the images inside it (slot and content hash): pads alone do not tell two images apart.
+  // Nano lays an image out row by row: gw [IMG] tokens and an [IMG_BREAK] / [IMG_END] per merged row
+  // (stride gw + 1); its gh gw feature rows go to the [IMG] tokens only.
   struct Image {
     int slot = 0, gh = 0, gw = 0;
+    int stride = 0;  // prompt slots per merged row (0: gw, the rows are contiguous)
     uint64_t hash = 0;
-    std::vector<uint16_t> patches;  // vision tower input [4 gh gw][1536] bf16
+    std::vector<uint16_t> patches;  // vision tower input [4 gh gw][1536] (Qwen4) or [592] (Nano) bf16
+    int extent() const { return gh * (stride ? stride : gw); }
   };
+  static uint64_t image_hash(const std::vector<uint16_t>& patches, int gh, int gw) {
+    uint64_t h = 1469598103934665603ull;  // FNV-1a over the patches and the grid
+    for (uint16_t v : patches) h = (h ^ v) * 1099511628211ull;
+    return (h ^ static_cast<uint64_t>(gh) << 32 ^ static_cast<uint64_t>(gw)) * 1099511628211ull;
+  }
   std::vector<std::pair<int, uint64_t>> snap_images;
   // Encodes an image's patches into feature rows [row, row + gh gw) of the engine's image buffer on
   // both cards; null when the server runs without the vision tower.
@@ -294,9 +313,7 @@ struct Server {
       Image im;
       im.gh = vin.grid_h / vin.merge_size, im.gw = vin.grid_w / vin.merge_size;
       im.slot = static_cast<int>(out.size());
-      uint64_t h = 1469598103934665603ull;  // FNV-1a over the patches and the grid
-      for (uint16_t v : vin.patches) h = (h ^ v) * 1099511628211ull;
-      im.hash = (h ^ static_cast<uint64_t>(im.gh) << 32 ^ static_cast<uint64_t>(im.gw)) * 1099511628211ull;
+      im.hash = image_hash(vin.patches, im.gh, im.gw);
       im.patches = std::move(vin.patches);
       out.insert(out.end(), static_cast<size_t>(im.gh) * im.gw, pad);
       images.push_back(std::move(im));
@@ -367,7 +384,7 @@ struct Server {
     std::vector<std::pair<int, uint64_t>> img_keys;
     std::vector<ImageSpan> spans;
     for (const auto& im : images) {
-      if (im.slot + im.gh * im.gw > static_cast<int>(body)) throw BadRequest("an image must not end the prompt");
+      if (im.slot + im.extent() > static_cast<int>(body)) throw BadRequest("an image must not end the prompt");
       img_keys.emplace_back(im.slot, im.hash);
       spans.push_back({im.slot, im.gh, im.gw});
     }
@@ -393,7 +410,10 @@ struct Server {
       const int row = feats.empty() ? 0 : feats.back().row + feats.back().count;
       if (row + im.gh * im.gw > image_tokens) throw BadRequest("too many image tokens in one request");
       encode_image(im, row);
-      feats.push_back({im.slot, im.gh * im.gw, row});
+      if (im.stride)
+        for (int i = 0; i < im.gh; ++i) feats.push_back({im.slot + i * im.stride, im.gw, row + i * im.gw});
+      else
+        feats.push_back({im.slot, im.gh * im.gw, row});
     }
     encode_s = feats.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
     if (eng.has_images()) eng.set_image_features(feats);
@@ -694,6 +714,53 @@ struct Server {
     return o + "}";
   }
 
+  // Decodes and preprocesses a Nano prompt's images (data: URLs) as mistral_common does and renders
+  // the prompt with their [IMG] grids; images[i].slot is where image i's first [IMG] lands.
+  std::vector<int32_t> nano_images(const tok::MistralPrompt& mp, std::vector<Image>& images) {
+    if (mp.image_urls.empty()) return mchat->tokens(mp, {});
+    if (!encode_image) throw BadRequest("this server runs without image input");
+    std::vector<std::pair<int, int>> sizes;
+    for (size_t k = 0; k < mp.image_urls.size(); ++k) {
+      const std::string& url = mp.image_urls[k];
+      const std::string what = "image " + std::to_string(k) + ": ";
+      std::string mime, err;
+      std::vector<uint8_t> bytes;
+      if (url.rfind("data:", 0) != 0) throw BadRequest(what + "only data: URLs are supported");
+      if (!vision::parse_data_url(url, mime, bytes, err)) throw BadRequest(what + err);
+      vision::Image img;
+      vision::DecodeOptions dopt;
+      dopt.apply_exif_orientation = false;  // mistral_common opens the image as stored
+      if (!vision::decode_image(bytes.data(), bytes.size(), img, err, dopt)) throw BadRequest(what + err);
+      const tok::MistralImageGrid g = tok::mistral_image_grid(img.width, img.height, mchat->image_config());
+      if (g.cols < 1 || g.rows < 1) throw BadRequest(what + "empty image");
+      Image im;
+      im.gh = g.rows, im.gw = g.cols, im.stride = g.cols + 1;
+      vision::mistral_patches(img, g.width, g.height, im.patches);
+      im.hash = image_hash(im.patches, im.gh, im.gw);
+      sizes.emplace_back(img.width, img.height);
+      images.push_back(std::move(im));
+    }
+    std::vector<int32_t> prompt = mchat->tokens(mp, sizes);
+    // image k starts at the k-th [IMG] that follows neither [IMG] nor [IMG_BREAK] (text never encodes
+    // to these special tokens)
+    const int32_t img_id = tk.special_id("[IMG]"), brk = tk.special_id("[IMG_BREAK]"), end = tk.special_id("[IMG_END]");
+    size_t k = 0;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      if (prompt[i] != img_id || (i > 0 && (prompt[i - 1] == img_id || prompt[i - 1] == brk))) continue;
+      if (k >= images.size()) throw BadRequest("internal: more image grids than images");
+      Image& im = images[k++];
+      im.slot = static_cast<int>(i);
+      for (int r = 0; r < im.gh; ++r)  // the layout the features are mapped onto
+        for (int c = 0; c <= im.gw; ++c) {
+          const size_t j = i + static_cast<size_t>(r) * im.stride + c;
+          const int32_t want = c < im.gw ? img_id : (r + 1 < im.gh ? brk : end);
+          if (j >= prompt.size() || prompt[j] != want) throw BadRequest("internal: unexpected image token layout");
+        }
+    }
+    if (k != images.size()) throw BadRequest("internal: fewer image grids than images");
+    return prompt;
+  }
+
   void chat_nano(const http::Request& rq, http::Response& rs) {
     const json::Value b = parse_body(rq);
     const json::Value* msgs = field(b, "messages");
@@ -701,8 +768,8 @@ struct Server {
     // the request checks and rendering throw std::invalid_argument (400) where vLLM rejects
     const tok::MistralChatOptions mo = tok::mistral_options_from_request(b);
     const tok::MistralPrompt mp = mchat->render(*msgs, mo);
-    if (!mp.image_urls.empty()) throw BadRequest("this server does not take images for this model yet");
-    const std::vector<int32_t> prompt = mchat->tokens(mp, {});
+    std::vector<Image> images;
+    const std::vector<int32_t> prompt = nano_images(mp, images);
     const serve::MistralToolOptions topt = serve::MistralToolOptions::from_request(b);
     const Params p = sampling(b);
     const bool stream = flag(b, "stream", false);
@@ -770,7 +837,7 @@ struct Server {
       }
       if (!stream && (usage.completion & 31) == 0 && peer_gone(rs.fd())) return false;
       return true;
-    });
+    }, images);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     lk.unlock();
     if (stopped_by_string) finish = "stop";
@@ -959,6 +1026,29 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   eng.spec_cfg.drafts = int_arg(argc, argv, "--drafts", eng.spec_cfg.drafts);
   std::fprintf(stderr, "speculative decoding: %s\n",
                s.spec ? ("MTP, " + std::to_string(eng.spec_cfg.drafts) + " drafts per cycle").c_str() : "off");
+  // Vision encoder on card 0 with its weights in host memory, streamed to the card per image (the
+  // cards have no room for 3.3 GB at long contexts); its activations use the prefill workspaces,
+  // idle between requests. Feature rows in host memory, up to --image-tokens per request.
+  std::unique_ptr<model::NanoVision> vis;
+  std::vector<uint16_t> features;
+  if (arg(argc, argv, "--images", "1") != "0") {
+    const auto tv = std::chrono::steady_clock::now();
+    std::vector<model::NanoVision::Region> lend;
+    for (const auto& sc : nano.rank0_scratch()) lend.push_back({sc.p, sc.bytes, sc.zero_after});
+    vis = std::make_unique<model::NanoVision>(nano.rank0_queue(), model_dir, lend);
+    s.image_tokens = int_arg(argc, argv, "--image-tokens", 16384);
+    if (s.image_tokens < 64) throw std::runtime_error("--image-tokens must be >= 64");
+    features.resize(static_cast<size_t>(s.image_tokens) * 3072);
+    eng.features = features.data();
+    s.encode_image = [&](const Server::Image& im, int row) {
+      const std::string why = vis->check(2 * im.gh, 2 * im.gw);
+      if (!why.empty()) throw BadRequest("image: " + why);
+      vis->encode(im.patches.data(), 2 * im.gh, 2 * im.gw, features.data() + static_cast<size_t>(row) * 3072);
+    };
+    std::fprintf(stderr, "vision encoder loaded in %.1f s (%.1f GB host, %.0f MB on card 0 of which %.0f MB its own; %s)\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count(), vis->host_bytes() / 1e9,
+                 vis->device_bytes() / 1e6, vis->own_device_bytes() / 1e6, cl.free_summary().c_str());
+  }
   return run_server(s, host, port);
 }
 
@@ -973,7 +1063,7 @@ int main(int argc, char** argv) {
                  "usage: crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
                  "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
                  "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
-                 "                 NemoChonk Nano: [--drafts 2]\n"
+                 "                 NemoChonk Nano: [--drafts 2] [--images 1] [--image-tokens 16384]\n"
                  "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"
                  "  --packs     directory with qwen4-35b-a3b.{rank0,rank1,host}.b70pack or\n"
                  "              nano-95b-a7b.{rank0,rank1,host}.b70pack (made by crocinfer-pack)\n"

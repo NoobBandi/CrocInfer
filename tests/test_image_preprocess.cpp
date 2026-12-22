@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "vision/image_preprocess.h"
+#include "vision/mistral_preprocess.h"
 
 using namespace crocinfer::vision;
 
@@ -173,6 +174,48 @@ void test_resize_identity_and_constant() {
   CHECK(std::all_of(out.rgb.begin(), out.rgb.end(), [](uint8_t v) { return v == 200; }));
   resize_bicubic_aa(img, 23, 37, out);
   CHECK(out.rgb == img.rgb);
+}
+
+// NemoChonk Nano (mistral_common): the cubic resize is exact at the same size and keeps a constant
+// image constant; the patch rows are (C, 14, 14) of the normalized pixels in row-major patch order.
+void test_mistral() {
+  Image img;
+  img.width = 42, img.height = 28;
+  img.rgb.resize(size_t(42) * 28 * 3);
+  for (size_t i = 0; i < img.rgb.size(); ++i) img.rgb[i] = uint8_t((i * 37 + i / 7) % 251);
+  std::vector<float> out;
+  resize_cubic_cv(img, 42, 28, out);
+  bool same = out.size() == img.rgb.size();
+  for (size_t i = 0; same && i < out.size(); ++i) same = out[i] == float(img.rgb[i]);
+  CHECK(same);
+  Image flat;
+  flat.width = 31, flat.height = 17;
+  flat.rgb.assign(size_t(31) * 17 * 3, 77);
+  for (auto [w, h] : {std::pair{56, 28}, std::pair{14, 14}}) {
+    resize_cubic_cv(flat, w, h, out);
+    CHECK(out.size() == size_t(w) * h * 3);
+    CHECK(std::all_of(out.begin(), out.end(), [](float v) { return std::abs(v - 77.f) < 1e-3f; }));
+  }
+  std::vector<uint16_t> patches;
+  std::vector<float> pixels;
+  mistral_patches(img, 42, 28, patches, &pixels);
+  CHECK(patches.size() == size_t(2) * 3 * kNanoPatchK && pixels.size() == size_t(3) * 28 * 42);
+  const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f}, stdv[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  int bad = 0;
+  for (int pr = 0; pr < 2; ++pr)
+    for (int pc = 0; pc < 3; ++pc) {
+      const uint16_t* row = &patches[size_t(pr * 3 + pc) * kNanoPatchK];
+      for (int c = 0; c < 3; ++c)
+        for (int ky = 0; ky < 14; ++ky)
+          for (int kx = 0; kx < 14; ++kx) {
+            const int y = pr * 14 + ky, x = pc * 14 + kx;
+            const float v = (float(img.rgb[(size_t(y) * 42 + x) * 3 + c]) / 255.f - mean[c]) / stdv[c];
+            bad += row[c * 196 + ky * 14 + kx] != float_to_bf16(v);
+            bad += std::abs(pixels[(size_t(c) * 28 + y) * 42 + x] - v) > 1e-6f;
+          }
+      for (int k = kNanoPatchIn; k < kNanoPatchK; ++k) bad += row[k] != 0;
+    }
+  CHECK(bad == 0);
 }
 
 void test_data_url_png() {
@@ -351,6 +394,7 @@ int main(int argc, char** argv) {
   test_resize_identity_and_constant();
   test_data_url_png();
   test_unsupported();
+  test_mistral();
   if (g_fail) {
     std::printf("test_image_preprocess: %d FAILED\n", g_fail);
     return 1;

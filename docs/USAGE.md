@@ -121,7 +121,12 @@ authentication, so put it behind a local proxy (llama-swap, nginx) rather than o
 - **Prefix reuse:** the server snapshots the recurrent state at the end of each prompt. A prompt that
   extends the previous one, such as the next turn of a conversation, runs only its new tokens. For
   Nano the turns must keep the same `reasoning_effort`. `--reuse 0` turns this off.
-- **Images:** Qwen4 only. Images arrive as `data:` URLs and go through its vision tower on the GPU.
+- **Images:** images arrive as `data:` URLs (PNG, JPEG, GIF, BMP) in `image_url` parts.
+  - Qwen4 runs its vision tower on both cards. `--image-max-pixels` caps the image size.
+  - Nano runs its vision encoder on card 0 with the weights streamed from host memory (3.3 GB of
+    RAM), so the full context stays available. Images larger than 1540 px on a side are scaled down,
+    as mistral_common does. `--image-tokens` caps the image tokens per request (default 16384).
+  - `--images 0` turns image input off for either model.
 
 
 ## Run and benchmark without the server
@@ -195,7 +200,7 @@ src/runtime/     cluster (context, queues, pack upload), host-USM all-reduce, co
 src/io/          safetensors and pack readers, pack format
 src/tokenizer/   tiktoken BPE and tekken tokenizers, Qwen4 and Mistral chat rendering
 src/server/      crocinfer-serve: HTTP, streamed text, reasoning and tool-call parsers
-src/vision/      image decode and preprocessing for the Qwen4 vision tower
+src/vision/      image decode and preprocessing for the vision towers
 src/tools/       crocinfer-pack, crocinfer-run (both models), crocinfer-nano-check, crocinfer-tokenize
 crocinfer        the one-command front end (serve, run, bench, pull, doctor)
 scripts/         run.sh, pack.sh, serve.sh, bench.sh, test.sh, check_repo.sh, profile.sh, hf_download.py

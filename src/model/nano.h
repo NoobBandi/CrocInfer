@@ -138,6 +138,27 @@ class Nano {
   void mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_row, int32_t* drafts,
                 const uint16_t* host_hidden = nullptr, float* logits = nullptr);
 
+  // Input rows that replace the token table's at absolute positions [pos, pos + count) (image
+  // features: the embeddings of an image's [IMG] tokens), host [count][3072] bf16 rows kept alive by
+  // the caller until the spans are replaced. Every path that embeds a token uses them: prefill and
+  // step rows at their own position, MTP rows for the token after theirs.
+  struct EmbedSpan {
+    int pos = 0, count = 0;
+    const uint16_t* rows = nullptr;
+  };
+  void set_embed_spans(std::vector<EmbedSpan> s) { spans_ = std::move(s); }
+
+  // Device buffers of card 0 that only a prompt's run uses (the MQA and MoE prefill workspaces), lent
+  // to work that runs between requests on rank 0's queue (the vision encoder). zero_after: the
+  // borrower must zero it after use (its histograms and counters clean themselves only from zero).
+  struct Scratch {
+    void* p = nullptr;
+    size_t bytes = 0;
+    bool zero_after = false;
+  };
+  std::vector<Scratch> rank0_scratch() const;
+  sycl::queue& rank0_queue() const;
+
   void set_probe(NanoProbe p) { probe_ = std::move(p); }
   void set_core(NanoCore c) { core_ = std::move(c); }
 
@@ -166,7 +187,11 @@ class Nano {
   void allreduce(int r, int site, int M, const float* in, float* out, int n);
   void upload_positions(int pos0, int M, bool mtp);
   // decode-sized calls: tokens, positions, the sampler's step and seed, embeddings, in one upload
-  void upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp);
+  // tok_pos0: absolute position of tokens[0] for the embedding spans (-1: pos0; MTP rows: pos0 + 1)
+  void upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp, int tok_pos0 = -1);
+  void embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out) const;
+  void upload_embeddings(const int32_t* tokens, int M, int tok_pos0);  // > 8 rows: into both ranks' emb
+  std::vector<EmbedSpan> spans_;
   void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
   void submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp, bool draft = false);
   void finish(int M, int32_t* out_tokens);  // waits; the sampled tokens of the last head

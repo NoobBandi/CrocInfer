@@ -21,6 +21,18 @@ on first use. Without docker, `pip install -r ref/requirements.txt` gives the sa
 `check_modules.py` holds the unit cross-checks against the official plain-torch functions,
 which are copied into it. Run it with `SCRIPT=check_modules.py ref/nano/run.sh`.
 
+`vision_ref.py` is the reference of the vision path (image to `[IMG]` embeddings, in bf16 as vLLM
+serves it; about a minute per image):
+
+```
+MODEL=... SCRIPT=vision_ref.py ref/nano/run.sh --make-test-images /dumps/in   # two synthetic test images
+MODEL=... SCRIPT=vision_ref.py ref/nano/run.sh --fp32 --image /dumps/in/chart.png --image /dumps/in/shapes.png
+```
+
+The first writes `in/chart.png`, `in/shapes.png` and `vision/<name>/`; the second writes the fp32 yardstick
+`vision/<name>-fp32/`. `test_nano_vision oracle MODEL DUMPS` (CTest `test_nano_vision_dumps`) checks
+the C++ preprocessing and encoder against both.
+
 ## Numerics
 
 The defaults (`--weights fp8`, no `--emulate-fp8`) are:

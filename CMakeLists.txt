@@ -24,7 +24,7 @@ target_link_options(crocinfer_sycl INTERFACE "SHELL:-Xspirv-translator -spirv-ex
 
 add_library(crocinfer_kernels STATIC src/kernels/linear.cpp src/kernels/moe_decode.cpp src/kernels/gemv_small.cpp src/kernels/gdn.cpp src/kernels/gdn_chunk.cpp
             src/kernels/gemv_nk.cpp src/kernels/gemv_kn.cpp src/kernels/moe_glue.cpp src/kernels/lm_sample.cpp
-            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp
+            src/kernels/gemm.cpp src/kernels/moe_prefill.cpp src/kernels/vision.cpp src/kernels/pixtral.cpp
             src/kernels/moe_mxfp4.cpp src/kernels/gemv_mx8.cpp src/kernels/nano_glue.cpp src/kernels/gdp.cpp
             src/kernels/gdp_prefill.cpp src/kernels/nano_mqa.cpp src/kernels/nano_mqa_score.cpp
             src/kernels/moe_mxfp4_prefill.cpp)
@@ -97,7 +97,8 @@ target_link_libraries(crocinfer_tokenizer PUBLIC crocinfer_io)
 
 # Image preprocessing for the vision tower (decode, smart_resize, antialiased bicubic, patchify): CPU only.
 # Precise FP so the resize weights and the normalization round exactly as torch does.
-add_library(crocinfer_imageprep STATIC src/vision/image_preprocess.cpp src/vision/stb_image_impl.cpp)
+add_library(crocinfer_imageprep STATIC src/vision/image_preprocess.cpp src/vision/mistral_preprocess.cpp
+            src/vision/stb_image_impl.cpp)
 target_include_directories(crocinfer_imageprep PUBLIC src PRIVATE third_party)
 target_link_libraries(crocinfer_imageprep PUBLIC crocinfer_io)
 target_compile_options(crocinfer_imageprep PRIVATE $<$<CXX_COMPILER_ID:IntelLLVM>:-fp-model=precise>)
@@ -138,18 +139,21 @@ target_link_libraries(crocinfer_model PUBLIC crocinfer_rt crocinfer_kernels croc
 # Vision attention: 256 registers per thread. The AOT build ignores the per-kernel grf_size property
 # (every kernel compiles with 128), so this one kernel is a shared library of its own whose device code
 # is compiled with the large register file (libcrocinfer_vision_attn.so, found through the $ORIGIN RPATH).
-add_library(crocinfer_vision_attn SHARED src/kernels/vision_attn.cpp)
+add_library(crocinfer_vision_attn SHARED src/kernels/vision_attn.cpp src/kernels/pixtral_attn.cpp)
 target_include_directories(crocinfer_vision_attn PUBLIC include)
 target_compile_options(crocinfer_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(crocinfer_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen
                     "SHELL:-Xs \"-device bmg-g31 -options -ze-opt-large-register-file\"")
 set_target_properties(crocinfer_vision_attn PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(crocinfer_vision STATIC src/model/qwen4_vision.cpp)
+add_library(crocinfer_vision STATIC src/model/qwen4_vision.cpp src/model/nano_vision.cpp)
 target_include_directories(crocinfer_vision PUBLIC src)
 target_link_libraries(crocinfer_vision PUBLIC crocinfer_kernels crocinfer_io crocinfer_vision_attn)
 add_executable(test_vision tests/test_vision.cpp)
 target_include_directories(test_vision PRIVATE tests)
 target_link_libraries(test_vision crocinfer_vision)
+add_executable(test_nano_vision tests/test_nano_vision.cpp)
+target_include_directories(test_nano_vision PRIVATE tests)
+target_link_libraries(test_nano_vision crocinfer_vision crocinfer_imageprep)
 add_executable(crocinfer-nano-check src/tools/nano_check.cpp)
 target_include_directories(crocinfer-nano-check PRIVATE tests)
 target_link_libraries(crocinfer-nano-check crocinfer_model)

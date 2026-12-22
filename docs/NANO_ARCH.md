@@ -1,13 +1,14 @@
 # NemoChonk-Nano-95B-A7B-Preview: architecture for the engine
 
 This document specifies Mistral 5 Nano (checkpoint `NemoChonk-Nano-95B-A7B-Preview`, text
-model plus MTP head; the vision tower is out of scope) precisely enough to write kernels
+model, MTP head and vision encoder) precisely enough to write kernels
 without reading vLLM. The source of truth was Mistral's vLLM implementation
 (`vllm/models/mistral/mistral_large5/nvidia/`: `model.py`, `gdp.py`, `sparse_mqa*.py`,
 `indexer.py`, `moe.py`, `mlp.py`, `wide_residual.py`, `mtp.py`, plus
 `transformers_utils/configs/mistral.py` and `common/layer_pattern.py`). Every formula is
-implemented, op for op, in `ref/nano/nano_ref.py`. The checks of that reference are in the
-last section.
+implemented, op for op, in `ref/nano/nano_ref.py` (the vision encoder in
+`ref/nano/vision_ref.py`, from vLLM's `pixtral.py`). The checks of the text reference are in
+section 14; the vision encoder is section 15.
 
 Notation:
 - `D = 3072` is the model width.
@@ -745,3 +746,54 @@ Speed:
 - MTP (a teacher-forced pass plus 2 x 128 chained steps) about 45 s per prompt.
 
 The three-prompt run took 19.5 minutes and read 252 GB from the page cache, mostly experts.
+
+## 15. Vision encoder
+
+`params.json` `vision_encoder`: hidden 2048, 30 layers, 16 heads of 128, intermediate 6144,
+patch 14, image_size 1540 (at most 110 patches a side), rope_theta 10000, spatial_merge 2,
+`mm_projector_id` patch_merge, `add_pre_mm_projector_layer_norm`, no adapter bias, tanh GELU.
+The weights (BF16, 3.3 GB, all in the last shard) are `vision_encoder.*`,
+`pre_mm_projector_norm.weight`, `patch_merger.merging_layer.weight` [2048, 8192] and
+`vision_language_adapter.{w_in,w_out}.weight` [3072, 2048] / [3072, 3072].
+
+### Preprocessing (mistral_common `ImageEncoder`)
+
+- Decode with PIL, no EXIF rotation; alpha composited onto white.
+- If a side exceeds 1540 px, scale both down by the same factor (Python `round`), then round each
+  side up to a multiple of 28 (`mistral_image_grid`).
+- `cv2.resize(float32, INTER_CUBIC)`, then `/255`, minus the CLIP mean (0.48145466, 0.4578275,
+  0.40821073), divided by the CLIP std (0.26862954, 0.26130258, 0.27577711).
+- Tokens: per merged row, `cols` x `[IMG]` (10) then `[IMG_BREAK]` (12); the last one is
+  `[IMG_END]` (13). A user message of text followed by one image renders the image first.
+
+### Encoder
+
+For a gh x gw patch grid (N = gh gw), all in bf16 with fp32 accumulation:
+
+```
+x = rms_norm(patches @ patch_conv^T, ln_pre)          patches: rows of (C, 14, 14), row-major
+for each of the 30 blocks:
+  n = rms_norm(x, attention_norm)
+  q, k = rope2d(n wq^T), rope2d(n wk^T);  v = n wv^T
+  x = x + wo(softmax(q k^T / sqrt(128)) v)           every patch attends to every patch of the image
+  n = rms_norm(x, ffn_norm)
+  x = x + w2(silu(w1 n) * w3 n)
+x = rms_norm(x, pre_mm_projector_norm)
+m = merge2x2(x) @ merging_layer^T                     [N / 4, 8192] -> [N / 4, 2048]
+features = w_out(gelu_tanh(w_in m))                   [N / 4, 3072]
+```
+
+- RMSNorm eps 1e-5; the normalized value is rounded to bf16 before the weight multiply.
+- **2D rotary:** interleaved complex pairs, 64 per head, with freqs = 1 / 10000^(2i / 128),
+  i = 0..63. Pairs 0..31 rotate by row x freqs[0::2], pairs 32..63 by column x freqs[1::2].
+- **Merge:** the 2 x 2 block (i, j) of merged position (bi, bj) is patch (2 bi + i, 2 bj + j). The
+  8192-wide row holds element d of sub-patch k = 2 i + j at column 4 d + k (vLLM's
+  `features[idx].transpose(1, 2).reshape`).
+- The features replace the `[IMG]` token embeddings unscaled; the MTP layer embeds them the same way.
+
+### Accuracy
+
+The encoder drifts in bf16. A few channels grow past 1e4 in the last blocks, and by block 29 the bf16
+reference is 0.13 to 0.16 (relative RMS) away from an fp32 run of the same math. The engine's output
+is as close to the fp32 run as the bf16 reference is (features 0.136 vs 0.138 for the bar-chart test
+image, 0.124 vs 0.114 for the shapes image). `test_nano_vision oracle` checks it that way.

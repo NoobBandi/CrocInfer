@@ -41,6 +41,10 @@ vLLM
 Files:   ref/nano/check_modules.py (plain-torch reference functions copied
          verbatim from vLLM and from Mistral AI's vLLM implementation of the
          NemoChonk / Mistral 5 models, marked "official");
+         ref/nano/vision_ref.py, src/kernels/pixtral.cpp,
+         src/kernels/pixtral_attn.cpp, src/model/nano_vision.cpp (the vision
+         encoder written from vLLM's pixtral.py: 2D rotary layout, patch
+         merger order);
          src/server/mistral_parser.cpp, src/server/mistral_parser.h,
          src/tokenizer/chat_mistral.cpp, src/tokenizer/chat_mistral.h
          (C++ translation of vLLM's Mistral reasoning / tool-call parsing,
@@ -54,9 +58,20 @@ mistral-common
 ------------------------------------------------------------------------------
 Files:   src/tokenizer/chat_mistral.cpp, src/tokenizer/chat_mistral.h
          (C++ re-implementation of mistral_common's request validation and
-         tekken v15 chat rendering, including its error messages)
+         tekken v15 chat rendering, including its error messages);
+         src/vision/mistral_preprocess.cpp, src/vision/mistral_preprocess.h
+         (C++ re-implementation of mistral_common's ImageEncoder)
 License: Apache License 2.0
          Copyright Mistral AI
+
+------------------------------------------------------------------------------
+OpenCV
+------------------------------------------------------------------------------
+Files:   src/vision/mistral_preprocess.cpp (C++ re-implementation of the
+         cv::resize INTER_CUBIC path on float32 images: the interpolation
+         coefficients, the source-coordinate mapping and the border handling)
+License: Apache License 2.0
+         Copyright OpenCV contributors
 
 ------------------------------------------------------------------------------
 Hugging Face Transformers (Qwen4Exp model code)

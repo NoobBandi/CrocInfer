@@ -70,17 +70,6 @@ struct Probes {
   }
 };
 
-// Embedding rows from the host file mapping into every rank's buffer.
-void upload_embeddings(const uint16_t* table, const int32_t* tokens, int M, const std::vector<sycl::queue*>& qs,
-                       const std::vector<uint16_t*>& dst) {
-  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
-  for (int m = 0; m < M; ++m) {
-    if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
-    std::memcpy(rows.data() + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
-  }
-  for (size_t i = 0; i < qs.size(); ++i) qs[i]->memcpy(dst[i], rows.data(), rows.size() * 2);
-  for (auto* q : qs) q->wait();  // `rows` is pageable host memory
-}
 }  // namespace
 
 struct Nano::Rank {
@@ -219,6 +208,7 @@ struct Nano::Rank {
   void* mqa_dec_ws = nullptr;
   void* moe_pf_ws = nullptr;  // moe_mxfp4_prefill, sized for `rows`
   void* mqa_pf_ws = nullptr;
+  size_t mqa_pf_bytes = 0, moe_pf_bytes = 0;
   int capacity = 0;
   float* part = nullptr;       // [8 * 3840]: mixer partial [M][3072] then latent partial [M][768]
   float* red = nullptr;        // all-reduce output, same layout
@@ -565,9 +555,11 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
       const size_t pn = nano_mqa_prefill_scratch_bytes(opt_.capacity, M, kPfRowsPerPass);
       R->mqa_dec_ws = R->adev(dn);
       R->mqa_pf_ws = R->adev(pn);
+      R->mqa_pf_bytes = pn;
       const MoeMxfp4Shape ms{M, D::kLatent, 2048, D::kExperts, D::kTopk};
       if (!moe_mxfp4_prefill_supported(ms)) throw std::runtime_error("Nano: moe_mxfp4_prefill shape");
-      R->moe_pf_ws = R->adev(moe_mxfp4_prefill_workspace_bytes(ms));
+      R->moe_pf_bytes = moe_mxfp4_prefill_workspace_bytes(ms);
+      R->moe_pf_ws = R->adev(R->moe_pf_bytes);
       R->q->memset(R->mqa_dec_ws, 0, dn);  // zeroed once: its histograms and counters self-clean
       R->q->memset(R->mqa_pf_ws, 0, pn);
     }
@@ -706,16 +698,41 @@ void Nano::upload_positions(int pos0, int M, bool mtp) {
   for (auto& R : ranks_) R->q->wait();  // p is on the stack
 }
 
-void Nano::upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp) {
-  for (auto& R : ranks_) R->q->wait();  // in_host_ may still feed an earlier copy
-  std::memset(in_host_, 0, kInWords * 4);
+std::vector<Nano::Scratch> Nano::rank0_scratch() const {
+  const Rank& R = *ranks_[0];
+  return {{R.mqa_pf_ws, R.mqa_pf_bytes, true}, {R.moe_pf_ws, R.moe_pf_bytes, false}};
+}
+
+sycl::queue& Nano::rank0_queue() const { return *ranks_[0]->q; }
+
+// Embedding rows from the host file mapping, or from an embedding span at the token's position.
+void Nano::embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out) const {
   const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
-  uint16_t* rows = reinterpret_cast<uint16_t*>(in_host_ + kInWords);
   for (int m = 0; m < M; ++m) {
     if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
+    const uint16_t* src = table + static_cast<size_t>(tokens[m]) * D::kD;
+    const int p = tok_pos0 + m;
+    for (const EmbedSpan& sp : spans_)
+      if (p >= sp.pos && p < sp.pos + sp.count) src = sp.rows + static_cast<size_t>(p - sp.pos) * D::kD;
+    std::memcpy(out + static_cast<size_t>(m) * D::kD, src, D::kD * 2);
+  }
+}
+
+void Nano::upload_embeddings(const int32_t* tokens, int M, int tok_pos0) {
+  std::vector<uint16_t> rows(static_cast<size_t>(M) * D::kD);
+  embed_rows(tokens, M, tok_pos0, rows.data());
+  for (auto& R : ranks_) R->q->memcpy(R->emb, rows.data(), rows.size() * 2);
+  for (auto& R : ranks_) R->q->wait();  // `rows` is pageable host memory
+}
+
+void Nano::upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp, int tok_pos0) {
+  for (auto& R : ranks_) R->q->wait();  // in_host_ may still feed an earlier copy
+  std::memset(in_host_, 0, kInWords * 4);
+  uint16_t* rows = reinterpret_cast<uint16_t*>(in_host_ + kInWords);
+  embed_rows(tokens, M, tok_pos0 < 0 ? pos0 : tok_pos0, rows);
+  for (int m = 0; m < M; ++m) {
     in_host_[m] = tokens[m];
     in_host_[D::kMaxM + m] = pos0 + m;
-    std::memcpy(rows + static_cast<size_t>(m) * D::kD, table + static_cast<size_t>(tokens[m]) * D::kD, D::kD * 2);
   }
   const uint64_t seed = sp ? sp->seed : 0;
   in_host_[2 * D::kMaxM] = static_cast<int32_t>(static_cast<uint32_t>(steps_++));
@@ -789,8 +806,7 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
     const int32_t nx = i + r < n ? tokens[i + r] : next;
     if (r <= D::kMaxM) {  // decode-sized tail: the step kernels
       use_mb(0, 0);
-      upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens + i, r, {ranks_[0]->q, ranks_[1]->q},
-                        {ranks_[0]->emb, ranks_[1]->emb});
+      upload_embeddings(tokens + i, r, pos_);
       upload_positions(pos_, r, false);  // decode kernels read device positions
       for (int b = 0; b < D::kBlocks; ++b) run_block(b, r);
       ar_->end_step(0);  // the decode all-reduce sites: close the step (no head)
@@ -840,10 +856,9 @@ void Nano::prefill_pass(const int32_t* tokens, const std::vector<int>& ns, int32
   std::vector<int> r0(nmb, 0);
   for (int m = 1; m < nmb; ++m) r0[m] = r0[m - 1] + ns[m - 1];
   const int rows = r0[nmb - 1] + ns[nmb - 1];
-  const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
   for (int m = 0; m < nmb; ++m) {
     use_mb(m, r0[m]);
-    upload_embeddings(table, tokens + r0[m], ns[m], {ranks_[0]->q, ranks_[1]->q}, {ranks_[0]->emb, ranks_[1]->emb});
+    upload_embeddings(tokens + r0[m], ns[m], pos_ + r0[m]);
   }
   for (int b = 0; b < D::kBlocks; ++b) {
     for (int m = 0; m < nmb; ++m) {
@@ -1176,11 +1191,11 @@ void Nano::mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_ro
   if (in == MtpIn::Host && !host_hidden) throw std::runtime_error("Nano: mtp_step(Host) needs host_hidden");
   LmSampleParams greedy;
   greedy.temperature = 0.0f;
+  // MTP row m (position pos0 + m) embeds the token of position pos0 + m + 1
   if (M <= D::kMaxM) {
-    upload_inputs(tokens, M, pos0, &greedy);
+    upload_inputs(tokens, M, pos0, &greedy, pos0 + 1);
   } else {
-    upload_embeddings(host_->get("tok_embeddings").as<uint16_t>(), tokens, M, {ranks_[0]->q, ranks_[1]->q},
-                      {ranks_[0]->emb, ranks_[1]->emb});
+    upload_embeddings(tokens, M, pos0 + 1);
   }
   if (in == MtpIn::Host) {
     if (M > D::kMaxM) throw std::runtime_error("Nano: mtp_step(Host) for at most 8 rows");

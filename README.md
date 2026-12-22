@@ -17,7 +17,7 @@ kernels, and an OpenAI-compatible server. No vLLM, llama.cpp or PyTorch at run t
 - **Checked, not guessed.** Both models are compared layer by layer against the reference
   implementations. For Nano, greedy output with speculation is bit-identical to plain decoding.
 - **Drop-in API.** Streaming, reasoning and tool calls (parsers checked against vLLM's), prefix reuse
-  across turns, and image input (Qwen4).
+  across turns, and image input for both models.
 
 ## Quick start
 
@@ -83,7 +83,7 @@ faster and prefills 4.05-5.38x faster.
 
 | model | `./crocinfer serve` | download | context | input |
 |---|---|---|---|---|
-| [NemoChonk-Nano-95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano) | `nano` | 63 GB | 500K | text |
+| [NemoChonk-Nano-95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano) | `nano` | 63 GB | 500K | text, images |
 | [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | `qwen4` | 40 GB | 256K | text, images |
 
 Each model has its own hand-written forward pass. Supporting a new architecture means porting it;
@@ -107,7 +107,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PACK.md](docs/PACK.
 
 - It needs exactly two Arc Pro B70 cards. Kernels are compiled ahead of time for `bmg-g31` only.
 - It serves one sequence at a time; further requests queue.
-- Only the two models above are supported. Nano takes no images.
+- Only the two models above are supported.
 - The server has no authentication and binds `127.0.0.1`. Put it behind a proxy before exposing it.
 
 ## Contributing and license
