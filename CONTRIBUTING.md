@@ -20,7 +20,7 @@ scripts/run.sh "cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C
 `scripts/run.sh "<command>"` runs a command in the image with the repository mounted at `/src`.
 `CARDS` selects the cards (Level Zero indices, default `1`; `0,1` for two-card runs), and
 `CROCINFER_DOCKER_ARGS` adds docker options such as read-only mounts of a checkpoint or packs. See
-[README.md](README.md) for converting checkpoints and serving.
+[docs/USAGE.md](docs/USAGE.md) for converting checkpoints and serving.
 
 ## Tests
 

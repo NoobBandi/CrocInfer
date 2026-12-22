@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# crocinfer: one command from a fresh clone to a running server.
+#
+#   ./crocinfer serve qwen4          build (first run), download, pack, serve on 127.0.0.1:8000
+#   ./crocinfer doctor               check the machine
+#
+# Everything heavy runs in the pinned build image (docker/build-image.sh); this script only needs
+# bash, docker and curl on the host. See ./crocinfer --help.
+set -euo pipefail
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/scripts/common.sh"
+
+HOME_DIR="${CROCINFER_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/crocinfer}"
+BUILD="$REPO/build"
+
+usage() {
+  cat <<EOF
+Usage: crocinfer <command> [MODEL] [options]
+
+Commands:
+  serve MODEL     start the OpenAI-compatible server (downloads and packs the model if needed)
+  run MODEL       answer one prompt in the terminal: --prompt TEXT [--max-new N]
+  bench MODEL     the README's speed table (decode by draft count, prefill)
+  pull MODEL      download and pack only
+  list            the supported models and what is cached
+  doctor          check GPUs, driver, Docker, memory and disk
+  build           build (or update) the image and the engine; the other commands do it when needed
+
+MODEL is a short name, a Hugging Face id, or a local checkpoint directory:
+  nano    mistralai/NemoChonk-Nano-95B-A7B-Preview   2 x B70, up to 500K context, ~63 GB download
+  qwen4   Qwen/Qwen4-35B-A3B-FP8                     2 x B70, up to 256K context, ~40 GB download
+
+serve options:
+  --port N          default 8000
+  --host ADDR       default 127.0.0.1 (the server has no authentication: keep it local or proxied)
+  --context N       context length in tokens, k suffix allowed (default: the most the cards hold,
+                    500k for nano, 256k for qwen4)
+  --packs DIR       use packs that already exist there instead of the cache
+  --detach          run in the background (docker logs -f crocinfer-serve; docker rm -f crocinfer-serve)
+  -- ARGS           passed to crocinfer-serve as they are (e.g. -- --spec 0)
+
+Environment:
+  CROCINFER_HOME    cache for checkpoints and packs (default ~/.cache/crocinfer; about 120 GB per model)
+  HF_TOKEN          Hugging Face token, if a model is gated for your account
+  CARDS             Level Zero indices of the two B70s (default: found with sycl-ls)
+EOF
+}
+
+say() { echo ">> $*" >&2; }
+
+# ---- models ---------------------------------------------------------------------------------------
+# Sets MODEL_ID (Hugging Face id or ""), CKPT (checkpoint dir), KIND (nano|qwen4).
+resolve_model() {
+  local m="$1"
+  case "$m" in
+    nano|nemochonk|nemochonk-nano|mistralai/NemoChonk-Nano-95B-A7B-Preview)
+      MODEL_ID=mistralai/NemoChonk-Nano-95B-A7B-Preview KIND=nano ;;
+    qwen4|qwen4-35b|Qwen/Qwen4-35B-A3B-FP8)
+      MODEL_ID=Qwen/Qwen4-35B-A3B-FP8 KIND=qwen4 ;;
+    *)
+      [[ -d "$m" ]] || die "unknown model '$m': use nano, qwen4, their Hugging Face ids, or a checkpoint directory"
+      MODEL_ID="" CKPT="$(abspath "$m")"
+      if [[ -f "$CKPT/params.json" && -f "$CKPT/tekken.json" ]]; then
+        KIND=nano
+      elif [[ -f "$CKPT/config.json" ]] && grep -q '"qwen4_moe"' "$CKPT/config.json"; then
+        KIND=qwen4
+      else
+        die "$CKPT: not a NemoChonk Nano (params.json + tekken.json) or Qwen4-35B-A3B (config.json) checkpoint"
+      fi
+      return ;;
+  esac
+  CKPT="$HOME_DIR/models/$MODEL_ID"
+}
+
+pack_dir() { echo "$HOME_DIR/packs/$KIND"; }
+
+# ---- machine --------------------------------------------------------------------------------------
+count_b70() {
+  local n=0 c
+  for c in /sys/class/drm/card[0-9]*; do
+    [[ -f "$c/device/vendor" && -f "$c/device/device" ]] || continue
+    [[ "$(cat "$c/device/vendor")" == 0x8086 && "$(cat "$c/device/device")" == 0xe223 ]] && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+# The Level Zero indices of the B70s, from sycl-ls in the image (other GPUs, such as an iGPU, shift them).
+find_cards() {
+  [[ -n "${CARDS:-}" ]] && return
+  local ids
+  ids="$(docker run --rm --device /dev/dri -e ONEAPI_DEVICE_SELECTOR='level_zero:*' --entrypoint bash "$IMAGE" -c \
+    'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; sycl-ls --ignore-device-selectors' 2>/dev/null |
+    sed -n 's/^\[level_zero:gpu\]\[level_zero:\([0-9]*\)\].*B70.*/\1/p' | head -2 | paste -sd, -)"
+  [[ "$ids" == *,* ]] || die "found ${ids:-no} B70 through Level Zero; the models need two (run: ./crocinfer doctor)"
+  export CARDS="$ids"
+}
+
+doctor() {
+  local ok=1 n mem free_gb
+  check() { if eval "$2"; then echo "  ok    $1"; else echo "  FAIL  $1${3:+ -> $3}"; ok=0; fi; }
+  echo "CrocInfer doctor"
+  n="$(count_b70)"
+  check "two Arc Pro B70 cards (found $n)" '[[ $n -ge 2 ]]' "the engine needs exactly two B70s"
+  check "xe kernel driver loaded" '[[ -d /sys/module/xe ]]' "a kernel with the xe driver (Linux 6.15 or later recommended)"
+  check "/dev/dri render nodes readable" 'compgen -G "/dev/dri/renderD*" >/dev/null && [[ -r $(compgen -G "/dev/dri/renderD*" | head -1) ]]' \
+    "add yourself to the render group: sudo usermod -aG render \$USER (then log in again)"
+  check "docker usable without sudo" 'docker info >/dev/null 2>&1' "install Docker and: sudo usermod -aG docker \$USER"
+  check "curl installed" 'command -v curl >/dev/null'
+  mem="$(awk '/MemTotal/ { print int($2 / 1048576) }' /proc/meminfo)"
+  check "host RAM ${mem} GB (Qwen4 locks 20 GB, Nano 1.6 GB)" '[[ $mem -ge 32 ]]' "at least 32 GB recommended"
+  mkdir -p "$HOME_DIR"
+  free_gb="$(df -Pk "$HOME_DIR" | awk 'NR == 2 { print int($4 / 1000000) }')"
+  check "disk ${free_gb} GB free in $HOME_DIR (about 120 GB per model)" '[[ $free_gb -ge 130 ]]' \
+    "free some space or set CROCINFER_HOME to a larger disk"
+  if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "  ok    build image $IMAGE"
+    if [[ $n -ge 2 ]] && (find_cards) >/dev/null 2>&1; then echo "  ok    both B70s visible to Level Zero ($(find_cards; echo "$CARDS"))"
+    else echo "  FAIL  the B70s are not visible to Level Zero inside the image"; ok=0; fi
+  else
+    echo "  --    build image $IMAGE not built yet (the first serve builds it, or: ./crocinfer build)"
+  fi
+  [[ -x "$BUILD/crocinfer-serve" ]] && echo "  ok    engine built ($BUILD)" || echo "  --    engine not built yet"
+  [[ $ok == 1 ]] && echo "ready" || { echo "fix the FAIL lines above"; return 1; }
+}
+
+# ---- build, download, pack ------------------------------------------------------------------------
+ensure_build() {
+  command -v docker >/dev/null 2>&1 || die "docker not found (run: ./crocinfer doctor)"
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    [[ -z "${CROCINFER_IMAGE:-}" ]] || die "CROCINFER_IMAGE=$IMAGE does not exist"
+    say "building the image $IMAGE (once, about 10 minutes, ~15 GB)"
+    "$REPO/docker/build-image.sh" >&2
+  fi
+  local configure="cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx"
+  [[ -f "$BUILD/build.ninja" ]] || say "building the engine (once, about 15 minutes)"
+  CARDS="${CARDS:-0}" "$REPO/scripts/run.sh" "{ [ -f build/build.ninja ] || $configure >/dev/null; } && cmake --build build -j \$(nproc) | grep -v '^ninja: no work' || true" >&2
+  [[ -x "$BUILD/crocinfer-serve" ]] || die "the build failed (see the output above)"
+}
+
+ensure_checkpoint() {
+  if [[ -n "$MODEL_ID" && ! -f "$CKPT/.complete" ]]; then
+    mkdir -p "$CKPT"
+    say "downloading $MODEL_ID to $CKPT (resumes if interrupted)"
+    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e HF_TOKEN -e HUGGING_FACE_HUB_TOKEN -e HF_ENDPOINT \
+      -v "$REPO/scripts":/scripts:ro -v "$CKPT":/dest --entrypoint python3 "$IMAGE" \
+      /scripts/hf_download.py "$MODEL_ID" /dest >&2
+  fi
+}
+
+ensure_packs() {
+  PACKS="${PACKS:-$(pack_dir)}"
+  local stamp="$PACKS/.complete"
+  if [[ -n "${USER_PACKS:-}" ]]; then
+    compgen -G "$PACKS/*.rank0.b70pack" >/dev/null || die "$PACKS: no .b70pack files"
+    return
+  fi
+  [[ -f "$stamp" ]] && return
+  local tmp="$PACKS.tmp" extra=()
+  [[ $KIND == qwen4 ]] && extra=(--dense-fp8)
+  say "converting the checkpoint into packs (once, about 10-20 minutes, ~60 GB) in $PACKS"
+  rm -rf "$tmp"
+  "$REPO/scripts/pack.sh" --model "$CKPT" --out "$tmp" "${extra[@]}" >&2
+  rm -rf "$PACKS"
+  mv "$tmp" "$PACKS"
+  echo "$KIND $(date -u +%FT%TZ) $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)" > "$stamp"
+}
+
+prepare() {  # MODEL -> CKPT, PACKS ready, engine built
+  resolve_model "$1"
+  ensure_build
+  ensure_checkpoint
+  ensure_packs
+}
+
+parse_context() {  # 500k -> 512000; rounded up to a multiple of 64
+  local v="${1,,}" n
+  [[ "$v" =~ ^([0-9]+)(k?)$ ]] || die "--context: expected a number such as 131072 or 128k, got '$1'"
+  n="${BASH_REMATCH[1]}"
+  [[ -n "${BASH_REMATCH[2]}" ]] && n=$((n * 1024))
+  echo $(( (n + 63) / 64 * 64 ))
+}
+
+# ---- commands -------------------------------------------------------------------------------------
+cmd_serve() {
+  local model="" port=8000 host=127.0.0.1 context="" detach=() extra=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port|--host|--context|--packs) [[ $# -ge 2 && -n "$2" ]] || die "serve: $1 needs a value" ;;
+    esac
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      --host) host="$2"; shift 2 ;;
+      --context) context="$(parse_context "$2")"; shift 2 ;;
+      --packs) PACKS="$(abspath "$2")" USER_PACKS=1; shift 2 ;;
+      --detach|-d) detach=(--detach); shift ;;
+      --) shift; extra=("$@"); break ;;
+      -*) die "serve: unknown option $1 (crocinfer-serve options go after --)" ;;
+      *) [[ -z "$model" ]] || die "serve: one model only"; model="$1"; shift ;;
+    esac
+  done
+  [[ -n "$model" ]] || die "serve: which model? (nano or qwen4; see --help)"
+  prepare "$model"
+  find_cards
+  if [[ -z "$context" ]]; then
+    [[ $KIND == nano ]] && context=513024 || context=262144
+  fi
+  say "serving $KIND on http://$host:$port/v1 (context $context, cards $CARDS)"
+  exec "$REPO/scripts/serve.sh" --model "$CKPT" --packs "$PACKS" --host "$host" --port "$port" \
+    --capacity "$context" "${detach[@]}" -- "${extra[@]}"
+}
+
+cmd_run() {
+  local model="$1"; shift
+  prepare "$model"
+  find_cards
+  local args=() a
+  for a in "$@"; do args+=("$(printf '%q' "$a")"); done
+  CROCINFER_DOCKER_ARGS="${CROCINFER_DOCKER_ARGS:-} -v $CKPT:/model:ro -v $PACKS:/packs:ro" \
+    exec "$REPO/scripts/run.sh" "build/crocinfer-run --packs /packs --model /model --capacity 16384 ${args[*]}"
+}
+
+cmd_bench() {
+  local model="$1"; shift
+  prepare "$model"
+  find_cards
+  exec "$REPO/scripts/bench.sh" --model "$CKPT" --packs "$PACKS" "$@"
+}
+
+cmd_list() {
+  local k
+  for k in nano qwen4; do
+    resolve_model "$k"
+    printf '%-6s %-42s checkpoint: %-10s packs: %s\n' "$k" "$MODEL_ID" \
+      "$([[ -f "$CKPT/.complete" ]] && echo cached || echo -)" "$([[ -f "$(pack_dir)/.complete" ]] && echo ready || echo -)"
+  done
+  echo "cache: $HOME_DIR"
+}
+
+[[ $# -gt 0 ]] || { usage; exit 2; }
+cmd="$1"; shift
+case "$cmd" in
+  serve) cmd_serve "$@" ;;
+  run) [[ $# -ge 1 ]] || die "run: which model?"; cmd_run "$@" ;;
+  bench) [[ $# -ge 1 ]] || die "bench: which model?"; cmd_bench "$@" ;;
+  pull) [[ $# -eq 1 ]] || die "pull: one model"; prepare "$1"; say "ready: $CKPT, $PACKS" ;;
+  list) cmd_list ;;
+  doctor) doctor ;;
+  build) ensure_build; say "engine built in $BUILD" ;;
+  -h|--help|help) usage ;;
+  *) die "unknown command '$cmd' (see --help)" ;;
+esac
