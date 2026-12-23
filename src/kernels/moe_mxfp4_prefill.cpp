@@ -19,6 +19,10 @@
 // source dword: K runs in the order 0 4 1 5 2 6 3 7 inside every group of 8, and the A operands (x and
 // h) are stored in that order. Products bf16 x bf16 are exact in fp32.
 //
+// SwiGLU (MoeMxfp4Shape::swiglu): up runs over the 2I gate and up rows and stores its fp32 sums in
+// raw [R][2I]; a SIMT kernel then writes h = bf16(silu(g) * u) in the permuted order, decode's
+// expression.
+//
 // The activation is a 65536-entry table: a0 = bf16(acc) is a 16-bit value, and the table holds
 // decode's bf16(relu(bf16(c * tanh(a0 / c)))^2) for every a0, built by a SIMT kernel with decode's
 // expression, so h is bit identical to decode's for the same a0.
@@ -64,6 +68,7 @@ struct MoeMx4PfWs {
   int32_t *hist, *meta, *list, *tile_e, *tile_r0, *tile_n;
   uint16_t *xg, *h;
   float* y;
+  float* raw;  // swiglu: [R][2I] fp32 sums of up
   size_t bytes;
 };
 
@@ -92,6 +97,7 @@ MoeMx4PfWs mx4pf_layout(const MoeMxfp4Shape& s, int mc, void* base) {
   w.xg = reinterpret_cast<uint16_t*>(xy);
   w.y = reinterpret_cast<float*>(xy);
   w.h = reinterpret_cast<uint16_t*>(take(R * s.I * 2));
+  w.raw = s.swiglu ? reinterpret_cast<float*>(take(R * 2 * s.I * 4)) : nullptr;
   w.bytes = o;
   return w;
 }
@@ -224,10 +230,33 @@ struct MoeMx4PfGatherKernel {
 };
 
 // out[t] = sum over the slots in order of w * y (decode's step 3), four columns per work-item.
+// h[row][perm(n)] = bf16(silu(g) * u) from up's sums (swiglu), eight columns per work-item.
+struct MoeMx4PfSwigluKernel {
+  const float* raw;
+  uint16_t* h;
+  int I;
+  void operator()(sycl::id<2> i) const {
+    const int row = static_cast<int>(i[0]), n0 = static_cast<int>(i[1]) * 8;
+    const float* g = raw + static_cast<size_t>(row) * 2 * I + n0;
+    using V8 = sycl::vec<uint16_t, 8>;
+    V8 o;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float gv = kc::ldg(g + j), uv = kc::ldg(g + I + j);
+      const float a = mx4pf_round_bf16(gv / (1.0f + sycl::exp(-gv)) * uv);
+      o[(j % 4) * 2 + j / 4] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(a) >> 16);  // order 0 4 1 5 2 6 3 7
+    }
+    kc::stg(reinterpret_cast<V8*>(h + static_cast<size_t>(row) * I + n0), o);
+  }
+};
+
 struct MoeMx4PfSumKernel {
   const float *tw, *y;
   float* out;
   int K, topk;
+  uint16_t* out16 = nullptr;  // bf16 output (+ add * add_scale) in place of out
+  const float* add = nullptr;
+  const float* adds = nullptr;
   void operator()(sycl::id<1> idx) const {
     const int K4 = K / 4;
     const int tok = static_cast<int>(idx[0]) / K4, k = (static_cast<int>(idx[0]) % K4) * 4;
@@ -237,6 +266,19 @@ struct MoeMx4PfSumKernel {
       const sycl::float4 v = kc::ldg(reinterpret_cast<const sycl::float4*>(y + (static_cast<size_t>(tok) * topk + t) * K + k));
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[c] += w * v[c];
+    }
+    if (out16) {
+      if (add) {
+        const float sc = adds ? kc::ldg(adds + tok) : 1.0f;
+        const sycl::float4 av = kc::ldg(reinterpret_cast<const sycl::float4*>(add + static_cast<size_t>(tok) * K + k));
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[c] += av[c] * sc;
+      }
+      sycl::vec<uint16_t, 4> o;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) o[c] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(mx4pf_round_bf16(acc[c])) >> 16);
+      kc::stg(reinterpret_cast<sycl::vec<uint16_t, 4>*>(out16 + static_cast<size_t>(tok) * K + k), o);
+      return;
     }
     kc::stg(reinterpret_cast<sycl::float4*>(out + static_cast<size_t>(tok) * K + k), acc);
   }
@@ -252,6 +294,7 @@ struct MoeMx4PfGemmParams {
   const uint16_t* lut;
   uint16_t* h;  // up: [R][N] bf16, permuted order
   float* y;     // down: [R][N] fp32, row = token * topk + slot
+  float* raw;   // up with swiglu: [R][N] fp32 sums (no activation)
   int R, Kd, N, nbc;
 };
 
@@ -370,6 +413,18 @@ struct MoeMx4PfGemmKernel {
     }
 
     if constexpr (UP) {
+      if (p.raw) {  // swiglu: the sums, grouped row order
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            if (8 * i + r >= nrows) break;
+            esimd::block_store<float, 16>(p.raw + static_cast<size_t>(r0 + 8 * i + r) * p.N + n0,
+                                          acc[i].template select<16, 1>(16 * r).read());
+          }
+        }
+        return;
+      }
 #pragma unroll
       for (int i = 0; i < NB; ++i) {
         // a0 = bf16(acc) as decode rounds it, then the activation table
@@ -439,13 +494,15 @@ sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeM
   };
   if (!moe_mxfp4_prefill_supported(s)) throw std::runtime_error("moe_mxfp4_prefill: unsupported shape");
   for (const void* ptr : {static_cast<const void*>(a.x), static_cast<const void*>(a.w1), static_cast<const void*>(a.w2),
-                          static_cast<const void*>(a.workspace), static_cast<const void*>(a.out)})
+                          static_cast<const void*>(a.workspace), static_cast<const void*>(a.out ? a.out : nullptr),
+                          static_cast<const void*>(a.out_bf16)})
     if (reinterpret_cast<uintptr_t>(ptr) % 64) throw std::runtime_error("moe_mxfp4_prefill: alignment");
   const int mc = mx4pf_chunk(s, chunk);
   const MoeMx4PfWs w = mx4pf_layout(s, mc, a.workspace);
   const int K = s.K, I = s.I, E = s.E, topk = s.topk;
 
-  sycl::event last = rec(q.parallel_for(sycl::range<1>(kLut), MoeMx4PfLutKernel{w.lut, s.clamp, 1.0f / s.clamp}));
+  sycl::event last;
+  if (!s.swiglu) last = rec(q.parallel_for(sycl::range<1>(kLut), MoeMx4PfLutKernel{w.lut, s.clamp, 1.0f / s.clamp}));
   for (int t0 = 0; t0 < s.M; t0 += mc) {
     const int m = std::min(mc, s.M - t0);
     const int R = m * topk, T = mx4pf_tiles(R, E);
@@ -470,16 +527,24 @@ sycl::event moe_mxfp4_prefill(sycl::queue& q, const MoeMxfp4Shape& s, const MoeM
 
     MoeMx4PfGemmParams up{};
     up.a = w.xg, up.w = a.w1, up.s = a.s1, up.tile_e = w.tile_e, up.tile_r0 = w.tile_r0, up.tile_n = w.tile_n;
-    up.meta = w.meta, up.list = w.list, up.lut = w.lut, up.h = w.h, up.y = w.y;
-    up.R = R, up.Kd = K, up.N = I, up.nbc = I / 16;
+    up.meta = w.meta, up.list = w.list, up.lut = w.lut, up.h = w.h, up.y = w.y, up.raw = w.raw;
+    const int un = s.swiglu ? 2 * I : I;
+    up.R = R, up.Kd = K, up.N = un, up.nbc = un / 16;
     rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(T) * up.nbc, kGemmWg), MoeMx4PfGemmKernel<true>{up}));
+    if (s.swiglu)
+      rec(q.parallel_for(sycl::range<2>(static_cast<size_t>(R), static_cast<size_t>(I / 8)), MoeMx4PfSwigluKernel{w.raw, w.h, I}));
     MoeMx4PfGemmParams dn = up;
-    dn.a = w.h, dn.w = a.w2, dn.s = a.s2, dn.Kd = I, dn.N = K, dn.nbc = K / 16;
+    dn.a = w.h, dn.w = a.w2, dn.s = a.s2, dn.Kd = I, dn.N = K, dn.nbc = K / 16, dn.raw = nullptr;
     rec(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(T) * dn.nbc, kGemmWg), MoeMx4PfGemmKernel<false>{dn}));
 
-    last = rec(q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * K / 4),
-                              MoeMx4PfSumKernel{a.topk_w + static_cast<size_t>(t0) * topk, w.y,
-                                                a.out + static_cast<size_t>(t0) * K, K, topk}));
+    MoeMx4PfSumKernel sk{a.topk_w + static_cast<size_t>(t0) * topk, w.y, a.out ? a.out + static_cast<size_t>(t0) * K : nullptr,
+                         K, topk};
+    if (a.out_bf16) {
+      sk.out16 = a.out_bf16 + static_cast<size_t>(t0) * K;
+      sk.add = a.add ? a.add + static_cast<size_t>(t0) * K : nullptr;
+      sk.adds = a.add_scale ? a.add_scale + t0 : nullptr;
+    }
+    last = rec(q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * K / 4), sk));
   }
   return last;
 }

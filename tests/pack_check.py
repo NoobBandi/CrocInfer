@@ -9,11 +9,14 @@ byte for byte with the pack files (plus every CRC-32C and the header / directory
     tests/pack_check.py --synthetic --dense-fp8
         the same with crocinfer-pack --dense-fp8 (and a min-numel threshold that keeps some projections BF16):
         FP8 weights and per-column scales are re-derived with torch's float8_e4m3fn cast.
+    tests/pack_check.py --synthetic --experts-mxfp4
+        the same with crocinfer-pack --experts-mxfp4: the routed experts requantized to MXFP4, re-derived here.
     tests/pack_check.py --real MODEL_DIR --pack-dir DIR [--layers 0,1,3,39]
         spot-checks real pack files: all tensors of the listed layers, embed / lm_head / mixer / MTP, and
         rows of the host n-gram table around every shard boundary.
 
-numpy and torch (synthetic model creation only) come from the qwen4-vllm-xpu:dev image; the driver runs
+numpy and torch (synthetic model creation only) come from the crocinfer-ref:cpu image (ref/Dockerfile;
+PACKCHECK_IMAGE overrides it); the driver runs
 the steps in docker (Python in that image, crocinfer-pack through scripts/run.sh).
 """
 import argparse
@@ -26,14 +29,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 WORK_REL = "build/packcheck"
-PY_IMAGE = os.environ.get("PACKCHECK_IMAGE", "qwen4-vllm-xpu:dev")
+PY_IMAGE = os.environ.get("PACKCHECK_IMAGE", "crocinfer-ref:cpu")
 SRC = "model.language_model."
 
 # ---------------------------------------------------------------------------------------------------
 # readers (numpy only)
 
-DT = {"F8_E4M3": ("u1", 1), "BF16": ("<u2", 2), "F32": ("<f4", 4), "I64": ("<i8", 8)}
-PACK_DT = {1: "F8_E4M3", 2: "BF16", 3: "F32", 4: "I64"}
+DT = {"F8_E4M3": ("u1", 1), "BF16": ("<u2", 2), "F32": ("<f4", 4), "I64": ("<i8", 8), "U8": ("u1", 1)}
+PACK_DT = {1: "F8_E4M3", 2: "BF16", 3: "F32", 4: "I64", 7: "U8"}
 LAYOUT = {0: "row_major", 1: "kn", 2: "kn_block_scale", 3: "ekn", 4: "ekn_block_scale", 5: "kn_col_scale"}
 SPLIT = {0: "replicated", 1: "column", 2: "row", 3: "host"}
 HDR = struct.Struct("<8sIIiIII8QIIII")
@@ -247,9 +250,93 @@ def fp8_reference(kn_bf16):
     return q, scale.numpy().astype(np.float32)
 
 
+def e4m3_lut(np):
+    """float32 value of every FP8 e4m3fn byte (bias 7, 0x7F / 0xFF NaN)."""
+    v = []
+    for b in range(256):
+        ex, m = (b >> 3) & 15, b & 7
+        x = float("nan") if (ex == 15 and m == 7) else (m * 2.0 ** -9 if ex == 0 else (1 + m / 8) * 2.0 ** (ex - 7))
+        v.append(-x if b & 0x80 else x)
+    return np.array(v, dtype=np.float32)
+
+
+def mxfp4_reference(np, v):
+    """float32 [rows, n] -> (nibbles uint8 [rows, n/2], E8M0 scales uint8 [rows, n/32]): per 32-block the
+    smallest power-of-two scale with amax / scale <= 6, or half of it when that gives a smaller squared
+    error (summed in float64 in element order, ties keep the larger), elements to the nearest E2M1 value,
+    ties to the even code; all-zero blocks get scale 0."""
+    rows, n = v.shape
+    b = v.reshape(-1, 32).astype(np.float32)
+    grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+    amax = np.abs(b).max(axis=1)
+    m, p = np.frexp(amax)
+    e = np.where(m <= 0.75, p - 3, p - 2).astype(np.int32)
+
+    def codes(e):
+        x = np.ldexp(b, -e[:, None].astype(np.int32))
+        assert x.dtype == np.float32
+        a = np.abs(x)
+        c = np.select([a <= 0.25, a < 0.75, a <= 1.25, a < 1.75, a <= 2.5, a < 3.5, a <= 5.0],
+                      [0, 1, 2, 3, 4, 5, 6], 7).astype(np.uint8)
+        return x, c
+
+    def err(e):
+        _, c = codes(e)
+        d = np.abs(b).astype(np.float64) - np.ldexp(grid[c].astype(np.float64), e[:, None])
+        acc = np.zeros(len(b))
+        for j in range(32):
+            acc += d[:, j] * d[:, j]
+        return acc
+
+    lower = (e - 1 + 127 >= 1) & (err(e - 1) < err(e))
+    e = np.where(lower, e - 1, e)
+    e = np.where(e + 127 < 1, -126, np.where(e + 127 > 254, 127, e)).astype(np.int32)
+    x, c = codes(e)
+    c = np.where((c != 0) & (x < 0), c | 8, c).astype(np.uint8)
+    zero = ~(amax > 0)
+    c[zero] = 0
+    sc = np.where(zero, 0, e + 127).astype(np.uint8)
+    nib = (c[:, 0::2] | (c[:, 1::2] << 4)).astype(np.uint8)
+    return nib.reshape(rows, n // 2), sc.reshape(rows, n // 32)
+
+
+def expected_mxfp4_experts(st, cfg, name, rank, world):
+    """--experts-mxfp4: w1 [E, 2*in, H/2] (gate rows then up rows of this rank), w1_scale [E, 2*in, H/32],
+    w2 [E, H, in/2] (down_proj columns of this rank), w2_scale [E, H, in/32]; the FP8 weights times
+    their 128x128 block scales, requantized along the input dimension."""
+    np = st.np
+    c = text_config(cfg)
+    B = cfg.get("quantization_config", {}).get("weight_block_size", [128, 128])[0]
+    E, I = c["num_experts"], c["moe_intermediate_size"]
+    s = slice(I // world * rank, I // world * (rank + 1))
+    leaf = name.split(".")[-1]
+    src = name if name.startswith("mtp.") else SRC + name
+    pre = src[:src.index("experts.") + len("experts.")]
+    lut = e4m3_lut(np)
+
+    def deq(w, sc):  # FP8 [R, C] bytes and [R/B, C/B] scales -> float32
+        f = lut[np.asarray(w).view(np.uint8)]
+        return f * np.repeat(np.repeat(np.asarray(sc, dtype=np.float32), B, axis=0), B, axis=1)
+
+    out = []
+    for e in range(E):
+        if leaf.startswith("w1"):
+            g = deq(st.get(f"{pre}{e}.gate_proj.weight"), st.get(f"{pre}{e}.gate_proj.weight_scale_inv"))[s]
+            u = deq(st.get(f"{pre}{e}.up_proj.weight"), st.get(f"{pre}{e}.up_proj.weight_scale_inv"))[s]
+            nib, sc = mxfp4_reference(np, np.concatenate([g, u]))
+        else:
+            d = deq(st.get(f"{pre}{e}.down_proj.weight"), st.get(f"{pre}{e}.down_proj.weight_scale_inv"))[:, s]
+            nib, sc = mxfp4_reference(np, np.ascontiguousarray(d))
+        out.append(sc if leaf.endswith("_scale") else nib)
+    return np.stack(out), "row_major", "column" if leaf.startswith("w1") else "row"
+
+
 def expected_packed(st, cfg, meta, name, rank, world, layout):
     """expected() plus the --dense-fp8 conversion recorded in the pack metadata (`layout`: the pack's tag,
-    kn_col_scale marks a scale tensor `<weight>_scale`; the check of the tag itself is in check_pack)."""
+    kn_col_scale marks a scale tensor `<weight>_scale`; the check of the tag itself is in check_pack) and
+    the --experts-mxfp4 requantization."""
+    if meta.get("experts") == "mxfp4" and name.split(".")[-1] in ("w1", "w1_scale", "w2", "w2_scale") and ".experts." in name:
+        return expected_mxfp4_experts(st, cfg, name, rank, world)
     if layout == "kn_col_scale" and name.endswith(".weight_scale"):
         arr, lay, split = expected(st, cfg, name[:-len("_scale")], rank, world)
         if lay == "kn" and arr.dtype == st.np.dtype("<u2") and dense_fp8_wanted(meta, name[:-len("_scale")], arr.shape):
@@ -470,6 +557,7 @@ def main():
     ap.add_argument("--pack-dir")
     ap.add_argument("--layers", default="0,1,3,39")
     ap.add_argument("--dense-fp8", action="store_true", help="synthetic: pack with --dense-fp8")
+    ap.add_argument("--experts-mxfp4", action="store_true", help="synthetic: pack with --experts-mxfp4")
     ap.add_argument("--inner", choices=["make", "check-synthetic", "check-real"], help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.inner == "make":
@@ -484,6 +572,7 @@ def main():
         subprocess.run(["rm", "-rf", str(work)], check=True)
         docker_py(["--inner", "make"], [])
         fp8 = " --dense-fp8 --dense-fp8-min-numel 40000" if a.dense_fp8 else ""
+        fp8 += " --experts-mxfp4" if a.experts_mxfp4 else ""
         subprocess.run([str(REPO / "scripts/run.sh"),
                         f"build/crocinfer-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4{fp8} && "
                         f"build/crocinfer-pack --verify {WORK_REL}/out/*.b70pack"], check=True)

@@ -78,6 +78,9 @@ scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8     # Qwen4
 
 - For Qwen4, `--dense-fp8` stores the BF16 dense projections as FP8 with per-column scales.
   Without it they stay BF16 and decode is slower.
+- For Qwen4, `--experts-mxfp4` also requantizes the routed experts from FP8 to MXFP4: 11.3 GB per
+  card instead of 19 GB, plain decode 153 instead of 137 tok/s. The perplexity is unchanged, but the
+  next token agrees with the BF16 reference a little less often ([PACK.md](PACK.md#mxfp4-experts-option---experts-mxfp4)).
 - `crocinfer-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
 - [docs/PACK.md](PACK.md) describes the format and the split rules.
 

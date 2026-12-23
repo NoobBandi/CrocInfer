@@ -181,6 +181,43 @@ the FP8 output differs from the BF16 one by 2.1-2.8% rel_l2 (e4m3's 3-bit mantis
 Result: 425 projections per rank converted, rank file 18.997 GB instead of 20.322 GB (1513 tensors instead of 1088) (host file
 unchanged: write it from the BF16 run or reuse it, `--ranks 0,1`).
 
+## MXFP4 experts option (`--experts-mxfp4`)
+
+`crocinfer-pack ... --experts-mxfp4` requantizes the routed experts (FP8 e4m3 with 128 x 128 block
+scales in the checkpoint) to MXFP4 and stores them, per layer and the MTP layer, in place of
+`experts.{w13,s13,w2,s2}`:
+
+| name | split | layout / dtype / shape (per rank) | content |
+|---|---|---|---|
+| experts.w1 | column | row major U8 [256, 512, 1024] | per expert 512 rows of 2048 MXFP4 elements: gate rows 256r .. 256r+255, then the same up rows |
+| experts.w1_scale | column | row major U8 [256, 512, 64] | E8M0 scale per 32 elements of each w1 row |
+| experts.w2 | row | row major U8 [256, 2048, 128] | per expert the 2048 down_proj rows, each its 256 intermediate columns of this rank |
+| experts.w2_scale | row | row major U8 [256, 2048, 8] | E8M0 scale per 32 elements of each w2 row |
+
+Element 2i of a 32-element block is the low nibble of byte i (E2M1: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and
+negatives); scale byte 0 means an all-zero block. Each block's scale is 2^e with e the smallest
+exponent that keeps amax / 2^e <= 6, or e - 1 (the largest values clip to 6) when that gives a
+smaller squared error; elements round to nearest, ties to even (src/io/mxfp4.h). The weights are
+dequantized first (fp8 x block scale, fp32). `tests/pack_check.py --synthetic --experts-mxfp4`
+re-derives every byte in numpy. Metadata `experts` is `"mxfp4"` (else `"fp8"`).
+
+The runtime takes MXFP4 when a layer has `experts.w1` (moe_mxfp4 with `swiglu`: the gate and up
+rows of the same columns in one work-group, act = bf16(silu(g) * u), the bf16 output with the gated
+shared expert added, as moe_decode). A pack mixing both kinds is refused.
+
+Result: rank file 11.25 GB instead of 19.00 GB (experts 8.36 instead of 16.11 GB; together with
+`--dense-fp8`, which the numbers below use). On two B70s, Qwen4 against the FP8 experts:
+
+| | FP8 experts | MXFP4 experts |
+|---|---|---|
+| NLL on the three texts en / zh / code | 1.926 / 1.264 / 0.882 | 1.916 / 1.261 / 0.877 |
+| teacher-forced steps that differ from the BF16 oracle (of 127, en / zh / code) | 7 / 9 / 2 | 15 / 12 / 4 |
+| plain decode | 137 tok/s | 153 tok/s |
+| MTP 2 drafts, en / zh / code | 170 / 157 / 221 tok/s | 183 / 166 / 238 tok/s |
+| prefill 1K / 8K | 6,063 / 6,011 tok/s | 6,776 / 6,439 tok/s |
+
+The NLL does not move; next-token agreement with the BF16 reference drops by a few steps per 127.
+
 ## Decode weight reads per token
 
 Bytes one rank reads per decode token (M = 1, main model; experts at 8 of 256 active, all four expert
@@ -278,6 +315,7 @@ CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT:/out" scripts/run.sh "build/c
 CROCINFER_DOCKER_ARGS="-v $MODEL:/model:ro -v $OUT8:/out" scripts/run.sh "build/crocinfer-pack --model /model --out /out --ranks 0,1 --dense-fp8"
 tests/pack_check.py --synthetic                          # tiny random checkpoint, every tensor vs numpy
 tests/pack_check.py --synthetic --dense-fp8              # same with --dense-fp8: FP8 bytes and scales vs torch
+tests/pack_check.py --synthetic --experts-mxfp4          # same with --experts-mxfp4: MXFP4 experts vs numpy
 tests/pack_check.py --real $MODEL --pack-dir $OUT        # spot check of the real packs vs numpy (either kind)
 build/test_io                                            # JSON, CRC-32C, safetensors reader, e4m3 encoder
 ```

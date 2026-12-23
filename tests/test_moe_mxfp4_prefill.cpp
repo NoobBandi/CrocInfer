@@ -242,6 +242,105 @@ std::vector<float> run_decode(Dev& d, const Routing& r, int M, bool exact) {
   return out;
 }
 
+// SwiGLU experts at Qwen4's shape per card (TP=2: K 2048, I 256, E 256, top-8), bf16 output with a
+// gated add: prefill against decode (itself checked against the CPU in test_moe_mxfp4), M = 64 and 300.
+bool swiglu_check(sycl::queue& q, int iters) {
+  constexpr int QK = 2048, QI = 256, QE = 256, QT = 8;
+  std::mt19937 g(5);
+  std::mt19937_64 g64(9);
+  std::vector<uint8_t> w1(static_cast<size_t>(QE) * 2 * QI * QK / 2), w2(static_cast<size_t>(QE) * QK * QI / 2);
+  std::vector<uint8_t> s1(w1.size() / 16), s2(w2.size() / 16);
+  for (auto* v : {&w1, &w2})
+    for (size_t i = 0; i < v->size(); i += 8) {
+      const uint64_t r = g64();
+      std::memcpy(v->data() + i, &r, 8);
+    }
+  std::uniform_int_distribution<int> sd(119, 122);
+  for (auto& b : s1) b = static_cast<uint8_t>(sd(g));
+  for (auto& b : s2) b = static_cast<uint8_t>(sd(g));
+  auto up = [&](const std::vector<uint8_t>& v) {
+    auto* p = sycl::malloc_device<uint8_t>(v.size(), q);
+    q.memcpy(p, v.data(), v.size()).wait();
+    return p;
+  };
+  uint8_t *dw1 = up(w1), *dw2 = up(w2), *ds1 = up(s1), *ds2 = up(s2);
+  bool ok = true;
+  for (int M : {64, 300}) {
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> x(static_cast<size_t>(M) * QK);
+    for (auto& v : x) {
+      const float f = nd(g);
+      uint32_t u;
+      std::memcpy(&u, &f, 4);
+      v = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    std::vector<float> add(static_cast<size_t>(M) * QK), adds(M), tw(static_cast<size_t>(M) * QT);
+    std::vector<int32_t> ids(static_cast<size_t>(M) * QT);
+    for (auto& v : add) v = nd(g);
+    for (auto& v : adds) v = std::uniform_real_distribution<float>(0.f, 1.f)(g);
+    for (int m = 0; m < M; ++m) {
+      std::vector<int> pool(QE);
+      for (int e = 0; e < QE; ++e) pool[e] = e;
+      std::shuffle(pool.begin(), pool.end(), g);
+      for (int t = 0; t < QT; ++t) ids[m * QT + t] = pool[t], tw[m * QT + t] = std::uniform_real_distribution<float>(0.05f, 0.25f)(g);
+    }
+    auto* dx = sycl::malloc_device<uint16_t>(x.size(), q);
+    auto* dadd = sycl::malloc_device<float>(add.size(), q);
+    auto* dadds = sycl::malloc_device<float>(M, q);
+    auto* dtw = sycl::malloc_device<float>(tw.size(), q);
+    auto* dids = sycl::malloc_device<int32_t>(ids.size(), q);
+    auto* dpf = sycl::malloc_device<uint16_t>(x.size(), q);
+    auto* ddec = sycl::malloc_device<uint16_t>(x.size(), q);
+    q.memcpy(dx, x.data(), x.size() * 2);
+    q.memcpy(dadd, add.data(), add.size() * 4);
+    q.memcpy(dadds, adds.data(), M * 4);
+    q.memcpy(dtw, tw.data(), tw.size() * 4);
+    q.memcpy(dids, ids.data(), ids.size() * 4).wait();
+    crocinfer::MoeMxfp4Shape s{M, QK, QI, QE, QT, 16.0f, true};
+    auto* ws = sycl::malloc_device<uint8_t>(crocinfer::moe_mxfp4_prefill_workspace_bytes(s), q);
+    crocinfer::MoeMxfp4Args a{nullptr, dx, dw1, ds1, dw2, ds2, dtw, dids, reinterpret_cast<float*>(ws)};
+    a.out_bf16 = dpf, a.add = dadd, a.add_scale = dadds;
+    crocinfer::moe_mxfp4_prefill(q, s, a).wait();
+    crocinfer::MoeMxfp4Shape sd8{8, QK, QI, QE, QT, 16.0f, true};
+    auto* wsd = sycl::malloc_device<uint8_t>(crocinfer::moe_mxfp4_workspace_bytes(sd8), q);
+    for (int m0 = 0; m0 < M; m0 += 8) {
+      crocinfer::MoeMxfp4Shape sd = sd8;
+      sd.M = std::min(8, M - m0);
+      crocinfer::MoeMxfp4Args ad{nullptr, dx + static_cast<size_t>(m0) * QK, dw1, ds1, dw2, ds2, dtw + m0 * QT, dids + m0 * QT,
+                                 reinterpret_cast<float*>(wsd)};
+      ad.out_bf16 = ddec + static_cast<size_t>(m0) * QK, ad.add = dadd + static_cast<size_t>(m0) * QK, ad.add_scale = dadds + m0;
+      crocinfer::moe_mxfp4_decode(q, sd, ad);
+    }
+    q.wait();
+    std::vector<uint16_t> pf(x.size()), dec(x.size());
+    q.memcpy(pf.data(), dpf, pf.size() * 2);
+    q.memcpy(dec.data(), ddec, dec.size() * 2).wait();
+    std::vector<float> pff(pf.size()), decf(dec.size());
+    for (size_t i = 0; i < pf.size(); ++i) {
+      uint32_t u = static_cast<uint32_t>(pf[i]) << 16, v = static_cast<uint32_t>(dec[i]) << 16;
+      std::memcpy(&pff[i], &u, 4), std::memcpy(&decf[i], &v, 4);
+    }
+    const Diff df = diff(pff.data(), decf.data(), pff.size());
+    std::printf("swiglu M=%d: prefill vs decode (bf16 out + gated add) rel_rms %.3e max abs %.3e\n", M, df.rel, df.maxd);
+    ok &= df.rel < 4e-3;
+    if (iters > 0 && M == 300) {
+      for (int i = 0; i < 2; ++i) crocinfer::moe_mxfp4_prefill(q, s, a);
+      q.wait();
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; ++i) crocinfer::moe_mxfp4_prefill(q, s, a);
+      q.wait();
+      std::printf("swiglu M=%d: prefill %.0f us\n", M,
+                  std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters);
+    }
+    for (void* p : {static_cast<void*>(dx), static_cast<void*>(dadd), static_cast<void*>(dadds), static_cast<void*>(dtw),
+                    static_cast<void*>(dids), static_cast<void*>(dpf), static_cast<void*>(ddec), static_cast<void*>(ws),
+                    static_cast<void*>(wsd)})
+      sycl::free(p, q);
+  }
+  for (void* p : {static_cast<void*>(dw1), static_cast<void*>(dw2), static_cast<void*>(ds1), static_cast<void*>(ds2)}) sycl::free(p, q);
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -268,6 +367,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < W.s2.size(); i += 1009) W.s2[i] = 0;
 
   Dev d;
+  ok &= swiglu_check(d.q, iters);
   if (!crocinfer::moe_mxfp4_prefill_supported({1, K, I, E, T, 16.0f})) {
     std::printf("shape not supported\n");
     return 1;

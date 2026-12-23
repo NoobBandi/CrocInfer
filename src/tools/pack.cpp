@@ -9,6 +9,8 @@
 //   --dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]
 //                                               store the BF16 dense projections as FP8 e4m3 KN with
 //                                               per-column scales (tools/pack_plan.h PlanOptions)
+//   --experts-mxfp4                             requantize the routed experts to MXFP4 (about half the
+//                                               bytes; read by moe_mxfp4)
 //   crocinfer-pack --verify FILE...                   re-check header, directory and every tensor CRC
 //
 // Every source tensor except the vision tower must be consumed by some output file; the run fails
@@ -60,6 +62,7 @@ struct Args {
   std::fprintf(stderr,
                "usage: crocinfer-pack --model DIR (--inventory | --plan | --out DIR [--ranks 0,1,host] [--prefix NAME])\n"
                "                [--world 2] [--threads N] [--dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]]\n"
+               "                [--experts-mxfp4]\n"
                "       crocinfer-pack --verify FILE...\n");
   std::exit(2);
 }
@@ -82,6 +85,7 @@ Args parse_args(int argc, char** argv) {
     else if (s == "--plan") a.plan = true;
     else if (s == "--verify") a.verify = true;
     else if (s == "--dense-fp8") a.opt.dense_fp8 = true;
+    else if (s == "--experts-mxfp4") a.opt.experts_mxfp4 = true;
     else if (s == "--dense-fp8-min-numel") a.opt.dense_fp8_min_numel = std::stoll(next());
     else if (s == "--dense-fp8-skip") a.opt.dense_fp8_skip = next();
     else if (s == "--ranks") {
@@ -240,6 +244,8 @@ std::string make_meta(const Args& a, int rank, const pack::ModelDims& d, const j
     fp8.set("scale", json::Value::make_string("fp32 [N] = max(amax_k |w|, 1e-12) / 448; fp8 = rne(clamp(w / scale, +-448))"));
   }
   m.set("dense_fp8", fp8);
+  // Routed experts: "fp8" (experts.w13 / s13 / w2 / s2) or "mxfp4" (experts.w1 / w1_scale / w2 / w2_scale).
+  m.set("experts", json::Value::make_string(a.opt.experts_mxfp4 ? "mxfp4" : "fp8"));
   m.set("model", json::Value::make_string(fs::path(a.model).lexically_normal().filename().string()));
   m.set("rank", json::Value::make_int(rank));
   m.set("world", json::Value::make_int(a.world));

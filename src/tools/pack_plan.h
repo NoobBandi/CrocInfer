@@ -50,7 +50,12 @@ struct PlanEntry {
 // kn_col_scale, w = fp8 * scale), the layout gemv_small reads with Desc::scale_per_col. Scales are
 // amax over the rank's K slice / 448 (clamped at 1e-12), the weight w / scale clamped to +-448
 // and rounded to nearest even -- the vLLM plugin's dense_fp8.py conversion.
+//
+// experts_mxfp4: the routed experts (FP8 with 128x128 block scales in the checkpoint) are
+// requantized to MXFP4 (io/mxfp4.h) as experts.w1 / w1_scale / w2 / w2_scale in place of
+// experts.w13 / s13 / w2 / s2 -- about half the bytes, read by moe_mxfp4 with swiglu.
 struct PlanOptions {
+  bool experts_mxfp4 = false;
   bool dense_fp8 = false;
   int64_t dense_fp8_min_numel = 0;  // per-rank K * N below this stays BF16
   // Pack names (regex, searched) that stay BF16: the MoE router and the shared-expert gate (routing

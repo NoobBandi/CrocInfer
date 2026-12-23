@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Decode-sized MXFP4 latent MoE experts (NemoChonk / Mistral 5): y = sum_t w_t * W2[e_t] act(W1[e_t] x)
-// for a few tokens, with
+// MXFP4 MoE experts: y = sum_t w_t * W2[e_t] act(W1[e_t] x), for NemoChonk / Mistral 5's latent MoE
+// (clamped ReLU^2) and, with MoeMxfp4Shape::swiglu, for SwiGLU experts (Qwen4 requantized from FP8:
+// W1[e] holds 2I rows, the gate rows then the up rows, act = bf16(silu(g) * u) as moe_decode rounds
+// it). Decode-sized calls first, prefill further down. With
 //   W1[e]: [I, K] and W2[e]: [K, I] in MXFP4 (OCP: E2M1 values, two per byte with the first element
 //          in the low nibble, one E8M0 scale byte per 32 consecutive elements of a row),
 //   act(a) = relu(bf16(c * tanh(bf16(a) / c)))^2 rounded to bf16 (the reference's clamped ReLU^2 and
@@ -28,25 +30,33 @@ struct MoeMxfp4Shape {
   int E;     // experts
   int topk;  // experts per token
   float clamp = 16.0f;
+  bool swiglu = false;  // W1[e] is [2I, K]: rows [0, I) gate, [I, 2I) up; act = silu(gate) * up
 };
 
 struct MoeMxfp4Args {
-  float* out;              // [M, K] fp32: sum over the token's experts of w_t * y_t (this card's part)
+  float* out;              // [M, K] fp32: sum over the token's experts of w_t * y_t (this card's part); may be
+                           // nullptr with out_bf16
   const uint16_t* x;       // [M, K] bf16
-  const uint8_t* w1;       // [E, I, K/2]
-  const uint8_t* s1;       // [E, I, K/32] E8M0
+  const uint8_t* w1;       // [E, I, K/2] ([E, 2I, K/2] with swiglu)
+  const uint8_t* s1;       // [E, I, K/32] E8M0 ([E, 2I, K/32])
   const uint8_t* w2;       // [E, K, I/2]
   const uint8_t* s2;       // [E, K, I/32] E8M0
   const float* topk_w;     // [M, topk]
   const int32_t* topk_ids; // [M, topk]
   float* workspace;        // moe_mxfp4_workspace_bytes() / moe_mxfp4_prefill_workspace_bytes()
+  // Optional bf16 output in place of `out`: out_bf16[m] = bf16(sum + add[m] * add_scale[m]) (add and
+  // add_scale optional; moe_decode's gated shared expert).
+  uint16_t* out_bf16 = nullptr;
+  const float* add = nullptr;        // [M, K] fp32
+  const float* add_scale = nullptr;  // [M]
 };
 
 size_t moe_mxfp4_workspace_bytes(const MoeMxfp4Shape& s);
 bool moe_mxfp4_supported(const MoeMxfp4Shape& s);
 
 // Three kernels on q (in-order queue): up + act, down, sum over the experts. Returns the last event.
-sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a);
+sycl::event moe_mxfp4_decode(sycl::queue& q, const MoeMxfp4Shape& s, const MoeMxfp4Args& a,
+                             std::vector<sycl::event>* ev = nullptr);  // ev: each launch (profiling)
 
 // ---- prefill: any M >= 1 ---------------------------------------------------------------------------
 // Same weights, inputs, output and rounding points as moe_mxfp4_decode (the activation is a table built

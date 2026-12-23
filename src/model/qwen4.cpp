@@ -19,6 +19,7 @@
 #include "crocinfer/hyper_connection.h"
 #include "crocinfer/moe_decode.h"
 #include "crocinfer/moe_glue.h"
+#include "crocinfer/moe_mxfp4.h"
 #include "crocinfer/moe_prefill.h"
 #include "crocinfer/ple.h"
 #include "crocinfer/qsa.h"
@@ -37,6 +38,25 @@ constexpr int kAttnProjN = 4096 + 256 + 256 + 640;  // q+gate (8 heads x 512) | 
 constexpr int kGdnProjN = 4096 + 2048 + 16 + 16;    // qkv | z | a | b
 constexpr int kAttnParts = 32;
 constexpr int kGlueLd = 272 + 512;
+
+// MXFP4 routed experts of one rank: 256 experts, top-8, hidden 2048, this rank's 256 of the 512
+// intermediate columns, SwiGLU.
+MoeMxfp4Shape mx4_shape(int M) { return MoeMxfp4Shape{M, 2048, 256, 256, 8, 16.0f, true}; }
+
+// The routed experts of M rows -> out = bf16(experts + shared * sgate): MXFP4 (moe_mxfp4, packs made
+// with --experts-mxfp4) or FP8 (moe_decode, or moe_prefill for a prefill micro-batch).
+template <class Layer>
+sycl::event routed_experts(sycl::queue& q, const Layer& Ly, bool mx4, bool prefill, int M, uint16_t* out, const uint16_t* x,
+                    const float* topk_w, const int32_t* ids, void* ws, const float* shared, const float* sgate) {
+  if (mx4) {
+    MoeMxfp4Args a{nullptr, x, Ly.mx_w1, Ly.mx_s1, Ly.mx_w2, Ly.mx_s2, topk_w, ids, static_cast<float*>(ws)};
+    a.out_bf16 = out, a.add = shared, a.add_scale = sgate;
+    return prefill ? moe_mxfp4_prefill(q, mx4_shape(M), a) : moe_mxfp4_decode(q, mx4_shape(M), a);
+  }
+  const MoeDecodeShape ms{M, 2048, 512, 2048, 256, 8};
+  MoeDecodeArgs ma{out, x, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, topk_w, ids, static_cast<float*>(ws), shared, sgate};
+  return prefill ? moe_prefill(q, ms, ma, 2048) : moe_decode(q, ms, ma);
+}
 constexpr int kGdnLayers = 30;  // MoE glue GEMV outputs per token: router | sgate | pad, gate | up
 constexpr int kPfSites = 4;     // prefill all-reduce sites, used in a ring
 
@@ -196,6 +216,9 @@ struct Qwen4::Rank {
     Linear sdown;   // shared expert down_proj rows of this rank [256][2048]
     const uint8_t *w13 = nullptr, *w2 = nullptr;
     const float *s13 = nullptr, *s2 = nullptr;
+    // MXFP4 experts (packs made with --experts-mxfp4): w1 [256][2 * 256][1024] gate rows then up rows,
+    // w2 [256][2048][128], E8M0 scales per 32 (mx_s1, mx_s2)
+    const uint8_t *mx_w1 = nullptr, *mx_s1 = nullptr, *mx_w2 = nullptr, *mx_s2 = nullptr;
   } layer[D::kLayers];
   Layer mtp;  // mtp.layers.0 (attention), with KV and indexer caches of its own
   Layer& layer_at(int l) { return l < D::kLayers ? layer[l] : mtp; }
@@ -224,6 +247,7 @@ struct Qwen4::Rank {
   Linear lm_head;
   uint16_t* rope = nullptr;  // [capacity][kRopeDim]: the rotary row of each slot (set_image_layout)
   uint16_t* img = nullptr;   // image features [image_tokens][2048]
+  bool mx4 = false;          // MXFP4 routed experts (Layer::mx_*), else FP8
 
   // activations / scratch
   int32_t* in = nullptr;  // [tok 8 | pos 8 | step 1]: the step's inputs, one upload
@@ -335,11 +359,19 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       Ly.ikeys = R->dev<uint16_t>(static_cast<size_t>(cap) * 128);
       Ly.pooled = R->dev<uint16_t>(static_cast<size_t>(cap / 4) * 128);
     };
+    int mx_layers = 0;  // layers with MXFP4 experts
     auto load_moe = [&](Rank::Layer& Ly, const std::string& m) {
       Ly.router = R->lin_router(m + "gate.weight", m + "shared_expert_gate.weight");
       Ly.sgu = R->lin_cat({m + "shared_expert.gate_proj.weight", m + "shared_expert.up_proj.weight"}, D::kHidden);
       Ly.sdown = R->lin(m + "shared_expert.down_proj.weight", 256);
       if (Ly.sgu.N != 512 || Ly.sdown.N != D::kHidden) throw std::runtime_error("Qwen4: shared expert shapes");
+      if (R->w->has(m + "experts.w1")) {
+        auto u8 = [&](const std::string& n) { return R->w->get(n, Layout::RowMajor, DType::U8).as<uint8_t>(); };
+        Ly.mx_w1 = u8(m + "experts.w1"), Ly.mx_s1 = u8(m + "experts.w1_scale");
+        Ly.mx_w2 = u8(m + "experts.w2"), Ly.mx_s2 = u8(m + "experts.w2_scale");
+        ++mx_layers;
+        return;
+      }
       Ly.w13 = R->w->get(m + "experts.w13", Layout::EKN, DType::F8_E4M3).as<uint8_t>();
       Ly.s13 = R->w->get(m + "experts.s13", Layout::EKNBlockScale, DType::F32).as<float>();
       Ly.w2 = R->w->get(m + "experts.w2", Layout::EKN, DType::F8_E4M3).as<uint8_t>();
@@ -385,6 +417,8 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       R->mtp_norm_emb = R->bf("mtp.pre_fc_norm_embedding.weight");
       R->mtp_norm_hid = R->bf("mtp.pre_fc_norm_hidden.weight");
     }
+    if (mx_layers != 0 && mx_layers != D::kLayers + 1) throw std::runtime_error("Qwen4: pack mixes MXFP4 and FP8 experts");
+    R->mx4 = mx_layers != 0;
 
     // PLE (layer 1): weights replicated; the n-gram table stays on the host (step() gathers).
     {
@@ -506,7 +540,7 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
     R->topk_ids = R->dev<int32_t>(M8 * 8);
     R->shared = R->dev<float>(M8 * D::kHidden);
     MoeDecodeShape ms{M8, D::kHidden, 512, D::kHidden, 256, 8};
-    R->moe_ws = R->dev<float>(moe_decode_workspace_bytes(ms) / sizeof(float) + 1);
+    R->moe_ws = R->dev<float>((R->mx4 ? moe_mxfp4_workspace_bytes(mx4_shape(M8)) : moe_decode_workspace_bytes(ms)) / sizeof(float) + 1);
     R->logits = R->dev<float>(static_cast<size_t>(M8) * D::kVocabRank);
     R->cand_ws = R->dev<uint8_t>(lm_candidates_workspace_bytes(M8, D::kVocabRank));
     R->rope = R->dev<uint16_t>(rope_host.size());
@@ -546,8 +580,13 @@ Qwen4::Qwen4(rt::Cluster& cl, const std::string& pack_dir, const Qwen4Options& o
       P.topk_ids = R->dev<int32_t>(C * 8);
       P.shared = R->dev<float>(C * D::kHidden);
       const MoeDecodeShape ms{static_cast<int>(C), D::kHidden, 512, D::kHidden, 256, 8};
-      if (const std::string e = moe_prefill_check(ms); !e.empty()) throw std::runtime_error("Qwen4: moe_prefill: " + e);
-      P.moe_ws = R->dev<uint8_t>(moe_prefill_workspace_bytes(ms));
+      if (R->mx4) {
+        if (!moe_mxfp4_prefill_supported(mx4_shape(static_cast<int>(C)))) throw std::runtime_error("Qwen4: moe_mxfp4_prefill shape");
+        P.moe_ws = R->dev<uint8_t>(moe_mxfp4_prefill_workspace_bytes(mx4_shape(static_cast<int>(C))));
+      } else {
+        if (const std::string e = moe_prefill_check(ms); !e.empty()) throw std::runtime_error("Qwen4: moe_prefill: " + e);
+        P.moe_ws = R->dev<uint8_t>(moe_prefill_workspace_bytes(ms));
+      }
       P.qrope = R->dev<uint16_t>(C * 8 * 256);
       P.qsa_q = R->dev<uint16_t>(C * kQsaHeads * kQsaDim);
       P.qsa_scores = R->dev<float>(qsa_prefill_score_floats(cap));
@@ -904,10 +943,8 @@ void Qwen4::sub_moe(Rank* R, int l, int M) {
       q.wait();
     }
   }
-  MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
-  MoeDecodeArgs ma{R->moe_out, R->mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, R->topk_w, R->topk_ids,
-                   R->moe_ws, R->shared, R->sgate};
-  MK("moe_decode", moe_decode(q, ms, ma));
+  MK("moe_decode", routed_experts(q, Ly, R->mx4, false, M, R->moe_out, R->mixed, R->topk_w, R->topk_ids, R->moe_ws,
+                                  R->shared, R->sgate));
 }
 
 // lm_head of R->mixed rows -> this rank's candidates (rec_), rendezvous at `site`, sampled tokens -> R->sampled.
@@ -1565,10 +1602,8 @@ void Qwen4::pf_moe(Rank* R, int l, int b) {
   MoeRouteArgs ra{P.glue_y, kGlueLd, 272, 272 + 256, 256, P.topk_w, P.topk_ids, P.glue_act, P.sgate};
   MK("moe_route", moe_route(q, gls, ra));
   MK("moe_shared_down", linear(q, Ly.sdown, n, P.glue_act, 256, P.shared, H, LinOut::F32, P.ls));
-  const MoeDecodeShape ms{n, H, 512, H, 256, 8};
-  MoeDecodeArgs ma{B.moe_out, P.mixed, nullptr, Ly.w13, Ly.s13, Ly.w2, Ly.s2, P.topk_w, P.topk_ids,
-                   static_cast<float*>(P.moe_ws), P.shared, P.sgate};
-  MK("moe_prefill", moe_prefill(q, ms, ma, H));
+  MK("moe_prefill", routed_experts(q, Ly, R->mx4, true, n, B.moe_out, P.mixed, P.topk_w, P.topk_ids, P.moe_ws, P.shared,
+                                   P.sgate));
   pf_send(R, b, true);
 }
 
@@ -1790,14 +1825,10 @@ std::vector<std::pair<std::string, double>> Qwen4::bench_sections(int M, int rep
     MoeRouteArgs ra{R.glue_y, kGlueLd, 272, 272 + 256, 256, R.topk_w, R.topk_ids, R.glue_act, R.sgate};
     moe_route(q, gls, ra);
     linear(q, G.sdown, M, R.glue_act, 256, R.shared, D::kHidden, LinOut::F32, R.ls);
-    MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
-    MoeDecodeArgs ma{R.moe_out, R.mixed, nullptr, G.w13, G.s13, G.w2, G.s2, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate};
-    moe_decode(q, ms, ma);
+    routed_experts(q, G, R.mx4, false, M, R.moe_out, R.mixed, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate);
   }));
-  out.emplace_back("moe_decode", time_graph([&] {
-    MoeDecodeShape ms{M, D::kHidden, 512, D::kHidden, 256, 8};
-    MoeDecodeArgs ma{R.moe_out, R.mixed, nullptr, G.w13, G.s13, G.w2, G.s2, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate};
-    moe_decode(q, ms, ma);
+  out.emplace_back(R.mx4 ? "moe_mxfp4_decode" : "moe_decode", time_graph([&] {
+    routed_experts(q, G, R.mx4, false, M, R.moe_out, R.mixed, R.topk_w, R.topk_ids, R.moe_ws, R.shared, R.sgate);
   }));
   out.emplace_back("empty kernel", time_graph([&] { q.single_task([] {}); }));
   // Rendezvous-bound sections need both ranks: time the all-reduce alone, both graphs replayed.

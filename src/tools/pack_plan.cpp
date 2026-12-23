@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "io/fp8.h"
+#include "io/mxfp4.h"
 
 namespace crocinfer::pack {
 namespace {
@@ -373,6 +374,10 @@ class Planner {
     //   w2  [E, Ir, H] (input rows of this rank),           s2  [E, Ir/128, H/128]
     const int64_t i0 = share(I).first, in = share(I).second;
     if (i0 % B != 0 || in % B != 0 || H % B != 0) throw std::runtime_error("expert split not aligned to the FP8 block");
+    if (opt_.experts_mxfp4) {
+      experts_mxfp4(sp, dp, i0, in);
+      return;
+    }
     std::vector<const uint8_t*> g(E), u(E), dn(E), gs(E), us(E), ds(E);
     std::vector<std::string> names;
     for (int64_t e = 0; e < E; ++e) {
@@ -420,6 +425,80 @@ class Planner {
         for (int64_t x = 0; x < E; ++x) kn_pack(d + x * per, {{ds[x], 0, H / B}}, I / B, i0 / B, in / B, 4, 1);
       };
     }
+  }
+
+  // --experts-mxfp4: the FP8 experts dequantized (fp8 * block scale) and requantized to MXFP4 along
+  // their input dimension (io/mxfp4.h), NK rows as moe_mxfp4 reads them:
+  //   w1 [E, 2*in, H/2] = gate rows [i0, i0 + in) then up rows, w1_scale [E, 2*in, H/32] E8M0
+  //   w2 [E, H, in/2]   = down_proj columns [i0, i0 + in),        w2_scale [E, H, in/32]
+  void experts_mxfp4(const std::string& sp, const std::string& dp, int64_t i0, int64_t in) {
+    const int64_t H = d_.hidden, I = d_.moe_inter, E = d_.experts, B = d_.block;
+    if (H % 32 != 0 || in % 32 != 0) throw std::runtime_error("MXFP4 experts need 32-aligned dimensions");
+    std::vector<const uint8_t*> g(E), u(E), dn(E);
+    std::vector<const float*> gs(E), us(E), ds(E);
+    std::vector<std::string> names;
+    for (int64_t e = 0; e < E; ++e) {
+      const std::string ep = sp + "experts." + std::to_string(e) + ".";
+      g[e] = src(ep + "gate_proj.weight", DType::F8_E4M3, {I, H}).data;
+      u[e] = src(ep + "up_proj.weight", DType::F8_E4M3, {I, H}).data;
+      dn[e] = src(ep + "down_proj.weight", DType::F8_E4M3, {H, I}).data;
+      gs[e] = reinterpret_cast<const float*>(src(ep + "gate_proj.weight_scale_inv", DType::F32, {I / B, H / B}).data);
+      us[e] = reinterpret_cast<const float*>(src(ep + "up_proj.weight_scale_inv", DType::F32, {I / B, H / B}).data);
+      ds[e] = reinterpret_cast<const float*>(src(ep + "down_proj.weight_scale_inv", DType::F32, {H / B, I / B}).data);
+      for (const char* p : {"gate_proj.weight", "up_proj.weight", "down_proj.weight", "gate_proj.weight_scale_inv",
+                            "up_proj.weight_scale_inv", "down_proj.weight_scale_inv"})
+        names.push_back(ep + p);
+    }
+    // One output row: n source columns from column c0 of row `row` (row length ld, scale row length
+    // ld / B), quantized into nib (n / 2 bytes) and sc (n / 32 bytes).
+    auto quant_row = [B](const uint8_t* w, const float* s, int64_t ld, int64_t row, int64_t c0, int64_t n, uint8_t* nib,
+                         uint8_t* sc) {
+      float v[32];
+      for (int64_t b = 0; b < n / 32; ++b) {
+        for (int i = 0; i < 32; ++i) {
+          const int64_t c = c0 + b * 32 + i;
+          v[i] = fp8::e4m3_to_float(w[row * ld + c]) * s[(row / B) * (ld / B) + c / B];
+        }
+        mxfp4::quantize_block(v, nib + b * 16, sc + b);
+      }
+    };
+    const int th = threads_;
+    // w1 and its scales come from the same quantization: each entry recomputes it (cheap next to the
+    // read) and keeps its own half.
+    auto w1 = [=](uint8_t* d, bool scales) {
+      const size_t per = static_cast<size_t>(2 * in) * (scales ? H / 32 : H / 2);
+      parallel_for(E, th, [&](int64_t x) {
+        std::vector<uint8_t> nib(H / 2), sc(H / 32);
+        for (int64_t r = 0; r < 2 * in; ++r) {
+          const bool up = r >= in;
+          quant_row(up ? u[x] : g[x], up ? us[x] : gs[x], H, i0 + (up ? r - in : r), 0, H, nib.data(), sc.data());
+          if (scales) std::memcpy(d + x * per + r * (H / 32), sc.data(), H / 32);
+          else std::memcpy(d + x * per + r * (H / 2), nib.data(), H / 2);
+        }
+      });
+    };
+    auto w2 = [=](uint8_t* d, bool scales) {
+      const size_t per = static_cast<size_t>(H) * (scales ? in / 32 : in / 2);
+      parallel_for(E, th, [&](int64_t x) {
+        std::vector<uint8_t> nib(in / 2), sc(in / 32);
+        for (int64_t r = 0; r < H; ++r) {
+          quant_row(dn[x], ds[x], I, r, i0, in, nib.data(), sc.data());
+          if (scales) std::memcpy(d + x * per + r * (in / 32), sc.data(), in / 32);
+          else std::memcpy(d + x * per + r * (in / 2), nib.data(), in / 2);
+        }
+      });
+    };
+    {
+      auto& e = add(dp + "experts.w1", DType::U8, Layout::RowMajor, Split::Column, {E, 2 * in, H / 2}, "experts");
+      e.sources = names;
+      e.fill = [w1](uint8_t* d) { w1(d, false); };
+    }
+    add(dp + "experts.w1_scale", DType::U8, Layout::RowMajor, Split::Column, {E, 2 * in, H / 32}, "experts").fill =
+        [w1](uint8_t* d) { w1(d, true); };
+    add(dp + "experts.w2", DType::U8, Layout::RowMajor, Split::Row, {E, H, in / 2}, "experts").fill =
+        [w2](uint8_t* d) { w2(d, false); };
+    add(dp + "experts.w2_scale", DType::U8, Layout::RowMajor, Split::Row, {E, H, in / 32}, "experts").fill =
+        [w2](uint8_t* d) { w2(d, true); };
   }
 
   void ple(const std::string& sp, const std::string& dp) {
