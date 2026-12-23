@@ -81,7 +81,8 @@ target_link_options(crocinfer_gemv_c PRIVATE -static-intel)
 
 # ---- host side: model files and tokenizer (no SYCL) ------------------------------------------------
 find_package(Threads REQUIRED)
-add_library(crocinfer_io STATIC src/io/json.cpp src/io/crc32c.cpp src/io/safetensors.cpp src/io/pack_reader.cpp)
+add_library(crocinfer_io STATIC src/io/json.cpp src/io/crc32c.cpp src/io/safetensors.cpp src/io/pack_reader.cpp
+            src/io/parallel_read.cpp)
 target_include_directories(crocinfer_io PUBLIC src)
 target_link_libraries(crocinfer_io PUBLIC Threads::Threads)
 

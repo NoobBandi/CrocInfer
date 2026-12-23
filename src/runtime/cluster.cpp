@@ -14,6 +14,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 
+#include "io/parallel_read.h"
+
 namespace crocinfer::rt {
 
 using sycl::event;
@@ -130,6 +132,14 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
 
   auto t_start = std::chrono::steady_clock::now();
   if (host) {
+    // Into the page cache with parallel reads first (see io/parallel_read.h): faulting a mapping in
+    // from disk goes a few pages at a time.
+    {
+      constexpr uint64_t kChunk = 256ull << 20;
+      auto scratch = std::make_unique_for_overwrite<uint8_t[]>(std::min<uint64_t>(kChunk, bytes_));
+      for (uint64_t off = 0; off < bytes_; off += kChunk)
+        io::parallel_read(pack_->fd(), scratch.get(), std::min(kChunk, bytes_ - off), h.data_offset + off);
+    }
     // Fault the whole mapping in now (page cache, or read from disk) so decode steps never wait on it.
     const uintptr_t pg = 4096, a0 = reinterpret_cast<uintptr_t>(src) & ~(pg - 1);
     const size_t len = reinterpret_cast<uintptr_t>(src) + bytes_ - a0;
@@ -187,9 +197,11 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
         throw std::runtime_error(device_alloc_error("Weights", rank, sg.end - sg.begin, false) + " while loading " + pack_path);
       segments_.push_back(p);
     }
-    // Double-buffered staging through pinned host memory: the CPU copies chunk i+1 out of the mapping
-    // while the card DMAs chunk i.
-    constexpr uint64_t kChunk = 64ull << 20;
+    // Double-buffered staging through pinned host memory: chunk i+1 is read from the file while the
+    // card DMAs chunk i. Read with parallel preads, not copied out of the mapping: out of the page
+    // cache a memcpy from the map faults a few pages at a time (189 s for Nano's two 28.6 GB packs,
+    // see io/parallel_read.h).
+    constexpr uint64_t kChunk = 256ull << 20;  // calls this large keep the drive busy (parallel_read.h)
     uint8_t* stage[2];
     for (auto& s : stage) s = static_cast<uint8_t*>(sycl::malloc_host(kChunk, cl_.ctx));
     event inflight[2];
@@ -201,7 +213,7 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
         const int b = i & 1;
         if (busy[b]) inflight[b].wait();
         const uint64_t n = std::min(kChunk, len - off);
-        std::memcpy(stage[b], src + segs[si].begin + off, n);
+        io::parallel_read(pack_->fd(), stage[b], n, h.data_offset + segs[si].begin + off);
         inflight[b] = q.memcpy(static_cast<uint8_t*>(segments_[si]) + off, stage[b], n);
         busy[b] = true;
       }

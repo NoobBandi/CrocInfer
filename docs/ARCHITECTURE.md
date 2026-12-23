@@ -41,7 +41,12 @@ src/tools/nano_pack_plan.h.
 **`rt::Weights`** loads one pack file. A device pack is uploaded into the card's device memory in
 allocations of at most 512 MB, tensors in file order and never split (GEMVs that replayed on
 L2-resident weights ran 2-4x slower out of one 19 GB allocation, presumably from address-translation
-reach). The host pack is not copied: it stays a read-only file mapping, faulted in at load and
+reach). Its bytes are read from the file with parallel preads (`io::parallel_read`: 32 threads, 8 MiB
+pieces, 256 MiB at a time) into pinned staging buffers that the card copies from while the next one is
+read. Copying out of the file mapping instead faulted pages in a few at a time: out of the page cache
+that read about 320 MB/s from the development box's NVMe drive, 189 s for Nano's two device packs,
+against 53 s now (the same drive gives 1.5-2.0 GB/s to O_DIRECT reads). The host pack is not copied: it
+is read into the page cache the same way, then stays a read-only file mapping, faulted in at load and
 `mlock`ed, and host code gathers the rows each step needs (so the container needs
 `--ulimit memlock=-1:-1`). It is deliberately not host USM: an allocation that size is bound into both
 cards' GPU address spaces, and when the kernel migrated or reclaimed any of its pages the driver
@@ -264,7 +269,9 @@ src/vision decodes and preprocesses images on the CPU (`data:` URLs; PNG, JPEG, 
   `set_image_layout()` writes the M-RoPE positions of the image slots.
 - **Nano.** The Pixtral-style encoder (src/model/nano_vision.cpp, 30 blocks of width 2048, 3.3 GB of
   BF16) is not packed: at 500K context the cards have no room for it. Its weights stay in pinned host
-  memory, transposed at startup from the checkpoint. Per image they are copied to card 0 matrix by
+  memory, transposed at startup from the checkpoint; the server reads them (parallel preads,
+  `NanoVisionWeights::read`) on a thread of its own while the language model loads, which leaves
+  about 1.5 s of its own on the load. Per image they are copied to card 0 matrix by
   matrix through four 25 MB slots on a second queue (the copy engine), overlapping the previous
   matrices' GEMMs. The activations (up to 325 MB for a 1540 x 1540 image) borrow card 0's MQA and MoE
   prefill workspaces, which are idle between requests (`Nano::rank0_scratch()`; the MQA one is zeroed

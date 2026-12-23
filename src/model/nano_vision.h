@@ -21,10 +21,28 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+namespace crocinfer::io {
+class SafetensorsModel;
+class TensorCopies;
+}  // namespace crocinfer::io
+
 namespace crocinfer::model {
+
+// The checkpoint's vision tensors read into memory. Reading them takes seconds when they are not in
+// the page cache and needs no card, so a caller can start it while the language model loads.
+struct NanoVisionWeights {
+  std::unique_ptr<io::SafetensorsModel> ckpt;
+  std::unique_ptr<io::TensorCopies> copies;
+  NanoVisionWeights();
+  NanoVisionWeights(NanoVisionWeights&&) noexcept;
+  NanoVisionWeights& operator=(NanoVisionWeights&&) noexcept;
+  ~NanoVisionWeights();
+  static NanoVisionWeights read(const std::string& model_dir);
+};
 
 class NanoVision {
  public:
@@ -34,8 +52,10 @@ class NanoVision {
     bool zero_after = false;
   };
   // q: an in-order queue of the card that runs encode(). model_dir: the checkpoint (params.json and
-  // the consolidated safetensors).
-  NanoVision(sycl::queue& q, const std::string& model_dir, std::vector<Region> borrowed = {}, int max_patches = 12100);
+  // the consolidated safetensors). weights: NanoVisionWeights::read(model_dir) done ahead, or empty
+  // to read them here.
+  NanoVision(sycl::queue& q, const std::string& model_dir, std::vector<Region> borrowed = {}, int max_patches = 12100,
+             NanoVisionWeights weights = {});
   ~NanoVision();
   NanoVision(const NanoVision&) = delete;
   NanoVision& operator=(const NanoVision&) = delete;

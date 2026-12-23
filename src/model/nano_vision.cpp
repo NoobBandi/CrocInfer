@@ -43,7 +43,30 @@ void put_t(uint16_t* dst, size_t ldd, size_t col0, const uint16_t* src, int64_t 
   for (auto& t : th) t.join();
 }
 
+bool is_vision_tensor(const std::string& name) {
+  for (const char* p : {"vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm."})
+    if (name.rfind(p, 0) == 0) return true;
+  return false;
+}
+
 }  // namespace
+
+NanoVisionWeights::NanoVisionWeights() = default;
+NanoVisionWeights::NanoVisionWeights(NanoVisionWeights&&) noexcept = default;
+NanoVisionWeights& NanoVisionWeights::operator=(NanoVisionWeights&&) noexcept = default;
+NanoVisionWeights::~NanoVisionWeights() = default;
+
+// Read in one go rather than faulted in through the mapping while transposing (see TensorCopies):
+// right after the language model's packs are read these pages are usually out of the page cache.
+NanoVisionWeights NanoVisionWeights::read(const std::string& model_dir) {
+  NanoVisionWeights w;
+  w.ckpt = std::make_unique<io::SafetensorsModel>(model_dir);
+  std::vector<const io::TensorView*> mine;
+  for (const io::TensorView* t : w.ckpt->tensors())
+    if (is_vision_tensor(t->name)) mine.push_back(t);
+  w.copies = std::make_unique<io::TensorCopies>(*w.ckpt, mine);
+  return w;
+}
 
 // The weight copies: copy j goes into slot j % 4 once use j - 4 has been released (its last reader
 // submitted); acquire(i) makes the compute queue wait for copy i.
@@ -79,7 +102,8 @@ class NanoVision::Stream {
   std::vector<char> rel_;
 };
 
-NanoVision::NanoVision(sycl::queue& q, const std::string& model_dir, std::vector<Region> borrowed, int max_patches)
+NanoVision::NanoVision(sycl::queue& q, const std::string& model_dir, std::vector<Region> borrowed, int max_patches,
+                       NanoVisionWeights weights)
     : q_(q), qc_(q.get_context(), q.get_device(), sycl::property::queue::in_order()), max_n_(max_patches) {
   if (!q.is_in_order()) throw std::runtime_error("NanoVision: needs an in-order queue");
   if (max_patches < 256) throw std::runtime_error("NanoVision: max_patches must be >= 256");
@@ -94,12 +118,14 @@ NanoVision::NanoVision(sycl::queue& q, const std::string& model_dir, std::vector
         p.at("dim").as_int() != kOut)
       throw std::runtime_error("NanoVision: params.json vision_encoder differs from the implemented one");
   }
-  io::SafetensorsModel ckpt(model_dir);
+  if (!weights.copies) weights = NanoVisionWeights::read(model_dir);
+  const io::SafetensorsModel& ckpt = *weights.ckpt;
+  const io::TensorCopies& copies = *weights.copies;
   auto T = [&](const std::string& name, int64_t rows, int64_t cols) {
     const io::TensorView& t = ckpt.get(name);
     if (t.dtype != io::DType::BF16 || t.numel() != rows * cols)
       throw std::runtime_error("NanoVision: unexpected " + name + " " + t.shape_str());
-    return reinterpret_cast<const uint16_t*>(t.data);
+    return reinterpret_cast<const uint16_t*>(copies.get(t));
   };
   const std::string ve = "vision_encoder.", lay = "vision_encoder.transformer.layers.";
 
@@ -121,7 +147,10 @@ NanoVision::NanoVision(sycl::queue& q, const std::string& model_dir, std::vector
   add(kOut, kOut);                                         // w_out
   host_ = sycl::malloc_host<uint8_t>(host_bytes_, q);
   if (!host_) throw std::runtime_error("NanoVision: pinned host allocation of " + std::to_string(host_bytes_ >> 20) + " MiB failed");
-  std::memset(host_, 0, host_bytes_);
+  // Every matrix is written whole below except the patch embedding, whose rows past the 588 inputs
+  // pad K to 592 and must be zero (garbage there could be NaN, and 0 * NaN is NaN). Clearing all
+  // 3.3 GB instead cost 0.6 s.
+  std::memset(host_ + uses_[0].off, 0, uses_[0].bytes);
   int u = 0;
   auto dst = [&](int i) { return reinterpret_cast<uint16_t*>(host_ + uses_[i].off); };
   put_t(dst(u++), kHidden, 0, T(ve + "patch_conv.weight", kHidden, vision::kNanoPatchIn), kHidden, vision::kNanoPatchIn);

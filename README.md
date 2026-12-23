@@ -30,7 +30,8 @@ git clone https://github.com/NoobBandi/CrocInfer && cd CrocInfer
 ```
 
 The first run builds the image and the engine (about 25 min), downloads the checkpoint (63 GB) and
-converts it into packs. Each step is cached, so later starts only load the model (40-90 s).
+converts it into packs. Each step is cached, so later starts only load the model (Nano: about 15 s,
+or 55 s when the files are not in the page cache).
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \

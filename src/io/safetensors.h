@@ -51,6 +51,9 @@ class SafetensorsFile {
   size_t size() const { return size_; }
   const std::vector<TensorView>& tensors() const { return tensors_; }
   const std::string& metadata_json() const { return metadata_; }
+  int fd() const { return fd_; }
+  // Where a tensor of this file starts in it.
+  size_t offset_of(const TensorView& t) const { return static_cast<size_t>(t.data - static_cast<const uint8_t*>(map_)); }
 
  private:
   std::string path_;
@@ -81,6 +84,21 @@ class SafetensorsModel {
   std::vector<std::unique_ptr<SafetensorsFile>> files_;
   std::vector<const TensorView*> order_;
   std::unordered_map<std::string, const TensorView*> by_name_;
+};
+
+// Copies of some tensors' bytes, read with io::parallel_read rather than faulted in through the
+// mapping (see parallel_read.h; Nano's 3.3 GB of vision weights out of the page cache: 9-13 s through
+// the map, 2.6 s this way). Neighbouring tensors are read as one range.
+class TensorCopies {
+ public:
+  TensorCopies(const SafetensorsModel& m, const std::vector<const TensorView*>& tensors, int threads = 32);
+  const uint8_t* get(const TensorView& t) const;  // throws for a tensor that was not asked for
+  size_t bytes() const { return bytes_; }
+
+ private:
+  std::unique_ptr<uint8_t[]> buf_;
+  size_t bytes_ = 0;
+  std::unordered_map<const TensorView*, size_t> at_;
 };
 
 // Reads a whole (small) file into a string; throws on failure.

@@ -16,6 +16,7 @@
 #include <stdexcept>
 
 #include "io/json.h"
+#include "io/parallel_read.h"
 
 namespace crocinfer::io {
 
@@ -176,6 +177,50 @@ size_t SafetensorsModel::total_bytes() const {
   size_t n = 0;
   for (const auto* t : order_) n += t->nbytes;
   return n;
+}
+
+TensorCopies::TensorCopies(const SafetensorsModel& m, const std::vector<const TensorView*>& tensors, int threads) {
+  // Ranges of one file each: tensors in file order, joined when the gap between them is small (the
+  // gap is read too, which costs less than another request).
+  constexpr size_t kJoin = 1 << 20;
+  std::vector<const TensorView*> ts(tensors);
+  std::sort(ts.begin(), ts.end(), [](const TensorView* a, const TensorView* b) {
+    return a->file != b->file ? a->file < b->file : a->data < b->data;
+  });
+  ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
+  struct Range {
+    int file;
+    size_t off, len, at;  // file offset, bytes, offset in buf_
+  };
+  std::vector<Range> ranges;
+  for (const TensorView* t : ts) {
+    const SafetensorsFile& f = *m.files().at(static_cast<size_t>(t->file));
+    const size_t off = f.offset_of(*t);
+    Range* r = ranges.empty() ? nullptr : &ranges.back();
+    if (r && r->file == t->file && off >= r->off + r->len && off - (r->off + r->len) <= kJoin) {
+      r->len = off + t->nbytes - r->off;
+    } else {
+      const size_t at = r ? r->at + r->len : 0;
+      ranges.push_back({t->file, off, t->nbytes, at});
+      r = &ranges.back();
+    }
+    at_[t] = r->at + (off - r->off);
+  }
+  bytes_ = ranges.empty() ? 0 : ranges.back().at + ranges.back().len;
+  buf_ = std::make_unique_for_overwrite<uint8_t[]>(std::max<size_t>(bytes_, 1));
+  for (const Range& r : ranges) {
+    try {
+      parallel_read(m.files()[static_cast<size_t>(r.file)]->fd(), buf_.get() + r.at, r.len, r.off, threads);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(m.files()[static_cast<size_t>(r.file)]->path() + ": " + e.what());
+    }
+  }
+}
+
+const uint8_t* TensorCopies::get(const TensorView& t) const {
+  auto it = at_.find(&t);
+  if (it == at_.end()) throw std::runtime_error("TensorCopies: " + t.name + " was not read");
+  return buf_.get() + it->second;
 }
 
 }  // namespace crocinfer::io

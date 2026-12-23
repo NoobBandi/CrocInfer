@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1013,6 +1014,11 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   model::NanoOptions opt;
   opt.capacity = capacity;
   opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
+  // The vision weights are read from the checkpoint while the language model loads: that needs no
+  // card, and out of the page cache it is seconds of reading on its own.
+  const bool images = arg(argc, argv, "--images", "1") != "0";
+  std::future<model::NanoVisionWeights> vision_read;
+  if (images) vision_read = std::async(std::launch::async, [&] { return model::NanoVisionWeights::read(model_dir); });
   rt::Cluster cl(2, false);
   model::Nano nano(cl, packs, opt);
   std::fprintf(stderr, "loaded in %.1f s (%s)\n", nano.load_seconds(), cl.free_summary().c_str());
@@ -1031,11 +1037,11 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   // idle between requests. Feature rows in host memory, up to --image-tokens per request.
   std::unique_ptr<model::NanoVision> vis;
   std::vector<uint16_t> features;
-  if (arg(argc, argv, "--images", "1") != "0") {
+  if (images) {
     const auto tv = std::chrono::steady_clock::now();
     std::vector<model::NanoVision::Region> lend;
     for (const auto& sc : nano.rank0_scratch()) lend.push_back({sc.p, sc.bytes, sc.zero_after});
-    vis = std::make_unique<model::NanoVision>(nano.rank0_queue(), model_dir, lend);
+    vis = std::make_unique<model::NanoVision>(nano.rank0_queue(), model_dir, lend, 12100, vision_read.get());
     s.image_tokens = int_arg(argc, argv, "--image-tokens", 16384);
     if (s.image_tokens < 64) throw std::runtime_error("--image-tokens must be >= 64");
     features.resize(static_cast<size_t>(s.image_tokens) * 3072);

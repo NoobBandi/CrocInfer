@@ -24,7 +24,8 @@ runs in the pinned build image.
 - **First run.** Building the image and the engine takes about 25 minutes. The download is 63 GB
   (Nano) or 40 GB (Qwen4); converting it into packs takes a few minutes and about 60 GB.
 - **Cache.** Each step is cached under `~/.cache/crocinfer` (`CROCINFER_HOME` moves it), so later
-  starts take only the load time: about 40 s for Nano, 90 s for Qwen4 with its 20 GB host pack.
+  starts take only the load time. Nano takes about 15 s when its files are in the page cache and
+  55 s straight from disk (PCIe 4.0 NVMe); Qwen4 longer, with its 20 GB host pack.
   The download resumes if it is interrupted, and every large file is checked against the SHA-256
   that the Hub publishes.
 - **Gated models.** `HF_TOKEN` is passed to the download.

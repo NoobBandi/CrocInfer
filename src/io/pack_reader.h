@@ -46,6 +46,7 @@ class PackFile {
   const pack::PackHeader& header() const { return header_; }
   const std::string& metadata_json() const { return meta_; }
   const std::vector<PackTensor>& tensors() const { return tensors_; }
+  int fd() const { return fd_; }
 
   bool has(std::string_view name) const;
   const PackTensor* find(std::string_view name) const;  // nullptr when absent

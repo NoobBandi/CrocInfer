@@ -3,6 +3,7 @@
 // FP8 e4m3 encoder (the packer's --dense-fp8).
 // Run: build/test_io (no GPU, no model needed).
 #include <cstdio>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "io/crc32c.h"
+#include "io/parallel_read.h"
 #include "io/fp8.h"
 #include "io/json.h"
 #include "io/safetensors.h"
@@ -102,7 +104,51 @@ static void test_safetensors() {
   std::memcpy(got, i.data, 16);
   CHECK(got[0] == 7 && got[1] == -9);
   CHECK(m.find("nope") == nullptr);
+  // Copies read through pread match the mapping, for each tensor alone and both together.
+  for (int threads : {1, 4}) {
+    io::TensorCopies both(m, {&i, &w, &w}, threads);
+    CHECK(both.bytes() == 32);  // one range: w, the 4-byte gap, i
+    CHECK(std::memcmp(both.get(w), w.data, 12) == 0);
+    CHECK(std::memcmp(both.get(i), i.data, 16) == 0);
+    io::TensorCopies one(m, {&i}, threads);
+    CHECK(one.bytes() == 16 && std::memcmp(one.get(i), i.data, 16) == 0);
+    bool threw = false;
+    try {
+      one.get(w);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
   fs::remove_all(dir);
+}
+
+// parallel_read: any piece size and thread count gives the same bytes; reading past the end throws.
+static void test_parallel_read() {
+  namespace fs = std::filesystem;
+  const fs::path path = fs::temp_directory_path() / ("crocinfer_test_pread_" + std::to_string(::getpid()));
+  std::vector<uint8_t> data(1 << 20);
+  std::mt19937 rng(7);
+  for (auto& b : data) b = static_cast<uint8_t>(rng());
+  { std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size()); }
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  CHECK(fd >= 0);
+  for (size_t piece : {size_t(4096), size_t(65536), size_t(1) << 22})
+    for (int threads : {1, 3, 16}) {
+      std::vector<uint8_t> got(data.size() - 1000);
+      io::parallel_read(fd, got.data(), got.size(), 777, threads, piece);
+      CHECK(std::memcmp(got.data(), data.data() + 777, got.size()) == 0);
+    }
+  std::vector<uint8_t> past(4096);
+  bool threw = false;
+  try {
+    io::parallel_read(fd, past.data(), past.size(), data.size() - 100);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  CHECK(threw);
+  ::close(fd);
+  fs::remove(path);
 }
 
 // e4m3 encoder vs a brute-force nearest search over all finite codes (ties to the even code, i.e.
@@ -149,6 +195,7 @@ int main() {
   test_fp8();
   test_crc();
   test_safetensors();
+  test_parallel_read();
   if (g_fail) {
     std::printf("test_io: %d failure(s)\n", g_fail);
     return 1;
