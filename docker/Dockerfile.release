@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# CrocInfer release image: the engine's binaries, built in the development image (docker/Dockerfile),
+# on a plain Ubuntu with only what they need at run time:
+#   - the oneAPI runtime libraries they link (SYCL, Unified Runtime and its Level Zero adapters, UMF,
+#     the compiler's math libraries), copied from the build stage
+#   - the GPU user-space runtime the development image pins (compute-runtime 26.35.39758.10, IGC
+#     2.41.5, Level Zero loader 1.32.0), from the same GitHub release .debs, checked against the same
+#     sha256 sums (keep them in step with docker/Dockerfile)
+#   - python3 for the checkpoint download (scripts/hf_download.py, standard library only)
+#
+# setvars.sh returns non-zero even when it works, hence ";" after it, as in scripts/run.sh.
+# Build it with docker/build-release.sh, which feeds `git archive HEAD` as the context, so only
+# committed files go in. Published as ghcr.io/noobbandi/crocinfer:VERSION; ./crocinfer pulls it when
+# there is no local build.
+#
+#   docker run --rm --device /dev/dri --ulimit memlock=-1:-1 --network host \
+#     -v CHECKPOINT:/model:ro -v PACKS:/packs:ro ghcr.io/noobbandi/crocinfer:VERSION \
+#     --packs /packs --model /model --capacity 513024
+
+ARG DEV_IMAGE=crocinfer-dev:2026.1-26.35
+# Ubuntu 26.04.1 LTS, as the development image's base. Digest (manifest list):
+ARG RUNTIME_BASE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+# ---- build ----------------------------------------------------------------------------------------
+FROM ${DEV_IMAGE} AS build
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /src
+COPY . .
+RUN source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; \
+    cmake -S . -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
+ && cmake --build /tmp/build -j "$(nproc)" \
+ && cmake --install /tmp/build --prefix /opt/crocinfer \
+ && install -D -m 0644 scripts/hf_download.py /opt/crocinfer/share/crocinfer/hf_download.py \
+ && install -D -m 0644 LICENSE /opt/crocinfer/share/doc/crocinfer/LICENSE \
+ && install -D -m 0644 NOTICE /opt/crocinfer/share/doc/crocinfer/NOTICE
+# The oneAPI libraries: everything under /opt/intel that the binaries and the Level Zero adapters
+# (which the Unified Runtime loader opens by name, so ldd does not see them) resolve to. All of them
+# are on the compiler's list of redistributables (credist.txt), which goes in next to them with the
+# license texts; UMF and hwloc are open source. sycl-ls is not on that list: crocinfer-serve
+# --list-devices takes its place.
+RUN source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; \
+    L=/opt/crocinfer/lib/oneapi && mkdir -p "$L" \
+ && C="$(dirname "$(command -v icpx)")/.." \
+ && cp -L "$C"/lib/libur_adapter_level_zero.so.0 "$C"/lib/libur_adapter_level_zero_v2.so.0 "$L"/ \
+ && for f in /opt/crocinfer/bin/* /opt/crocinfer/lib/*.so* "$L"/*.so*; do \
+      ldd "$f" 2>/dev/null | awk '$3 ~ /^\/opt\/intel\// { print $3 }'; \
+    done | sort -u | while read -r lib; do cp -Ln "$lib" "$L"/; done \
+ && for f in /opt/crocinfer/bin/* "$L"/*.so*; do \
+      LD_LIBRARY_PATH="$L" ldd "$f" | { ! grep "not found"; }; \
+    done \
+ && D=/opt/crocinfer/share/doc/oneapi && mkdir -p "$D/compiler" "$D/umf" \
+ && cp "$C"/share/doc/compiler/credist.txt "$C"/share/doc/compiler/licensing/c/* "$D/compiler/" \
+ && cp /opt/intel/oneapi/umf/latest/share/doc/umf/licensing/* "$D/umf/" \
+ && ls "$L"
+
+# ---- release --------------------------------------------------------------------------------------
+FROM ${RUNTIME_BASE}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="crocinfer" \
+      org.opencontainers.image.description="CrocInfer: LLM inference engine for two Intel Arc Pro B70 GPUs" \
+      org.opencontainers.image.source="https://github.com/NoobBandi/CrocInfer" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}"
+ARG NEO_VER=26.35.39758.10
+ARG IGC_VER=2.41.5
+ARG IGC_BUILD=22716
+ARG GMM_VER=22.10.0
+ARG L0_VER=1.32.0
+ENV DEBIAN_FRONTEND=noninteractive
+# The GPU user-space runtime: download, check, install and clean up in one layer (curl is removed
+# again; the image keeps no .debs).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+ && mkdir /tmp/debs && cd /tmp/debs \
+ && printf '%s\n' \
+      "0a6e64a663ae65a0fa02d6912ae3b6b37cf85b90c21cc423fd9fef70aaf4f628  intel-igc-core-2_${IGC_VER}+${IGC_BUILD}_amd64.deb" \
+      "c19a641b953d55aebbf1d51bec364a84bf629f985e02fbbe6dc70224c0e88470  libze-intel-gpu1_${NEO_VER}-0_amd64.deb" \
+      "6031a63d6e8a12ce61c14efc15f2c8e727061286e3820b8594e6d00615e04d54  libigdgmm12_${GMM_VER}_amd64.deb" \
+      "3c846af24f84a89150f6a4c6adcb4ea4ebef74dc119fe44f4e269bfaa72c7ba6  libze1_${L0_VER}+u24.04_amd64.deb" \
+      > SHA256SUMS \
+ && IGC=https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VER} \
+ && NEO=https://github.com/intel/compute-runtime/releases/download/${NEO_VER} \
+ && L0=https://github.com/oneapi-src/level-zero/releases/download/v${L0_VER} \
+ && for url in \
+      "${IGC}/intel-igc-core-2_${IGC_VER}%2B${IGC_BUILD}_amd64.deb" \
+      "${NEO}/libze-intel-gpu1_${NEO_VER}-0_amd64.deb" \
+      "${NEO}/libigdgmm12_${GMM_VER}_amd64.deb" \
+      "${L0}/libze1_${L0_VER}%2Bu24.04_amd64.deb" ; do \
+      f="${url##*/}"; f="${f//%2B/+}"; \
+      curl -fsSL --retry 3 -o "$f" "$url"; \
+    done \
+ && sha256sum -c SHA256SUMS \
+ && apt-get install -y --no-install-recommends ./*.deb \
+ && apt-get purge -y --auto-remove curl \
+ && cd / && rm -rf /tmp/debs /var/lib/apt/lists/* \
+ && ldconfig
+COPY --from=build /opt/crocinfer /opt/crocinfer
+ENV PATH=/opt/crocinfer/bin:${PATH} \
+    LD_LIBRARY_PATH=/opt/crocinfer/lib/oneapi \
+    SYCL_CACHE_PERSISTENT=0
+# Fails the build when a library is missing; the GPUs are not needed for it.
+RUN crocinfer-serve --version
+ENTRYPOINT ["crocinfer-serve"]

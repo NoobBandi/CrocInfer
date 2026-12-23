@@ -50,7 +50,12 @@ model="$(cd "$model" && pwd)"
 packs="$(cd "$packs" && pwd)"
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-[[ -x "$repo/build/crocinfer-run" ]] || { echo "build/crocinfer-run is missing: build it first (see --help)" >&2; exit 2; }
+run_bin=build/crocinfer-run
+if [[ "${CROCINFER_PREBUILT:-}" == 1 ]]; then
+  run_bin=/opt/crocinfer/bin/crocinfer-run  # inside the release image
+else
+  [[ -x "$repo/build/crocinfer-run" ]] || { echo "build/crocinfer-run is missing: build it first (see --help)" >&2; exit 2; }
+fi
 
 if [[ -f "$model/config.json" ]]; then
   arch=qwen4 name="Qwen4-35B-A3B"
@@ -71,7 +76,7 @@ if [[ -z "$capacity" ]]; then
   (( capacity < 16384 )) && capacity=16384
 fi
 
-cmd="build/crocinfer-run --packs /packs --model /model --capacity $capacity --bench-prompts bench/prompts/$arch"
+cmd="$run_bin --packs /packs --model /model --capacity $capacity --bench-prompts bench/prompts/$arch"
 cmd+=" --max-new $tokens --spec $(csv "$drafts")"
 if [[ $arch == nano ]]; then
   cmd+=" --system 'You are a helpful assistant.' --reasoning-effort low --greedy --ignore-eos"

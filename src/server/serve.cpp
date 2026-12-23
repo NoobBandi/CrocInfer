@@ -1344,12 +1344,23 @@ int main(int argc, char** argv) {
       std::printf("crocinfer-serve %s\n", CROCINFER_VERSION);
       return 0;
     }
+    // The Level Zero GPUs and their indices for ONEAPI_DEVICE_SELECTOR, in sycl-ls's line format
+    // (sycl-ls is not in the release image); run it with ONEAPI_DEVICE_SELECTOR=level_zero:*.
+    if (std::string(argv[i]) == "--list-devices") {
+      for (const auto& p : sycl::platform::get_platforms()) {
+        if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) continue;
+        int n = 0;
+        for (const auto& d : p.get_devices(sycl::info::device_type::gpu))
+          std::printf("[level_zero:gpu][level_zero:%d] %s\n", n++, d.get_info<sycl::info::device::name>().c_str());
+      }
+      return 0;
+    }
   }
   if (help || packs.empty() || model_dir.empty()) {
     std::fprintf(help ? stdout : stderr,
                  "usage: crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
                  "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
-                 "                 [--api-key KEY (or CROCINFER_API_KEY)] [--version]\n"
+                 "                 [--api-key KEY (or CROCINFER_API_KEY)] [--version] [--list-devices]\n"
                  "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
                  "                 NemoChonk Nano: [--drafts 2] [--images 1] [--image-tokens 16384]\n"
                  "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"

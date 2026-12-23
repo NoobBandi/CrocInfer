@@ -5,6 +5,8 @@
 CROCINFER_DEFAULT_IMAGE="crocinfer-dev:2026.1-26.35"
 IMAGE="${CROCINFER_IMAGE:-$CROCINFER_DEFAULT_IMAGE}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The release image of this version (docker/build-release.sh).
+CROCINFER_RELEASE_IMAGE="${CROCINFER_RELEASE_IMAGE:-ghcr.io/noobbandi/crocinfer:$(tr -d '[:space:]' < "$REPO/VERSION")}"
 
 die() {
   echo "$(basename "$0"): $*" >&2
@@ -48,10 +50,18 @@ gpu_docker_args() {
 }
 
 # Finds binary $2 in DIR $1, either a build directory (DIR/NAME) or an install prefix (DIR/bin/NAME).
-# Sets BIN_IN_CONTAINER to its path when DIR is mounted at /engine.
+# Sets BIN_IN_CONTAINER to its path and BIN_MOUNT to the docker arguments that mount DIR at /engine.
+# With CROCINFER_PREBUILT=1 the binaries come from the image itself (the release image,
+# ghcr.io/noobbandi/crocinfer:VERSION, which ./crocinfer pulls when there is no local build) and DIR
+# is not used.
 find_binary() {
   local dir="$1" name="$2"
+  if [[ "${CROCINFER_PREBUILT:-}" == 1 ]]; then
+    BIN_IN_CONTAINER="/opt/crocinfer/bin/$name" BIN_MOUNT=()
+    return
+  fi
   [[ -d "$dir" ]] || die "$dir: no such directory (build first, see --help)"
+  BIN_MOUNT=(-v "$(cd "$dir" && pwd)":/engine:ro)
   if [[ -x "$dir/bin/$name" ]]; then
     BIN_IN_CONTAINER="/engine/bin/$name"
   elif [[ -x "$dir/$name" ]]; then

@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # crocinfer: one command from a fresh clone to a running server.
 #
-#   ./crocinfer serve qwen4          build (first run), download, pack, serve on 127.0.0.1:8000
+#   ./crocinfer serve qwen4          get the engine (first run), download, pack, serve on 127.0.0.1:8000
 #   ./crocinfer doctor               check the machine
 #
-# Everything heavy runs in the pinned build image (docker/build-image.sh); this script only needs
-# bash, docker and curl on the host. See ./crocinfer --help.
+# The engine is the release image of this version (ghcr.io/noobbandi/crocinfer:VERSION), pulled on
+# the first run; with a local build in build/ (or CROCINFER_FROM_SOURCE=1, or ./crocinfer build) it
+# runs from the pinned build image instead (docker/build-image.sh). Either way this script only
+# needs bash, docker and curl on the host. See ./crocinfer --help.
 set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/scripts/common.sh"
 
@@ -24,7 +26,8 @@ Commands:
   pull MODEL      download and pack only
   list            the supported models and what is cached
   doctor          check GPUs, driver, Docker, memory and disk
-  build           build (or update) the image and the engine; the other commands do it when needed
+  build           build the engine from source (the build image and build/); after that the other
+                  commands use the local build instead of the prebuilt image
 
 MODEL is a short name, a Hugging Face id, or a local checkpoint directory:
   nano    mistralai/NemoChonk-Nano-95B-A7B-Preview   2 x B70, up to 500K context, ~63 GB download
@@ -43,7 +46,8 @@ Environment:
   CROCINFER_HOME    cache for checkpoints and packs (default ~/.cache/crocinfer; about 120 GB per model)
   HF_TOKEN          Hugging Face token, if a model is gated for your account
   CROCINFER_API_KEY when set, the server requires it on every /v1 request
-  CARDS             Level Zero indices of the two B70s (default: found with sycl-ls)
+  CARDS             Level Zero indices of the two B70s (default: found with crocinfer-serve --list-devices)
+  CROCINFER_FROM_SOURCE=1   build from source even when the prebuilt image is available
 EOF
 }
 
@@ -85,12 +89,13 @@ count_b70() {
   echo "$n"
 }
 
-# The Level Zero indices of the B70s, from sycl-ls in the image (other GPUs, such as an iGPU, shift them).
+# The Level Zero indices of the B70s (other GPUs, such as an iGPU, shift them): crocinfer-serve
+# --list-devices in the release image, sycl-ls in the build image.
 find_cards() {
   [[ -n "${CARDS:-}" ]] && return
-  local ids
-  ids="$(docker run --rm --device /dev/dri -e ONEAPI_DEVICE_SELECTOR='level_zero:*' --entrypoint bash "$IMAGE" -c \
-    'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; sycl-ls --ignore-device-selectors' 2>/dev/null |
+  local ids list='sycl-ls --ignore-device-selectors'
+  [[ "${CROCINFER_PREBUILT:-}" == 1 ]] && list='crocinfer-serve --list-devices'
+  ids="$(docker run --rm --device /dev/dri -e ONEAPI_DEVICE_SELECTOR='level_zero:*' --entrypoint bash "$IMAGE" -c "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; $list" 2>/dev/null |
     sed -n 's/^\[level_zero:gpu\]\[level_zero:\([0-9]*\)\].*B70.*/\1/p' | head -2 | paste -sd, -)"
   [[ "$ids" == *,* ]] || die "found ${ids:-no} B70 through Level Zero; the models need two (run: ./crocinfer doctor)"
   export CARDS="$ids"
@@ -113,18 +118,47 @@ doctor() {
   free_gb="$(df -Pk "$HOME_DIR" | awk 'NR == 2 { print int($4 / 1000000) }')"
   check "disk ${free_gb} GB free in $HOME_DIR (about 120 GB per model)" '[[ $free_gb -ge 130 ]]' \
     "free some space or set CROCINFER_HOME to a larger disk"
-  if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  if use_prebuilt && docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1; then
+    echo "  ok    engine image $RELEASE_IMAGE"
+    CROCINFER_PREBUILT=1 IMAGE="$RELEASE_IMAGE"
+  elif use_prebuilt; then
+    echo "  --    engine image $RELEASE_IMAGE not pulled yet (the first serve pulls it)"
+  elif docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "  ok    build image $IMAGE"
+    [[ -x "$BUILD/crocinfer-serve" ]] && echo "  ok    engine built ($BUILD)" || echo "  --    engine not built yet"
+  else
+    echo "  --    build image $IMAGE not built yet (./crocinfer build)"
+  fi
+  if docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ $n -ge 2 ]] && (find_cards) >/dev/null 2>&1; then echo "  ok    both B70s visible to Level Zero ($(find_cards; echo "$CARDS"))"
     else echo "  FAIL  the B70s are not visible to Level Zero inside the image"; ok=0; fi
-  else
-    echo "  --    build image $IMAGE not built yet (the first serve builds it, or: ./crocinfer build)"
   fi
-  [[ -x "$BUILD/crocinfer-serve" ]] && echo "  ok    engine built ($BUILD)" || echo "  --    engine not built yet"
   [[ $ok == 1 ]] && echo "ready" || { echo "fix the FAIL lines above"; return 1; }
 }
 
-# ---- build, download, pack ------------------------------------------------------------------------
+# ---- engine, download, pack -----------------------------------------------------------------------
+RELEASE_IMAGE="$CROCINFER_RELEASE_IMAGE"
+
+# The prebuilt engine is used unless there is a local build, the user asks for source, or
+# CROCINFER_IMAGE names a build image of their own.
+use_prebuilt() {
+  [[ ! -x "$BUILD/crocinfer-serve" && "${CROCINFER_FROM_SOURCE:-}" != 1 && -z "${CROCINFER_IMAGE:-}" ]]
+}
+
+ensure_engine() {
+  command -v docker >/dev/null 2>&1 || die "docker not found (run: ./crocinfer doctor)"
+  if use_prebuilt; then
+    if docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1 ||
+       { say "pulling the prebuilt engine $RELEASE_IMAGE (once, about 1.5 GB)"; docker pull "$RELEASE_IMAGE" >&2; }; then
+      export CROCINFER_PREBUILT=1 CROCINFER_IMAGE="$RELEASE_IMAGE"
+      IMAGE="$RELEASE_IMAGE"
+      return
+    fi
+    say "no prebuilt image for this version could be pulled; building from source instead"
+  fi
+  ensure_build
+}
+
 ensure_build() {
   command -v docker >/dev/null 2>&1 || die "docker not found (run: ./crocinfer doctor)"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -144,7 +178,7 @@ ensure_checkpoint() {
     say "downloading $MODEL_ID to $CKPT (resumes if interrupted)"
     docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e HF_TOKEN -e HUGGING_FACE_HUB_TOKEN -e HF_ENDPOINT \
       -v "$REPO/scripts":/scripts:ro -v "$CKPT":/dest --entrypoint python3 "$IMAGE" \
-      /scripts/hf_download.py "$MODEL_ID" /dest >&2
+      -I /scripts/hf_download.py "$MODEL_ID" /dest >&2
   fi
 }
 
@@ -168,7 +202,7 @@ ensure_packs() {
 
 prepare() {  # MODEL -> CKPT, PACKS ready, engine built
   resolve_model "$1"
-  ensure_build
+  ensure_engine
   ensure_checkpoint
   ensure_packs
 }
@@ -216,8 +250,10 @@ cmd_run() {
   find_cards
   local args=() a
   for a in "$@"; do args+=("$(printf '%q' "$a")"); done
+  local bin=build/crocinfer-run
+  [[ "${CROCINFER_PREBUILT:-}" == 1 ]] && bin=/opt/crocinfer/bin/crocinfer-run
   CROCINFER_DOCKER_ARGS="${CROCINFER_DOCKER_ARGS:-} -v $CKPT:/model:ro -v $PACKS:/packs:ro" \
-    exec "$REPO/scripts/run.sh" "build/crocinfer-run --packs /packs --model /model --capacity 16384 ${args[*]}"
+    exec "$REPO/scripts/run.sh" "$bin --packs /packs --model /model --capacity 16384 ${args[*]}"
 }
 
 cmd_bench() {

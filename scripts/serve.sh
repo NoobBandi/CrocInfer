@@ -33,6 +33,7 @@ Everything after "--" goes to crocinfer-serve unchanged (e.g. -- --spec 0 --serv
 Environment:
   CARDS            Level Zero indices of the two cards (default 0,1)
   CROCINFER_IMAGE        build image (default crocinfer-dev:2026.1-26.35, see docker/build-image.sh)
+  CROCINFER_PREBUILT=1   run the binaries inside CROCINFER_IMAGE (a release image) instead of --bin
   CROCINFER_DOCKER_ARGS  extra docker run arguments
   CROCINFER_API_KEY      when set, every /v1 request needs it (Authorization: Bearer or x-api-key)
 
@@ -68,7 +69,7 @@ done
 
 model="$(abspath "$model")"
 packs="$(abspath "$packs")"
-bin="$(abspath "$bin")"
+[[ "${CROCINFER_PREBUILT:-}" == 1 ]] || bin="$(abspath "$bin")"
 find_binary "$bin" crocinfer-serve
 require_image
 gpu_docker_args 0,1
@@ -85,7 +86,7 @@ serve_args+=("${extra[@]}")
 # shellcheck disable=SC2086  # CROCINFER_DOCKER_ARGS is split into words on purpose
 run=(docker run --init --name "$name" --network host --stop-timeout 30 "${GPU_ARGS[@]}"
      -u "$(id -u):$(id -g)" -e HOME=/tmp -e CROCINFER_API_KEY ${CROCINFER_DOCKER_ARGS:-}
-     -v "$bin":/engine:ro -v "$model":/model:ro -v "$packs":/packs:ro
+     "${BIN_MOUNT[@]}" -v "$model":/model:ro -v "$packs":/packs:ro
      --entrypoint bash "$IMAGE" -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec "$@"' crocinfer-serve
      "$BIN_IN_CONTAINER" "${serve_args[@]}")
 

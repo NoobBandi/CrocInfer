@@ -29,6 +29,7 @@ faster decode). "--" may separate them.
 
 Environment:
   CROCINFER_IMAGE        build image (default crocinfer-dev:2026.1-26.35, see docker/build-image.sh)
+  CROCINFER_PREBUILT=1   run the binaries inside CROCINFER_IMAGE (a release image) instead of --bin
   CROCINFER_DOCKER_ARGS  extra docker run arguments
 EOF
 }
@@ -50,7 +51,7 @@ done
 model="$(abspath "$model")"
 mkdir -p "$out"
 out="$(abspath "$out")"
-bin="$(abspath "$bin")"
+[[ "${CROCINFER_PREBUILT:-}" == 1 ]] || bin="$(abspath "$bin")"
 find_binary "$bin" crocinfer-pack
 require_image
 
@@ -61,6 +62,6 @@ fi
 
 # shellcheck disable=SC2086  # CROCINFER_DOCKER_ARGS is split into words on purpose
 exec docker run --rm --init -u "$(id -u):$(id -g)" -e HOME=/tmp ${CROCINFER_DOCKER_ARGS:-} \
-  -v "$bin":/engine:ro -v "$model":/model:ro -v "$out":/packs \
+  "${BIN_MOUNT[@]}" -v "$model":/model:ro -v "$out":/packs \
   --entrypoint bash "$IMAGE" -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec "$@"' crocinfer-pack \
   "$BIN_IN_CONTAINER" --model /model --out /packs "${extra[@]}"
