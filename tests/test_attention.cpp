@@ -207,8 +207,30 @@ bool run(sycl::queue& q, const Case& c, const std::vector<uint16_t>& rope, uint1
   ref::Err eob;
   for (size_t i = 0; i < gob.size(); ++i) eob.add(ref::bf(gob[i]), want[i]);
   eob.print("gated out, bf16 probs");
+  // strided output (ldo): the second KV head's columns of a two-head row (one card holds both heads);
+  // the same values, and nothing else of the row written
+  bool strided_ok = true;
+  {
+    const int ldo = 2 * HQ * D;
+    const size_t n = static_cast<size_t>(M) * ldo;
+    uint16_t* d_wide = sycl::malloc_device<uint16_t>(n, q);
+    q.memset(d_wide, 0xff, n * 2).wait();
+    crocinfer::AttnDesc as = ad;
+    as.out = d_wide + HQ * D;
+    as.ldo = ldo;
+    crocinfer::attention(q, as).wait();
+    const auto gw = ref::from_dev(q, d_wide, n);
+    for (int m = 0; m < M; ++m)
+      for (int i = 0; i < ldo; ++i) {
+        const uint16_t v = gw[static_cast<size_t>(m) * ldo + i];
+        const uint16_t want_v = i < HQ * D ? uint16_t(0xffff) : gob[static_cast<size_t>(m) * HQ * D + i - HQ * D];
+        strided_ok &= v == want_v;
+      }
+    sycl::free(d_wide, q);
+    std::printf("  strided out (ldo %d): %s\n", ldo, strided_ok ? "same" : "DIFFERENT");
+  }
   const bool ok = eq.max_rel < 1.6e-2 && ek.max_rel < 1.6e-2 && ev.max_abs == 0 && eo.max_abs < 2e-2 &&
-                  eo.rel_rms() < 4e-3 && eob.max_abs < 3e-2 && eob.rel_rms() < 8e-3;
+                  eo.rel_rms() < 4e-3 && eob.max_abs < 3e-2 && eob.rel_rms() < 8e-3 && strided_ok;
   if (c.timed) {
     auto t = ref::time_it(q, iters, [&](std::vector<sycl::event>& e) {
       e.push_back(crocinfer::attn_prep(q, pd));

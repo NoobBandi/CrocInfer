@@ -1623,7 +1623,8 @@ int main(int argc, char** argv) {
                  "  --capacity  context length in tokens: a multiple of 64, at most %d (Qwen4) or %d (Nano)\n"
                  "  --parallel  Nano: requests decoded at once (1..8), each with --capacity tokens of its own\n"
                  "              (memory for the caches grows with it); later ones wait\n"
-                 "Needs two Arc Pro B70 cards (ONEAPI_DEVICE_SELECTOR=level_zero:0,1).\n",
+                 "Needs two Arc Pro B70 cards (ONEAPI_DEVICE_SELECTOR=level_zero:0,1); Qwen4 also runs on one\n"
+                 "card from packs made with crocinfer-pack --world 1 --experts-mxfp4.\n",
                  kQsaMaxCapacity, kNanoMaxCapacity);
     return help ? 0 : 2;
   }
@@ -1639,13 +1640,13 @@ int main(int argc, char** argv) {
       throw std::runtime_error("--capacity " + std::to_string(capacity) + ": must be a multiple of 64 in 64.." +
                                std::to_string(max_capacity) + " for " +
                                (arch == Arch::Nano ? "NemoChonk Nano" : "Qwen4-35B-A3B"));
-    io::require_pack_set(packs, arch == Arch::Nano ? "nano-95b-a7b" : "qwen4-35b-a3b");
+    const int cards = io::require_pack_set(packs, arch == Arch::Nano ? "nano-95b-a7b" : "qwen4-35b-a3b");
     if (arch == Arch::Nano) return run_nano(argc, argv, packs, model_dir, host, port, capacity);
     const auto tk = tok::Tokenizer::from_dir(model_dir);
     model::Qwen4Options opt;
     opt.capacity = capacity;
     opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
-    rt::Cluster cl(2, false);
+    rt::Cluster cl(cards, false);  // Qwen4: one card or two, as the packs were made
     model::Qwen4 qwen(cl, packs, opt);
     std::fprintf(stderr, "loaded in %.1f s (%s)\n", qwen.load_seconds(), cl.free_summary().c_str());
     Qwen4Engine eng(qwen);

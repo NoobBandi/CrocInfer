@@ -558,6 +558,7 @@ def main():
     ap.add_argument("--layers", default="0,1,3,39")
     ap.add_argument("--dense-fp8", action="store_true", help="synthetic: pack with --dense-fp8")
     ap.add_argument("--experts-mxfp4", action="store_true", help="synthetic: pack with --experts-mxfp4")
+    ap.add_argument("--world", type=int, default=2, help="synthetic: cards to pack for (crocinfer-pack --world)")
     ap.add_argument("--inner", choices=["make", "check-synthetic", "check-real"], help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.inner == "make":
@@ -573,6 +574,7 @@ def main():
         docker_py(["--inner", "make"], [])
         fp8 = " --dense-fp8 --dense-fp8-min-numel 40000" if a.dense_fp8 else ""
         fp8 += " --experts-mxfp4" if a.experts_mxfp4 else ""
+        fp8 += f" --world {a.world}"
         subprocess.run([str(REPO / "scripts/run.sh"),
                         f"build/crocinfer-pack --model {WORK_REL}/model --out {WORK_REL}/out --prefix synth --threads 4{fp8} && "
                         f"build/crocinfer-pack --verify {WORK_REL}/out/*.b70pack"], check=True)

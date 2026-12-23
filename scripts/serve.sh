@@ -8,8 +8,9 @@ usage() {
   cat <<'EOF'
 Usage: scripts/serve.sh --model CKPT_DIR --packs PACK_DIR [options] [-- crocinfer-serve args...]
 
-Starts crocinfer-serve inside the build image on two Arc Pro B70 cards. The model type comes from the
-checkpoint directory (config.json: Qwen4-35B-A3B; params.json + tekken.json: NemoChonk Nano).
+Starts crocinfer-serve inside the build image on two Arc Pro B70 cards (one for Qwen4 packs made with
+--world 1). The model type comes from the checkpoint directory (config.json: Qwen4-35B-A3B;
+params.json + tekken.json: NemoChonk Nano).
 
 Required:
   --model DIR      the checkpoint directory (tokenizer and config files), mounted read-only
@@ -31,7 +32,7 @@ Options:
 Everything after "--" goes to crocinfer-serve unchanged (e.g. -- --spec 0 --served-model-name foo).
 
 Environment:
-  CARDS            Level Zero indices of the two cards (default 0,1)
+  CARDS            Level Zero indices of the cards (default 0,1; one-card packs use the first)
   CROCINFER_IMAGE        build image (default crocinfer-dev:2026.1-26.35, see docker/build-image.sh)
   CROCINFER_PREBUILT=1   run the binaries inside CROCINFER_IMAGE (a release image) instead of --bin
   CROCINFER_DOCKER_ARGS  extra docker run arguments

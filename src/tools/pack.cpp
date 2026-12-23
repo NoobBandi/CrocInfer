@@ -61,8 +61,8 @@ struct Args {
 [[noreturn]] void usage() {
   std::fprintf(stderr,
                "usage: crocinfer-pack --model DIR (--inventory | --plan | --out DIR [--ranks 0,1,host] [--prefix NAME])\n"
-               "                [--world 2] [--threads N] [--dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]]\n"
-               "                [--experts-mxfp4]\n"
+               "                [--world 2|1] [--threads N] [--dense-fp8 [--dense-fp8-min-numel N] [--dense-fp8-skip REGEX]]\n"
+               "                [--experts-mxfp4]   (--world 1: Qwen4 on one card, needs --experts-mxfp4 to fit)\n"
                "       crocinfer-pack --verify FILE...\n");
   std::exit(2);
 }

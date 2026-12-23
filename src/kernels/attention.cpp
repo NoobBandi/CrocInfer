@@ -42,6 +42,7 @@ struct AttnParams {
   const uint16_t* gate;
   int ldg;
   uint16_t* out;
+  int ldo;
   int bf16_probs;
 };
 
@@ -266,7 +267,7 @@ struct AttnKernel {
     const float il = 1.0f / lrun;
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j] = dev::rbf(acc[j] * il) * dev::rbf(dev::sigmoidf(g[j]));
-    dev::st16(p.out + (static_cast<size_t>(m) * kQPerKv + h) * kHeadDim + dg * 8, dev::pack8(acc));
+    dev::st16(p.out + static_cast<size_t>(m) * p.ldo + h * kHeadDim + dg * 8, dev::pack8(acc));
   }
 };
 
@@ -374,6 +375,7 @@ sycl::event attention(sycl::queue& q, const AttnDesc& d, std::vector<sycl::event
   p.gate = d.gate;
   p.ldg = d.ldg;
   p.out = d.out;
+  p.ldo = d.ldo > 0 ? d.ldo : kQPerKv * kHeadDim;
   p.bf16_probs = d.bf16_probs ? 1 : 0;
   const int M = d.M, parts = p.parts;
   sycl::event e = q.submit([&](sycl::handler& cg) {

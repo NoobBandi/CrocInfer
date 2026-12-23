@@ -97,6 +97,22 @@ their names. The 256 experts of a layer are fused into four tensors:
 Value head j of the gated deltanet reads key head j / 2 (`repeat_interleave`), and q head h of the
 attention reads kv head h / 8 (`repeat_kv`), so contiguous halves keep every dependency on one rank.
 
+### One card (`--world 1`)
+
+With `--world 1` (Qwen4, with `--experts-mxfp4`) the same rules give rank 0 everything: q_proj KN
+[2048, 8192] (both KV heads' 8 query heads), k / v [2048, 512], in_proj_qkv [2048, 8192] = q (16 key
+heads) | k | v (32 value heads), the shared expert's 512 intermediate columns, the experts' full 512
+(w1 [256, 1024, 1024]) and lm_head [2048, 248320]. Header `world` is 1 and there is no rank1 file;
+the host file is the same as for two cards. Rank 0 is 21.0 GB with `--dense-fp8`. The runtime runs
+the attention once per KV head (the outputs side by side, `AttnDesc::ldo`), the GDN with 16 / 32
+heads, `lm_candidates` on each vocabulary half, and has nothing to all-reduce: the output projections
+write the bf16 sums directly.
+
+On one B70 (MXFP4 experts): NLL 1.917 / 1.266 / 0.880, teacher-forced steps that differ from the
+BF16 oracle 15 / 10 / 5 of 127 (two cards, same packs' content: 15 / 12 / 4), plain decode 113 tok/s,
+MTP 2 drafts 123 / 118 / 170 tok/s, prefill 4,916 tok/s at 4K and 2,820 at 128K. 262144 tokens of
+context leave 3.5 GB free with the vision tower loaded.
+
 ## Layouts
 
 `Layout` tags (src/io/pack_format.h); kernels assert them through `PackFile::get(name, layout, dtype)`:
@@ -265,7 +281,7 @@ lets a reader detect a truncated file. The writer writes `<name>.partial`, fsync
 | 8 | u32 | version | 1 |
 | 12 | u32 | header_bytes | 4096 |
 | 16 | i32 | rank | 0 .. world-1, or -1 for the host file |
-| 20 | u32 | world | 2 |
+| 20 | u32 | world | 2 (1: one-card packs, `--world 1`) |
 | 24 | u32 | alignment | 4096 |
 | 28 | u32 | entry_bytes | 256 |
 | 32 | u64 | n_tensors | |

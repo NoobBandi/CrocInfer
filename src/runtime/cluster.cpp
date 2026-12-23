@@ -123,6 +123,9 @@ Weights::Weights(Cluster& cluster, const std::string& pack_path, int rank) : cl_
   if (!host && pack_->rank() != rank)
     throw std::runtime_error("Weights: " + pack_path + " is rank " + std::to_string(pack_->rank()) +
                              ", requested " + std::to_string(rank));
+  if (!host && pack_->world() != cl_.world())
+    throw std::runtime_error("Weights: " + pack_path + " was packed for " + std::to_string(pack_->world()) +
+                             " card(s), the engine runs on " + std::to_string(cl_.world()));
   const auto& h = pack_->header();
   bytes_ = h.data_bytes;
   if (pack_->tensors().empty()) return;

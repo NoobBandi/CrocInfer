@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Full (gated) attention of Qwen4-Exp for one rank at TP=2: 8 query heads sharing 1 KV head, head 256,
-// single sequence. HF math (Qwen3_5Attention + Qwen4ExpTextAttention):
+// Full (gated) attention of Qwen4-Exp for one KV head: 8 query heads sharing it, head 256, single
+// sequence (one call per KV head: one per rank at TP = 2, two on one card; ldo places each head
+// group's output in the o_proj input row). HF math (Qwen3_5Attention + Qwen4ExpTextAttention):
 //   q_proj output per head is [q (256) | gate (256)]; q = q_norm(q), k = k_norm(k_proj) (zero-centred
 //   RMSNorm over the head), partial RoPE on the first 64 dims (rotate_half / NeoX pairing i <-> i+32),
 //   out = softmax(q k^T / 16) v over the visible (or QSA-selected) keys, then out * sigmoid(gate) -> o_proj.
@@ -73,7 +74,8 @@ struct AttnDesc {
   const uint16_t* k_cache = nullptr;
   const uint16_t* v_cache = nullptr;
   const AttnSelection* sel = nullptr; // nullptr: dense causal attention over [0, pos[m]]
-  uint16_t* out = nullptr;            // [M, 8 * 256] bf16, gated: input of o_proj
+  uint16_t* out = nullptr;            // [M, ldo] bf16, gated: input of o_proj (8 * 256 per row)
+  int ldo = 0;                        // out row stride in elements; 0: 8 * 256 (dense rows)
   int parts = 32;                     // key-range splits per query (split-K); >= 1
   float* scratch = nullptr;           // attn_scratch_floats(M, parts)
   uint32_t* counters = nullptr;       // attn_counter_words(M), zeroed once (self-resetting)
@@ -102,7 +104,8 @@ struct AttnPrefillDesc {
   const uint16_t* v_cache = nullptr;
   const uint32_t* bitmap = nullptr;   // qsa_prefill's bitmaps; needed once pos0 + M > 2051
   int bitmap_ld = 0;                  // words per row: qsa_bitmap_ld(capacity)
-  uint16_t* out = nullptr;            // [M, 8 * 256]
+  uint16_t* out = nullptr;            // [M, ldo], 8 * 256 per row
+  int ldo = 0;                        // as AttnDesc
 };
 const char* attention_prefill_check(const AttnPrefillDesc& d);
 sycl::event attention_prefill(sycl::queue& q, const AttnPrefillDesc& d);

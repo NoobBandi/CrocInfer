@@ -370,8 +370,9 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
   caches for `--capacity` positions allocated at load (no paging: the slots split the cards' room);
   Qwen4 one. Further requests queue. One prefix snapshot per slot. A step runs at most 8 rows
   (Qwen4 at most 7 drafts, Nano 3), and batched requests decode without drafts.
-- **Two B70s only.** The world size is 2 throughout (`rt::kWorld`, the split rules, the exchanges);
-  the runners refuse any other count.
+- **Two B70s, or one for Qwen4.** Nano runs with world size 2 only (`rt::kWorld`, its split rules,
+  the exchanges). Qwen4 also runs on one card from `--world 1` packs (MXFP4 experts to fit): its
+  per-card dimensions follow the world, and one card has no all-reduce. The packs decide the count.
 - **AOT for bmg-g31 only.** Kernels are compiled ahead of time for `bmg-g31` (CMakeLists.txt); other
   Xe2 parts are untested and other GPUs are not supported.
 - **Hand-written per-model forward passes.** Only Qwen4-35B-A3B-FP8 and NemoChonk-Nano-95B-A7B are

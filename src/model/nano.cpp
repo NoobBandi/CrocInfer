@@ -501,7 +501,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   s_ = &seqs_[0];
   if (opt_.prefill_chunk < 16 || opt_.prefill_chunk > 4096 || opt_.prefill_chunk % 8)
     throw std::runtime_error("Nano: prefill_chunk must be 16..4096, a multiple of 8");
-  io::require_pack_set(pack_dir, "nano-95b-a7b");
+  if (io::require_pack_set(pack_dir, "nano-95b-a7b") != 2) throw std::runtime_error("Nano: the packs must be for two cards");
   host_ = std::make_unique<rt::Weights>(cl_, prefix + "host.b70pack", -1);
   ar_ = std::make_unique<rt::AllReduce>(cl_, D::kMaxM * kPartW, kMtpSite + 4);
   par_ = std::make_unique<rt::AllReduce>(cl_, opt_.prefill_chunk * kPartW, kPfSites);

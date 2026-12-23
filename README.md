@@ -14,6 +14,8 @@ kernels, and an OpenAI-compatible server. No vLLM, llama.cpp or PyTorch at run t
 - **500K context on two cards.** NemoChonk-Nano-95B-A7B fits entirely in 64 GB of VRAM. Prefill holds
   **3.4K tok/s at 246K tokens**, and 3 of 3 needles are found at 471K.
 - **One command.** `./crocinfer serve nano` builds the engine, downloads the model, packs it and serves it.
+- **One card works too.** `./crocinfer serve qwen4-1card` runs Qwen4 on a single B70 at 113 tok/s
+  (170 on code with MTP), up to 256K context, with 4-bit experts.
 - **Checked, not guessed.** Both models are compared layer by layer against the reference
   implementations. For Nano, greedy output with speculation is bit-identical to plain decoding.
 - **Drop-in API.** OpenAI chat completions, Anthropic Messages and OpenAI Responses, so Claude Code
@@ -22,12 +24,12 @@ kernels, and an OpenAI-compatible server. No vLLM, llama.cpp or PyTorch at run t
 
 ## Quick start
 
-Needs Linux with the `xe` driver, Docker and two Arc Pro B70 cards, and free disk for the model:
-about 65 GB for Nano, 100 GB for Qwen4 (checkpoint and packs).
+Needs Linux with the `xe` driver, Docker and two Arc Pro B70 cards (one for `qwen4-1card`), and free
+disk for the model: about 65 GB for Nano, 100 GB for Qwen4 (checkpoint and packs).
 
 ```sh
 git clone https://github.com/NoobBandi/CrocInfer && cd CrocInfer
-./crocinfer serve nano            # or: ./crocinfer serve qwen4
+./crocinfer serve nano            # or: qwen4, or qwen4-1card on one B70
 ```
 
 The first run pulls the prebuilt engine (`ghcr.io/noobbandi/crocinfer`, about 160 MB) and downloads
@@ -48,7 +50,7 @@ Options, manual steps and the server reference are in [docs/USAGE.md](docs/USAGE
 
 ## Performance
 
-Single stream on two Arc Pro B70 cards, in tok/s. "Ours" rows were measured on one machine with greedy
+Single stream on two Arc Pro B70 cards (one where marked), in tok/s. "Ours" rows were measured on one machine with greedy
 decoding; "published" rows are the authors' own numbers.
 Decode is given for English / Chinese / code chat prompts.
 
@@ -57,6 +59,7 @@ Decode is given for English / Chinese / code chat prompts.
 | engine | weights | decode, plain | decode, speculative | prefill at 4K | source |
 |---|---|---|---|---|---|
 | **CrocInfer** | FP8 | **137** | **172 / 157 / 246** (MTP) | 5,696 | ours |
+| **CrocInfer, one card** | MXFP4 experts, FP8 dense | **113** | **123 / 118 / 170** (MTP 2) | 4,916 | ours |
 | vLLM (XPU) | FP8 | 89 | 123 / 114 / 172 (MTP 2) | 1,089 | ours |
 | [xe-serve](https://github.com/SergiioB/xe-serve) | EXL3 4.17 bpw | 149 | 241 (MTP 2) | 13,909 | published, T=1.0 |
 
@@ -88,6 +91,7 @@ faster and prefills 4.05-5.38x faster.
 |---|---|---|---|---|
 | [NemoChonk-Nano-95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano) | `nano` | 63 GB | 500K | text, images |
 | [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | `qwen4` | 40 GB | 256K | text, images |
+| the same, on one card (MXFP4 experts) | `qwen4-1card` | 40 GB | 256K | text, images |
 
 Each model has its own hand-written forward pass. Supporting a new architecture means porting it;
 there is no generic loader.
@@ -108,7 +112,9 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PACK.md](docs/PACK.
 
 ## Limits
 
-- It needs exactly two Arc Pro B70 cards. Kernels are compiled ahead of time for `bmg-g31` only.
+- It needs two Arc Pro B70 cards; Qwen4 also runs on one, with its experts requantized to MXFP4
+  (next tokens agree with the BF16 reference a little less often than FP8's). Kernels are compiled
+  ahead of time for `bmg-g31` only.
 - Nano serves up to 8 requests at once (`--parallel`), which split the context room (500K in all,
   no paging); Qwen4 one at a time. Further requests queue.
 - Only the two models above are supported.

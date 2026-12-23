@@ -37,10 +37,13 @@ docker/Dockerfile.release), or, once there is a local build in `build/`, the pin
   that the Hub publishes.
 - **Gated models.** `HF_TOKEN` is passed to the download.
 - **Context.** `serve` defaults to the largest context the two cards hold: 513024 tokens for Nano
-  (500K plus room for drafts) and 262144 for Qwen4. `--context 128k` asks for less.
+  (500K plus room for drafts) and 262144 for Qwen4 (on one card too). `--context 128k` asks for less.
 - **Options.** `--port`, `--host`, `--packs DIR` (existing packs) and `--detach`. Arguments after
   `--` go to `crocinfer-serve` unchanged.
 - **Cards.** The two B70s are found with `sycl-ls` in the image. `CARDS=0,1` sets them explicitly.
+- **One card.** `./crocinfer serve qwen4-1card` packs Qwen4 for a single B70 (`--world 1
+  --experts-mxfp4`, below) and serves it there; `CARDS=0` picks the card. The two-card host pack is
+  shared when it exists. Nano needs both cards.
 
 The scripts below are what `./crocinfer` runs. Use them for custom paths and options.
 
@@ -69,18 +72,23 @@ conversion. It finds the model type from the directory. It needs no GPU.
 ```sh
 scripts/pack.sh --model "$CKPT" --out "$PACKS"                 # NemoChonk Nano
 scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8     # Qwen4
+scripts/pack.sh --model "$CKPT" --out "$PACKS" --dense-fp8 --world 1 --experts-mxfp4   # Qwen4, one card
 ```
 
 | model | files | size (rank 0 / rank 1 / host) |
 |---|---|---|
 | Nano | `nano-95b-a7b.{rank0,rank1,host}.b70pack` | 28.6 / 28.6 / 1.6 GB |
 | Qwen4 | `qwen4-35b-a3b.{rank0,rank1,host}.b70pack` | 19 / 19 / 20.5 GB |
+| Qwen4, one card | `qwen4-35b-a3b.{rank0,host}.b70pack` | 21.0 / - / 20.5 GB |
 
 - For Qwen4, `--dense-fp8` stores the BF16 dense projections as FP8 with per-column scales.
   Without it they stay BF16 and decode is slower.
 - For Qwen4, `--experts-mxfp4` also requantizes the routed experts from FP8 to MXFP4: 11.3 GB per
   card instead of 19 GB, plain decode 153 instead of 137 tok/s. The perplexity is unchanged, but the
   next token agrees with the BF16 reference a little less often ([PACK.md](PACK.md#mxfp4-experts-option---experts-mxfp4)).
+- `--world 1` packs for one card: every head, expert column and vocabulary row in `rank0`. Qwen4
+  only, and only with `--experts-mxfp4` (FP8 experts alone are 34 GB). The engine takes the card count
+  from the packs.
 - `crocinfer-pack --verify FILE...` re-checks the header, the directory and every tensor's CRC.
 - [docs/PACK.md](PACK.md) describes the format and the split rules.
 
@@ -171,7 +179,7 @@ server speaks plain HTTP, so anything beyond the local network still belongs beh
   extends the previous one, such as the next turn of a conversation, runs only its new tokens. For
   Nano the turns must keep the same `reasoning_effort`. `--reuse 0` turns this off.
 - **Images:** images arrive as `data:` URLs (PNG, JPEG, GIF, BMP) in `image_url` parts.
-  - Qwen4 runs its vision tower on both cards. `--image-max-pixels` caps the image size.
+  - Qwen4 runs its vision tower on each of its cards. `--image-max-pixels` caps the image size.
   - Nano runs its vision encoder on card 0 with the weights streamed from host memory (3.3 GB of
     RAM), so the full context stays available. Images larger than 1540 px on a side are scaled down,
     as mistral_common does. `--image-tokens` caps the image tokens per request (default 16384).

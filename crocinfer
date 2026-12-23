@@ -30,8 +30,10 @@ Commands:
                   commands use the local build instead of the prebuilt image
 
 MODEL is a short name, a Hugging Face id, or a local checkpoint directory:
-  nano    mistralai/NemoChonk-Nano-95B-A7B-Preview   2 x B70, up to 500K context, ~63 GB download
-  qwen4   Qwen/Qwen4-35B-A3B-FP8                     2 x B70, up to 256K context, ~40 GB download
+  nano         mistralai/NemoChonk-Nano-95B-A7B-Preview   2 x B70, up to 500K context, ~63 GB download
+  qwen4        Qwen/Qwen4-35B-A3B-FP8                     2 x B70, up to 256K context, ~40 GB download
+  qwen4-1card  the same checkpoint on ONE B70: MXFP4 experts (4-bit; a little further from the
+               reference than qwen4's FP8), up to 256K context
 
 serve options:
   --port N          default 8000
@@ -48,7 +50,7 @@ Environment:
   CROCINFER_HOME    cache for checkpoints and packs (default ~/.cache/crocinfer; about 120 GB per model)
   HF_TOKEN          Hugging Face token, if a model is gated for your account
   CROCINFER_API_KEY when set, the server requires it on every /v1 request
-  CARDS             Level Zero indices of the two B70s (default: found with crocinfer-serve --list-devices)
+  CARDS             Level Zero indices of the B70s to use (default: found with crocinfer-serve --list-devices)
   CROCINFER_FROM_SOURCE=1   build from source even when the prebuilt image is available
   CROCINFER_NO_BUNDLE=1     download the original checkpoint and pack it, even when a packed model exists
 EOF
@@ -57,14 +59,18 @@ EOF
 say() { echo ">> $*" >&2; }
 
 # ---- models ---------------------------------------------------------------------------------------
-# Sets MODEL_ID (Hugging Face id or ""), CKPT (checkpoint dir), KIND (nano|qwen4).
+# Sets MODEL_ID (Hugging Face id or ""), CKPT (checkpoint dir), KIND (nano|qwen4), ONE_CARD (1: the
+# one-card packs of qwen4).
 resolve_model() {
   local m="$1"
+  ONE_CARD=""
   case "$m" in
     nano|nemochonk|nemochonk-nano|mistralai/NemoChonk-Nano-95B-A7B-Preview)
       MODEL_ID=mistralai/NemoChonk-Nano-95B-A7B-Preview KIND=nano ;;
     qwen4|qwen4-35b|Qwen/Qwen4-35B-A3B-FP8)
       MODEL_ID=Qwen/Qwen4-35B-A3B-FP8 KIND=qwen4 ;;
+    qwen4-1card|qwen4-1)
+      MODEL_ID=Qwen/Qwen4-35B-A3B-FP8 KIND=qwen4 ONE_CARD=1 ;;
     *)
       [[ -d "$m" ]] || die "unknown model '$m': use nano, qwen4, their Hugging Face ids, or a checkpoint directory"
       MODEL_ID="" CKPT="$(abspath "$m")"
@@ -80,7 +86,7 @@ resolve_model() {
   CKPT="$HOME_DIR/models/$MODEL_ID"
 }
 
-pack_dir() { echo "$HOME_DIR/packs/$KIND"; }
+pack_dir() { echo "$HOME_DIR/packs/$KIND${ONE_CARD:+-1card}"; }
 
 # A bundle is a Hugging Face repository with a model's packs and the few checkpoint files the engine
 # still reads (scripts/make_bundle.py): with one, ./crocinfer downloads that instead of the checkpoint
@@ -102,15 +108,27 @@ count_b70() {
   echo "$n"
 }
 
+# Cards the packs in PACKS were made for: one when there is no rank1 file (crocinfer-pack --world 1).
+cards_needed() {
+  if [[ -n "${PACKS:-}" ]] && compgen -G "$PACKS/*.rank0.b70pack" >/dev/null && ! compgen -G "$PACKS/*.rank1.b70pack" >/dev/null; then
+    echo 1
+  else
+    echo 2
+  fi
+}
+
 # The Level Zero indices of the B70s (other GPUs, such as an iGPU, shift them): crocinfer-serve
-# --list-devices in the release image, sycl-ls in the build image.
+# --list-devices in the release image, sycl-ls in the build image. NEED cards (default: what the packs
+# need).
 find_cards() {
   [[ -n "${CARDS:-}" ]] && return
-  local ids list='sycl-ls --ignore-device-selectors'
+  local ids need="${1:-$(cards_needed)}" list='sycl-ls --ignore-device-selectors'
   [[ "${CROCINFER_PREBUILT:-}" == 1 ]] && list='crocinfer-serve --list-devices'
   ids="$(docker run --rm --device /dev/dri -e ONEAPI_DEVICE_SELECTOR='level_zero:*' --entrypoint bash "$IMAGE" -c "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; $list" 2>/dev/null |
-    sed -n 's/^\[level_zero:gpu\]\[level_zero:\([0-9]*\)\].*B70.*/\1/p' | head -2 | paste -sd, -)"
-  [[ "$ids" == *,* ]] || die "found ${ids:-no} B70 through Level Zero; the models need two (run: ./crocinfer doctor)"
+    sed -n 's/^\[level_zero:gpu\]\[level_zero:\([0-9]*\)\].*B70.*/\1/p' | head -"$need" | paste -sd, -)"
+  local got=0
+  [[ -n "$ids" ]] && got=$(( $(tr -cd , <<<"$ids" | wc -c) + 1 ))
+  [[ $got -ge $need ]] || die "found ${ids:-no} B70 through Level Zero; this model needs $need (run: ./crocinfer doctor; on one card: qwen4-1card)"
   export CARDS="$ids"
 }
 
@@ -119,7 +137,8 @@ doctor() {
   check() { if eval "$2"; then echo "  ok    $1"; else echo "  FAIL  $1${3:+ -> $3}"; ok=0; fi; }
   echo "CrocInfer doctor"
   n="$(count_b70)"
-  check "two Arc Pro B70 cards (found $n)" '[[ $n -ge 2 ]]' "the engine needs exactly two B70s"
+  check "Arc Pro B70 cards (found $n)" '[[ $n -ge 1 ]]' "the engine needs two B70s (one for qwen4-1card)"
+  [[ $n == 1 ]] && echo "  --    one B70: qwen4-1card runs on it; nano and qwen4 need two"
   check "xe kernel driver loaded" '[[ -d /sys/module/xe ]]' "a kernel with the xe driver (Linux 6.15 or later recommended)"
   check "/dev/dri render nodes readable" 'compgen -G "/dev/dri/renderD*" >/dev/null && [[ -r $(compgen -G "/dev/dri/renderD*" | head -1) ]]' \
     "add yourself to the render group: sudo usermod -aG render \$USER (then log in again)"
@@ -143,7 +162,8 @@ doctor() {
     echo "  --    build image $IMAGE not built yet (./crocinfer build)"
   fi
   if docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    if [[ $n -ge 2 ]] && (find_cards) >/dev/null 2>&1; then echo "  ok    both B70s visible to Level Zero ($(find_cards; echo "$CARDS"))"
+    local need=$(( n >= 2 ? 2 : 1 ))
+    if [[ $n -ge 1 ]] && (find_cards $need) >/dev/null 2>&1; then echo "  ok    B70 visible to Level Zero ($(find_cards $need; echo "$CARDS"))"
     else echo "  FAIL  the B70s are not visible to Level Zero inside the image"; ok=0; fi
   fi
   [[ $ok == 1 ]] && echo "ready" || { echo "fix the FAIL lines above"; return 1; }
@@ -203,11 +223,18 @@ ensure_packs() {
     return
   fi
   [[ -f "$stamp" ]] && return
-  local tmp="$PACKS.tmp" extra=()
+  local tmp="$PACKS.tmp" extra=() host=""
   [[ $KIND == qwen4 ]] && extra=(--dense-fp8)
+  if [[ -n "$ONE_CARD" ]]; then
+    extra+=(--world 1 --experts-mxfp4)
+    # the host file (PLE table) does not depend on the card count: share the two-card set's
+    host="$(compgen -G "$HOME_DIR/packs/$KIND/*.host.b70pack" | head -1 || true)"
+    [[ -n "$host" && -f "$HOME_DIR/packs/$KIND/.complete" ]] && extra+=(--ranks 0) || host=""
+  fi
   say "converting the checkpoint into packs (once, about 10-20 minutes, ~60 GB) in $PACKS"
   rm -rf "$tmp"
   "$REPO/scripts/pack.sh" --model "$CKPT" --out "$tmp" "${extra[@]}" >&2
+  [[ -z "$host" ]] || ln "$host" "$tmp/" 2>/dev/null || cp "$host" "$tmp/"
   rm -rf "$PACKS"
   mv "$tmp" "$PACKS"
   echo "$KIND $(date -u +%FT%TZ) $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)" > "$stamp"
@@ -305,9 +332,9 @@ cmd_bench() {
 
 cmd_list() {
   local k
-  for k in nano qwen4; do
+  for k in nano qwen4 qwen4-1card; do
     resolve_model "$k"
-    printf '%-6s %-42s checkpoint: %-10s packs: %s\n' "$k" "$MODEL_ID" \
+    printf '%-12s %-42s checkpoint: %-10s packs: %s\n' "$k" "$MODEL_ID" \
       "$([[ -f "$CKPT/.complete" ]] && echo cached || echo -)" "$([[ -f "$(pack_dir)/.complete" ]] && echo ready || echo -)"
   done
   echo "cache: $HOME_DIR"

@@ -403,7 +403,7 @@ int run_prefill_check(model::Qwen4& eng, const std::string& model_dir, int n, co
     eng.take_profile(0), eng.take_profile(1);
     pre();
     eng.set_profile(false);
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < eng.cards(); ++r) {
       std::map<std::string, std::pair<double, int>> agg;
       double total = 0;
       for (auto& [k, v] : eng.take_profile(r)) agg[k].first += v, agg[k].second++, total += v;
@@ -457,7 +457,7 @@ int run_profile(model::Qwen4& eng, int n) {
   eng.take_profile(0), eng.take_profile(1);
   for (int i = 0; i < n; ++i) eng.step(&tok, 1, greedy, out), tok = out[0];
   eng.set_profile(false);
-  for (int r = 0; r < 2; ++r) {
+  for (int r = 0; r < eng.cards(); ++r) {
     std::map<std::string, std::pair<double, int>> agg;
     double total = 0;
     for (auto& [k, v] : eng.take_profile(r)) agg[k].first += v, agg[k].second++, total += v;
@@ -823,7 +823,7 @@ int run_image_check(model::Qwen4& eng, const std::string& dir, const std::string
 
   eng.reset();
   eng.set_image_layout({{slot, gh, gw}});
-  for (int r = 0; r < 2; ++r) eng.image_buffer_upload(r, feats.data(), feats.size());
+  for (int r = 0; r < eng.cards(); ++r) eng.image_buffer_upload(r, feats.data(), feats.size());
   eng.set_image_features({{slot, count, 0}});
   LmSampleParams greedy;
   int32_t out[8];
@@ -884,7 +884,8 @@ int main(int argc, char** argv) {
     if (tools::is_nano(packs, arg(argc, argv, "--model"))) return tools::run_nano(argc, argv);
     const int prof_n = std::stoi(arg(argc, argv, "--profile", "0"));
     const bool pf_prof = arg(argc, argv, "--prefill-profile", "0") != "0";
-    rt::Cluster cl(2, prof_n > 0 || pf_prof);
+    // one or two cards, as the packs were made (crocinfer-pack --world)
+    rt::Cluster cl(io::require_pack_set(packs, "qwen4-35b-a3b"), prof_n > 0 || pf_prof);
     model::Qwen4Options opt;
     opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
     opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));

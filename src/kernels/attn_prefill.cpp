@@ -40,8 +40,8 @@ struct Params {
   const uint16_t* kc;
   const uint16_t* vc;
   const uint32_t* bm;    // QSA bitmaps [M][bm_ld]
-  uint16_t* out;         // [M][8 * 256]
-  int M, pos0, ldg, bm_ld;
+  uint16_t* out;         // [M][ldo], 8 * 256 used
+  int M, pos0, ldg, bm_ld, ldo;
 };
 
 template <int N>
@@ -183,7 +183,7 @@ struct AttnPrefillKernel {
       esimd::simd<float, kHeadDim> g = gu.template bit_cast_view<float>();
       g = rbf<kHeadDim>(1.0f / (1.0f + esimd::exp(-g)));
       esimd::simd<uint16_t, kHeadDim> res = bf16_bits<kHeadDim>(o * g);
-      esimd::block_store<uint16_t, kHeadDim>(p.out + (static_cast<size_t>(m) * kQPerKv + r) * kHeadDim, res);
+      esimd::block_store<uint16_t, kHeadDim>(p.out + static_cast<size_t>(m) * p.ldo + r * kHeadDim, res);
     }
   }
 };
@@ -196,14 +196,15 @@ const char* attention_prefill_check(const AttnPrefillDesc& d) {
   if (!d.q || !d.gate || !d.k_cache || !d.v_cache || !d.out) return "null pointer";
   if (d.pos0 + d.M > (kQsaTopBlocks + 1) * kQsaRatio - 1 && !d.bitmap) return "rows past 2051 positions need the QSA bitmap";
   if (!al(d.q, 64) || !al(d.k_cache, 64) || !al(d.v_cache, 64)) return "q / k_cache / v_cache must be 64-byte aligned";
-  if (!al(d.gate, 16) || d.ldg % 8 || !al(d.out, 16)) return "gate / out rows must be 16-byte aligned";
+  if (!al(d.gate, 16) || d.ldg % 8 || !al(d.out, 16) || d.ldo % 8 || (d.ldo && d.ldo < kQPerKv * kHeadDim))
+    return "gate / out rows must be 16-byte aligned (ldo 0 or >= 2048)";
   return "";
 }
 
 sycl::event attention_prefill(sycl::queue& q, const AttnPrefillDesc& d) {
   Params p{};
   p.q = d.q, p.gate = d.gate, p.kc = d.k_cache, p.vc = d.v_cache, p.bm = d.bitmap, p.out = d.out;
-  p.M = d.M, p.pos0 = d.pos0, p.ldg = d.ldg, p.bm_ld = d.bitmap_ld;
+  p.M = d.M, p.pos0 = d.pos0, p.ldg = d.ldg, p.bm_ld = d.bitmap_ld, p.ldo = d.ldo > 0 ? d.ldo : kQPerKv * kHeadDim;
   const size_t n = (static_cast<size_t>(d.M) + kThreadsPerWg - 1) / kThreadsPerWg * kThreadsPerWg;
   return q.parallel_for(sycl::nd_range<1>(n, kThreadsPerWg), AttnPrefillKernel{p});
 }

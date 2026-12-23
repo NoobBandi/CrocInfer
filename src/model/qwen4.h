@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Qwen4-35B-A3B (Qwen4Exp text model) forward on two B70s, tensor parallel 2, one process.
+// Qwen4-35B-A3B (Qwen4Exp text model) forward on two B70s, tensor parallel 2, one process, or on one
+// card (packs made with --world 1; MXFP4 experts to fit): the card then holds both halves of every
+// split below, runs both KV heads and both vocab halves, and has nothing to all-reduce.
 //
 // One step() runs M = 1..8 consecutive tokens of one sequence through all 40 layers on both ranks and
 // returns the greedy (or sampled) next token for every row. prefill() runs a prompt in chunks of
@@ -43,7 +45,7 @@ struct Qwen4Dims {
   static constexpr int kHidden = 2048;
   static constexpr int kStream = 8192;  // hc_count 4 x hidden
   static constexpr int kVocab = 248320;
-  static constexpr int kVocabRank = 124160;
+  static constexpr int kVocabRank = 124160;  // a vocab half: one rank's lm_head rows at TP = 2
   static constexpr int kMaxM = 8;
   static constexpr int kPleLayer = 1;
   static constexpr int32_t kEos = 248044;  // <|endoftext|>, the PLE padding token
@@ -72,6 +74,7 @@ class Qwen4 {
   ~Qwen4();
 
   void reset();  // start a new sequence (clears every state and cache position)
+  int cards() const { return static_cast<int>(ranks_.size()); }
   int position() const { return pos_; }
 
   // Prefix snapshot: save_prefix() copies the sequence state at position() (GDN recurrent and conv
@@ -161,8 +164,8 @@ class Qwen4 {
   // the MTP layer's input), [M][8192] bf16 to host.
   void last_hidden(uint16_t* host, int M);
 
-  // Last step's lm candidate records [rank][M][kLmRecordWords] (host USM, valid after step()).
-  const uint32_t* records(int rank) const { return rec_[rank]; }
+  // Last step's lm candidate records [vocab half][M][kLmRecordWords] (host USM, valid after step()).
+  const uint32_t* records(int half) const { return rec_[half]; }
 
   // Scoring (teacher-forced NLL): when set, the next step() also writes log p(targets[m] | rows <= m)
   // for every row into logprob_out[m] (full-vocabulary log-softmax over the bf16-rounded logits).
@@ -252,6 +255,8 @@ class Qwen4 {
   void sub_attention(Rank* R, int l, int M, const int32_t* pos);
   void attn_rows(Rank* R, int l, int M, const int32_t* pos, const uint16_t* proj, uint16_t* core);
   void sub_moe(Rank* R, int l, int M);
+  void mixer_out(Rank* R, int l, int M, int site);
+  const uint16_t* moe_sum(Rank* R, int M, int site);
   void sub_head(int M, const LmSampleParams& sp, int site, bool score, bool draft);
   void submit_mtp(int M, int site, int src_kind);
   // prefill: all-reduces on the copy engines (sites: micro-batch x {mixer, MoE}), or as chunk-sized
@@ -271,6 +276,7 @@ class Qwen4 {
   void pf_send(Rank* R, int b, bool moe);
   void pf_post(Rank* R, int b, bool moe);
   void pf_reduce(Rank* R, int l, int b, bool moe);
+  const uint16_t* pf_moe_y(Rank* R, int b) const;
   void pf_attention(Rank* R, int l, int b, bool core);
   void pf_mixer(Rank* R, int l, int b);
   void pf_moe(Rank* R, int l, int b);

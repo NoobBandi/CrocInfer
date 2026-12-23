@@ -67,8 +67,8 @@ struct PlanOptions {
 // N % 16 == 0, K % 32 == 0. Skinnier projections stay BF16 (gemv_kn).
 inline bool dense_fp8_shape_ok(int64_t K, int64_t N) { return N >= 64 && N % 16 == 0 && K % 32 == 0; }
 
-// rank in [0, world) for a device file, kHostRank for the host file. world must be 2 for now (the
-// split factors are fixed); the code is written for any world that divides the head/expert counts.
+// rank in [0, world) for a device file, kHostRank for the host file. The plan splits for any world
+// that divides the head / expert / vocabulary counts; the engines run world 2, and Qwen4 also world 1.
 std::vector<PlanEntry> build_plan(const io::SafetensorsModel& model, const ModelDims& dims, int rank, int world,
                                   int threads, const PlanOptions& opt = {});
 

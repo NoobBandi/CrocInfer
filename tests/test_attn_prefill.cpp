@@ -149,7 +149,8 @@ struct World {
       crocinfer::attention(q, ad);
     }
   }
-  void run_pf(int p0, int M) {
+  // out / ldo: another output (rows ldo apart); default out_pf, dense rows
+  void run_pf(int p0, int M, uint16_t* out = nullptr, int ldo = 0) {
     const auto qd = qsa_pf(p0, M, true);
     if (const char* e = crocinfer::qsa_prefill_check(qd); *e) std::printf("qsa_prefill_check: %s\n", e);
     crocinfer::qsa_prefill(q, qd);
@@ -158,13 +159,14 @@ struct World {
     d.M = M, d.pos0 = p0, d.q = pqr, d.gate = proj + static_cast<size_t>(p0) * LD + 256, d.ldg = LD;
     d.k_cache = kc, d.v_cache = vc, d.bitmap = bitmap + static_cast<size_t>(p0) * crocinfer::qsa_bitmap_ld(CAP);
     d.bitmap_ld = crocinfer::qsa_bitmap_ld(CAP);
-    d.out = out_pf + static_cast<size_t>(p0) * 8 * HD;
+    d.out = out ? out : out_pf + static_cast<size_t>(p0) * 8 * HD;
+    d.ldo = ldo;
     if (const char* e = crocinfer::attention_prefill_check(d); *e) std::printf("attention_prefill_check: %s\n", e);
     crocinfer::attention_prefill(q, d);
   }
 };
 
-bool check(World& w, int p0, int M) {
+bool check(World& w, int p0, int M, bool strided = false) {
   w.fill(p0);
   w.run_ref(p0, M);
   w.q.wait();
@@ -207,7 +209,24 @@ bool check(World& w, int p0, int M) {
       diff_blocks += static_cast<long>(x.size());
     }
   }
-  const bool ok = bad == 0 && nan == 0;
+  // strided output (ldo): the second KV head's columns of two-head rows (one card holds both heads)
+  bool strided_ok = true;
+  if (strided) {
+    const int ldo = 2 * 8 * HD;
+    const size_t nw = static_cast<size_t>(M) * ldo;
+    uint16_t* wide = sycl::malloc_device<uint16_t>(nw, w.q);
+    w.q.memset(wide, 0xff, nw * 2).wait();
+    w.run_pf(p0, M, wide + 8 * HD, ldo);
+    std::vector<uint16_t> g(nw);
+    w.q.memcpy(g.data(), wide, nw * 2).wait();
+    sycl::free(wide, w.q);
+    for (int m = 0; m < M; ++m)
+      for (int i = 0; i < ldo; ++i)
+        strided_ok &= g[static_cast<size_t>(m) * ldo + i] ==
+                      (i < 8 * HD ? uint16_t(0xffff) : b[static_cast<size_t>(m) * 8 * HD + i - 8 * HD]);
+    std::printf("  strided out (ldo %d): %s\n", ldo, strided_ok ? "same" : "DIFFERENT");
+  }
+  const bool ok = bad == 0 && nan == 0 && strided_ok;
   std::printf("pos0 %5d M %4d: out rel_rms %.2e max abs %.3g, beyond 2 bf16 steps %zu, non-finite %zu | "
               "sparse rows %d, selections differing %d (%ld blocks)  %s\n",
               p0, M, std::sqrt(num / std::max(den, 1e-30)), maxd, bad, nan, rows, diff_rows, diff_blocks,
@@ -233,7 +252,7 @@ int main() {
   bool ok = true;
   ok &= check(w, 0, 1024);     // dense
   ok &= check(w, 1024, 1024);  // dense up to 2047
-  ok &= check(w, 2048, 1024);  // crosses 2051
+  ok &= check(w, 2048, 1024, true);  // crosses 2051; also with a row stride
   ok &= check(w, 3072, 1024);  // sparse
   ok &= check(w, 5003, 301);   // odd sizes
   ok &= check(w, 7900, 77);

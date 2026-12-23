@@ -145,19 +145,28 @@ bool PackFile::verify(const PackTensor& t, int threads) const {
   return crc32c_parallel(t.data, t.nbytes, threads) == t.crc32c;
 }
 
-void require_pack_set(const std::string& dir, const std::string& stem) {
+int require_pack_set(const std::string& dir, const std::string& stem) {
   namespace fs = std::filesystem;
-  const std::string expected = stem + ".{rank0,rank1,host}.b70pack";
   const std::string make = "; make them with crocinfer-pack --model CKPT_DIR --out " + dir + " (scripts/pack.sh)";
   std::error_code ec;
   if (!fs::is_directory(dir, ec))
-    throw std::runtime_error("pack directory " + dir + " not found (expected " + expected + " in it)" + make);
-  std::string missing;
-  for (const char* part : {"rank0", "rank1", "host"}) {
+    throw std::runtime_error("pack directory " + dir + " not found (expected " + stem +
+                             ".{rank0,rank1,host}.b70pack in it)" + make);
+  // rank0's header names the world the set was made for (1: one card, 2: two)
+  int world = 2;
+  const fs::path r0 = fs::path(dir) / (stem + ".rank0.b70pack");
+  if (fs::is_regular_file(r0, ec)) world = std::max(1, PackFile(r0.string()).world());
+  std::vector<std::string> parts;
+  for (int r = 0; r < world; ++r) parts.push_back("rank" + std::to_string(r));
+  parts.push_back("host");
+  std::string expected = stem + ".{", missing;
+  for (size_t i = 0; i < parts.size(); ++i) expected += (i ? "," : "") + parts[i];
+  expected += "}.b70pack";
+  for (const auto& part : parts) {
     const std::string f = stem + "." + part + ".b70pack";
     if (!fs::is_regular_file(fs::path(dir) / f, ec)) missing += (missing.empty() ? "" : ", ") + f;
   }
-  if (missing.empty()) return;
+  if (missing.empty()) return world;
   std::vector<std::string> found;
   for (const auto& e : fs::directory_iterator(dir, ec))
     if (e.path().extension() == ".b70pack") found.push_back(e.path().filename().string());
