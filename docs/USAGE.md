@@ -58,6 +58,13 @@ the scripts use by default; `CROCINFER_IMAGE` selects another tag.
 - `CARDS` selects the cards as Level Zero indices: default `1`, use `0,1` for the models.
 - `CROCINFER_DOCKER_ARGS` adds docker options, such as read-only mounts of the checkpoint and the packs.
 
+**Other Battlemage cards (untested).** The kernels are compiled for the B70 (`bmg-g31`) only. A build
+configured with `-DCROCINFER_AOT_DEVICES=bmg-g31,bmg-g21` also carries binaries for Battlemage G21
+(Arc Pro B60, Arc B580). Nobody has run it on such a card yet: the tuning is the B70's, and a 24 GB
+B60 holds the two-card Qwen4 packs (11.3 GB each with `--experts-mxfp4`) but not Nano's, nor the 21 GB
+one-card pack with much context. `./crocinfer` looks for B70s, so set `CARDS` (Level Zero indices)
+yourself. Reports are welcome.
+
 The binaries find their shared library next to themselves, so the build directory can be used from
 anywhere; `scripts/run.sh "cmake --install build --prefix /src/dist"` makes a relocatable copy
 (`bin/`, `lib/`) that `scripts/serve.sh --bin` accepts.

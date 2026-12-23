@@ -373,8 +373,10 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
 - **Two B70s, or one for Qwen4.** Nano runs with world size 2 only (`rt::kWorld`, its split rules,
   the exchanges). Qwen4 also runs on one card from `--world 1` packs (MXFP4 experts to fit): its
   per-card dimensions follow the world, and one card has no all-reduce. The packs decide the count.
-- **AOT for bmg-g31 only.** Kernels are compiled ahead of time for `bmg-g31` (CMakeLists.txt); other
-  Xe2 parts are untested and other GPUs are not supported.
+- **AOT for bmg-g31.** Kernels are compiled ahead of time for `bmg-g31` (CMakeLists.txt,
+  `CROCINFER_AOT_DEVICES`). `-DCROCINFER_AOT_DEVICES=bmg-g31,bmg-g21` adds Battlemage G21 (Arc Pro B60,
+  Arc B580) binaries; that build runs on the B70 but has never run on a G21 card, and the kernels are
+  tuned for the B70. Other GPUs are not supported.
 - **Hand-written per-model forward passes.** Only Qwen4-35B-A3B-FP8 and NemoChonk-Nano-95B-A7B are
   supported, each from its official checkpoint through its own pack plan, kernels and runner.
 - **Context:** up to 262144 tokens for Qwen4 and 1048576 + 1024 for Nano (`--capacity`, a multiple of

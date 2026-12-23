@@ -36,19 +36,34 @@ Cluster::Cluster(int world, bool profiling) {
         ". Select them with CARDS=0,1 (scripts/*.sh) or ONEAPI_DEVICE_SELECTOR=level_zero:0,1, and give a "
         "container /dev/dri (sycl-ls lists what is visible)");
   dev.assign(gpus.begin(), gpus.begin() + world);
-  // Every kernel is compiled ahead of time for Battlemage G31 (-device bmg-g31) only.
+  // Every kernel is compiled ahead of time for Battlemage G31 (-device bmg-g31), and for G21 too when the
+  // build asked for it (CROCINFER_AOT_DEVICES=bmg-g31,bmg-g21; untested).
   namespace syclex = sycl::ext::oneapi::experimental;
   for (size_t i = 0; i < dev.size(); ++i) {
-    bool g31 = false;
+    syclex::architecture arch = syclex::architecture::unknown;
     try {
-      g31 = dev[i].get_info<syclex::info::device::architecture>() == syclex::architecture::intel_gpu_bmg_g31;
+      arch = dev[i].get_info<syclex::info::device::architecture>();
     } catch (const sycl::exception&) {
     }
-    if (!g31)
+    const std::string name = dev[i].get_info<sycl::info::device::name>();
+    if (arch == syclex::architecture::intel_gpu_bmg_g31) continue;
+#ifdef CROCINFER_AOT_BMG_G21
+    if (arch == syclex::architecture::intel_gpu_bmg_g21) {
       std::fprintf(stderr,
-                   "warning: GPU %zu (%s) is not an Arc Pro B70 (bmg-g31); the kernels are compiled for bmg-g31 "
-                   "only and will likely fail to load on it\n",
-                   i, dev[i].get_info<sycl::info::device::name>().c_str());
+                   "warning: GPU %zu (%s) is a Battlemage G21 card (Arc Pro B60 / B580): built for it, but never "
+                   "tested on one; the tuning is the B70's and its memory is smaller (check --capacity)\n",
+                   i, name.c_str());
+      continue;
+    }
+#endif
+    std::fprintf(stderr,
+                 "warning: GPU %zu (%s) is not an Arc Pro B70 (bmg-g31); the kernels are compiled for bmg-g31%s "
+                 "only and will likely fail to load on it\n",
+#ifdef CROCINFER_AOT_BMG_G21
+                 i, name.c_str(), " and bmg-g21");
+#else
+                 i, name.c_str(), "");
+#endif
   }
   ctx = sycl::context(dev);
   sycl::property_list in_order = {sycl::property::queue::in_order()};

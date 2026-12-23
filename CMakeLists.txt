@@ -15,11 +15,20 @@ include(GNUInstallDirs)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 file(RELATIVE_PATH CROCINFER_BIN_TO_LIB "/${CMAKE_INSTALL_BINDIR}" "/${CMAKE_INSTALL_LIBDIR}")
 set(CMAKE_INSTALL_RPATH "$ORIGIN/${CROCINFER_BIN_TO_LIB}")
-# SYCL targets link crocinfer_sycl: ahead-of-time compile for Battlemage G31 (Arc Pro B70) only. Host-only
-# code (loader, packer, tokenizer) is built without -fsycl.
+# SYCL targets link crocinfer_sycl: ahead-of-time compile for the GPUs in CROCINFER_AOT_DEVICES (ocloc names,
+# comma separated). Default Battlemage G31 (Arc Pro B70), the only one tested; bmg-g21 (Arc Pro B60, Arc
+# B580) adds a second binary per kernel and is UNTESTED. Host-only code (loader, packer, tokenizer) is
+# built without -fsycl.
+set(CROCINFER_AOT_DEVICES "bmg-g31" CACHE STRING "ocloc AOT targets, comma separated (bmg-g31; bmg-g21 untested)")
+if(NOT CROCINFER_AOT_DEVICES MATCHES "^[a-z0-9-]+(,[a-z0-9-]+)*$")
+  message(FATAL_ERROR "CROCINFER_AOT_DEVICES: expected ocloc device names such as bmg-g31,bmg-g21")
+endif()
 add_library(crocinfer_sycl INTERFACE)
 target_compile_options(crocinfer_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen)
-target_link_options(crocinfer_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device bmg-g31\"")
+target_link_options(crocinfer_sycl INTERFACE -fsycl -fsycl-targets=spir64_gen "SHELL:-Xs \"-device ${CROCINFER_AOT_DEVICES}\"")
+if(CROCINFER_AOT_DEVICES MATCHES "bmg-g21")
+  add_compile_definitions(CROCINFER_AOT_BMG_G21=1)
+endif()
 # gemv_mx8's XMX path calls DPAS from SIMT code (__spirv_SubgroupMatrixMultiplyAccumulateINTEL).
 target_link_options(crocinfer_sycl INTERFACE "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_subgroup_matrix_multiply_accumulate")
 
@@ -145,7 +154,7 @@ add_library(crocinfer_vision_attn SHARED src/kernels/vision_attn.cpp src/kernels
 target_include_directories(crocinfer_vision_attn PUBLIC include)
 target_compile_options(crocinfer_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(crocinfer_vision_attn PRIVATE -fsycl -fsycl-targets=spir64_gen
-                    "SHELL:-Xs \"-device bmg-g31 -options -ze-opt-large-register-file\"")
+                    "SHELL:-Xs \"-device ${CROCINFER_AOT_DEVICES} -options -ze-opt-large-register-file\"")
 set_target_properties(crocinfer_vision_attn PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(crocinfer_vision STATIC src/model/qwen4_vision.cpp src/model/nano_vision.cpp)
 target_include_directories(crocinfer_vision PUBLIC src)

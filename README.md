@@ -114,7 +114,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PACK.md](docs/PACK.
 
 - It needs two Arc Pro B70 cards; Qwen4 also runs on one, with its experts requantized to MXFP4
   (next tokens agree with the BF16 reference a little less often than FP8's). Kernels are compiled
-  ahead of time for `bmg-g31` only.
+  ahead of time for `bmg-g31`; a build for Arc Pro B60 / B580 (`bmg-g21`) is possible but untested
+  ([docs/USAGE.md](docs/USAGE.md#build)).
 - Nano serves up to 8 requests at once (`--parallel`), which split the context room (500K in all,
   no paging); Qwen4 one at a time. Further requests queue.
 - Only the two models above are supported.
