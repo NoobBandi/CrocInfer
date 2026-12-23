@@ -19,16 +19,19 @@ struct Request {
   std::string body;
 };
 
+// The handlers write through this; a subclass can rewrite what they write (the Anthropic and
+// Responses APIs relay the chat completions handlers' stream, server/api_adapters.h).
 class Response {
  public:
   explicit Response(int fd) : fd_(fd) {}
+  virtual ~Response() = default;
   // Complete response. Returns false once the peer is gone.
-  bool send(int status, const std::string& content_type, const std::string& body);
+  virtual bool send(int status, const std::string& content_type, const std::string& body);
   // Streaming: headers once, then chunks; finish() writes the terminating chunk.
-  bool begin_stream(int status, const std::string& content_type);
-  bool chunk(const std::string& data);
-  bool finish();
-  bool started() const { return started_; }
+  virtual bool begin_stream(int status, const std::string& content_type);
+  virtual bool chunk(const std::string& data);
+  virtual bool finish();
+  virtual bool started() const { return started_; }
   bool broken() const { return broken_; }
   int fd() const { return fd_; }
 

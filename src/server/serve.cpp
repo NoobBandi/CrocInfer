@@ -57,6 +57,7 @@
 #include "model/nano_vision.h"
 #include "model/qwen4_vision.h"
 #include "runtime/cluster.h"
+#include "server/api_adapters.h"
 #include "server/http.h"
 #include "server/mistral_parser.h"
 #include "server/text_stream.h"
@@ -113,6 +114,63 @@ bool peer_gone(int fd) {
   pollfd p{fd, POLLRDHUP, 0};
   return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR));
 }
+
+// What a chat completions handler writes, relayed in another API's shape (server/api_adapters.h):
+// the handler streams, and every chunk goes through the writer, to the client as it comes or into
+// one reply at the end.
+class Relay final : public http::Response {
+ public:
+  Relay(http::Response& out, serve::ApiWriter& w, bool stream) : Response(out.fd()), out_(out), w_(w), stream_(stream) {}
+  // The handler's own complete reply: an error before anything was streamed.
+  bool send(int status, const std::string&, const std::string& body) override {
+    std::string msg = body;
+    try {
+      const json::Value e = json::parse(body);
+      if (const json::Value* er = e.find("error"))
+        if (const json::Value* m = er->find("message"); m && m->is_string()) msg = m->as_string();
+    } catch (const std::exception&) {
+    }
+    return fail(status, msg);
+  }
+  bool begin_stream(int status, const std::string&) override {
+    begun_ = true;
+    return !stream_ || out_.begin_stream(status, w_.content_type());
+  }
+  bool chunk(const std::string& data) override {
+    pending_ += data;
+    bool ok = true;
+    for (size_t end; (end = pending_.find("\n\n")) != std::string::npos;) {
+      const std::string ev = pending_.substr(0, end);
+      pending_.erase(0, end + 2);
+      if (ev.rfind("data: ", 0) != 0 || ev == "data: [DONE]") continue;
+      const std::string out = w_.feed(json::parse(std::string_view(ev).substr(6)));
+      if (stream_ && !out.empty()) ok = out_.chunk(out) && ok;
+    }
+    // a reply that is not streamed: stop when the client has gone
+    if (!stream_ && (++chunks_ & 31) == 0 && peer_gone(out_.fd())) return false;
+    return ok;
+  }
+  bool finish() override {
+    const std::string tail = w_.finish();
+    if (!stream_) return out_.send(200, "application/json", tail);
+    out_.chunk(tail);
+    return out_.finish();
+  }
+  bool started() const override { return begun_ || out_.started(); }
+  // An error in this API's shape: a reply of its own, or an event once the stream has begun.
+  bool fail(int status, const std::string& msg) {
+    if (!out_.started()) return out_.send(status, "application/json", w_.error(status, msg));
+    out_.chunk(w_.error(status, msg));
+    return out_.finish();
+  }
+
+ private:
+  http::Response& out_;
+  serve::ApiWriter& w_;
+  bool stream_, begun_ = false;
+  std::string pending_;
+  long chunks_ = 0;
+};
 
 const json::Value* field(const json::Value& o, const char* k) {
   const json::Value* v = o.find(k);
@@ -483,6 +541,12 @@ struct Server {
         else chat(rq, rs);
       } else if (rq.method == "POST" && rq.path == "/v1/completions") {
         completion(rq, rs);
+      } else if (rq.method == "POST" && rq.path == "/v1/messages") {
+        relayed(rq, rs, true);
+      } else if (rq.method == "POST" && rq.path == "/v1/messages/count_tokens") {
+        count_tokens(rq, rs);
+      } else if (rq.method == "POST" && rq.path == "/v1/responses") {
+        relayed(rq, rs, false);
       } else {
         rs.send(404, "application/json", error_json("no route " + rq.method + " " + rq.path, "not_found", 404));
       }
@@ -493,6 +557,89 @@ struct Server {
     } catch (const std::exception& e) {
       std::fprintf(stderr, "request failed: %s\n", e.what());
       if (!rs.started()) rs.send(500, "application/json", error_json(e.what(), "internal_error", 500));
+    }
+  }
+
+  // ---- Anthropic Messages and OpenAI Responses, relayed through the chat handlers ---------------
+  // The translated body's thinking settings in the form this model's handler takes: Nano has the
+  // three levels of its tekken.json and cannot think less than "low"; Qwen4 maps every spelling.
+  void fit_thinking(json::Value& chat) const {
+    if (arch != Arch::Nano) return;
+    std::string e;
+    if (const json::Value* v = field(chat, "reasoning_effort"); v && v->is_string()) e = v->as_string();
+    if (const json::Value* v = field(chat, "enable_thinking"); v && v->is_bool() && !v->as_bool() && e.empty()) e = "low";
+    chat.set("enable_thinking", json::Value());
+    if (e.empty()) return;
+    if (e == "none" || e == "off" || e == "disabled" || e == "minimal" || e == "low") e = "low";
+    else if (e == "medium" || e == "high") e = "high";
+    else if (e == "xhigh" || e == "max" || e == "maximum") e = "max";
+    else throw BadRequest("unsupported reasoning effort: " + e);
+    chat.set("reasoning_effort", json::Value::make_string(e));
+  }
+
+  void relayed(const http::Request& rq, http::Response& rs, bool anthropic) {
+    json::Value req;
+    std::string bad;
+    try {
+      req = parse_body(rq);
+    } catch (const BadRequest& e) {
+      bad = e.what();
+    }
+    bool stream = false;
+    if (bad.empty())
+      if (const json::Value* s = field(req, "stream"); s && s->is_bool()) stream = s->as_bool();
+    std::unique_ptr<serve::ApiWriter> w;
+    if (anthropic) {
+      w = std::make_unique<serve::AnthropicWriter>(name, stream);
+    } else {
+      json::Value echo = json::Value::make_object();
+      if (bad.empty())
+        for (const char* k : {"instructions", "tools", "tool_choice", "temperature", "top_p", "max_output_tokens",
+                              "reasoning", "parallel_tool_calls", "text", "metadata"})
+          if (const json::Value* v = req.find(k)) echo.set(k, *v);
+      w = std::make_unique<serve::ResponsesWriter>(name, stream, std::move(echo));
+    }
+    Relay out(rs, *w, stream);
+    try {
+      if (!bad.empty()) throw BadRequest(bad);
+      json::Value chat_body = anthropic ? serve::anthropic_to_chat(req) : serve::responses_to_chat(req);
+      fit_thinking(chat_body);
+      http::Request inner = rq;  // its path stays the client's, for the request log
+      inner.body = json::dump(chat_body);
+      if (arch == Arch::Nano) chat_nano(inner, out);
+      else chat(inner, out);
+    } catch (const BadRequest& e) {
+      out.fail(400, e.what());
+    } catch (const std::invalid_argument& e) {
+      out.fail(400, e.what());
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "request failed: %s\n", e.what());
+      out.fail(500, e.what());
+    }
+  }
+
+  // Anthropic's token count: the prompt the request would render, without running it.
+  void count_tokens(const http::Request& rq, http::Response& rs) {
+    serve::AnthropicWriter w(name, false);
+    try {
+      json::Value req = parse_body(rq);
+      if (!field(req, "max_tokens")) req.set("max_tokens", json::Value::make_int(1));
+      json::Value b = serve::anthropic_to_chat(req);
+      fit_thinking(b);
+      std::vector<Image> images;
+      size_t n;
+      if (arch == Arch::Nano) {
+        const tok::MistralPrompt mp = mchat->render(b.at("messages"), tok::mistral_options_from_request(b));
+        n = nano_images(mp, images).size();
+      } else {
+        bool parse_tools = false;
+        n = qwen4_prompt(b, images, parse_tools).size();
+      }
+      rs.send(200, "application/json", "{\"input_tokens\":" + std::to_string(n) + "}");
+    } catch (const BadRequest& e) {
+      rs.send(400, "application/json", w.error(400, e.what()));
+    } catch (const std::invalid_argument& e) {
+      rs.send(400, "application/json", w.error(400, e.what()));
     }
   }
 
@@ -529,8 +676,9 @@ struct Server {
     }
   };
 
-  void chat(const http::Request& rq, http::Response& rs) {
-    const json::Value b = parse_body(rq);
+  // The rendered Qwen4 prompt of a chat completions body, its images widened; parse_tools tells
+  // whether the reply is parsed for tool calls.
+  std::vector<int32_t> qwen4_prompt(const json::Value& b, std::vector<Image>& images, bool& parse_tools) {
     const json::Value* msgs = field(b, "messages");
     if (!msgs || !msgs->is_array() || msgs->size() == 0) throw BadRequest("messages must be a non-empty array");
     tok::ChatOptions opt;
@@ -553,7 +701,7 @@ struct Server {
       opt.enable_thinking.reset();
     const json::Value* tools = field(b, "tools");
     if (tools && !tools->is_array()) throw BadRequest("tools must be an array");
-    bool parse_tools = tools && tools->size() > 0;
+    parse_tools = tools && tools->size() > 0;
     if (const json::Value* tc = field(b, "tool_choice"); tc && tc->is_string() && tc->as_string() == "none")
       parse_tools = false;
     if (tools) opt.tools = *tools;
@@ -561,9 +709,17 @@ struct Server {
       const json::Value* t = field(*rf, "type");
       if (!t || t->as_string() != "text") throw BadRequest("response_format is not supported (only text)");
     }
-    std::vector<Image> images;
     std::vector<int32_t> prompt = tok::render_chat_tokens(tk, messages, opt);
     if (!image_urls.empty()) prompt = expand_images(prompt, image_urls, images);
+    return prompt;
+  }
+
+  void chat(const http::Request& rq, http::Response& rs) {
+    const json::Value b = parse_body(rq);
+    std::vector<Image> images;
+    bool parse_tools = false;
+    const std::vector<int32_t> prompt = qwen4_prompt(b, images, parse_tools);
+    const json::Value* tools = field(b, "tools");
     const bool thinking = std::string(tk.decode_bytes({prompt.back()})) == "<think>";
     const Params p = sampling(b);
     const bool stream = flag(b, "stream", false);

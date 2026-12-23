@@ -16,8 +16,9 @@ kernels, and an OpenAI-compatible server. No vLLM, llama.cpp or PyTorch at run t
 - **One command.** `./crocinfer serve nano` builds the engine, downloads the model, packs it and serves it.
 - **Checked, not guessed.** Both models are compared layer by layer against the reference
   implementations. For Nano, greedy output with speculation is bit-identical to plain decoding.
-- **Drop-in API.** Streaming, reasoning and tool calls (parsers checked against vLLM's), prefix reuse
-  across turns, and image input for both models.
+- **Drop-in API.** OpenAI chat completions, Anthropic Messages and OpenAI Responses, so Claude Code
+  and Codex connect directly. Streaming, reasoning and tool calls (parsers checked against vLLM's),
+  prefix reuse across turns, and image input for both models.
 
 ## Quick start
 

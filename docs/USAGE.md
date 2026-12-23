@@ -101,8 +101,25 @@ with `crocinfer-run --prefill-bench` (MTP rows included, as the server runs them
 `crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
 authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
 
-- **Endpoints:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
-  Streaming uses server-sent events, with `stream_options.include_usage`.
+- **Endpoints:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`,
+  `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic), `POST /v1/responses` (OpenAI
+  Responses). Streaming uses server-sent events, with `stream_options.include_usage`.
+- **Anthropic and Responses APIs:** these requests are translated into chat completions and run through
+  the same rendering, reasoning and tool-call parsing; the replies and streams come back in each API's
+  own shape (thinking, text and tool_use blocks; reasoning, message and function_call items). Checked
+  with the official `anthropic` and `openai` Python SDKs (streams, tool round trips, images, token
+  counts) and with Claude Code. Thinking: Anthropic `thinking.type` and `output_config.effort`,
+  Responses `reasoning.effort`; Nano maps every level onto low / high / max and cannot turn thinking
+  off (`disabled` gives `low`). Not supported: server-side tools (web search and the like are left
+  out of the tool list), `previous_response_id` (send the whole conversation), structured output on
+  these two APIs, and PDF documents.
+- **Coding agents:** point them at the server.
+  - Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=x ANTHROPIC_MODEL=nemochonk-nano
+    ANTHROPIC_SMALL_FAST_MODEL=nemochonk-nano claude`.
+  - Codex: a `[model_providers.crocinfer]` with `base_url = "http://127.0.0.1:8000/v1"` and
+    `wire_api = "responses"`, and `model = "nemochonk-nano"`.
+  - Anything that speaks OpenAI chat completions (OpenCode, Cline, Continue, Open WebUI) takes
+    `http://127.0.0.1:8000/v1` as its base URL.
 - **Model type and name:** detected from `--model`. The default served names are `nemochonk-nano`
   and `qwen4-35b-a3b`; `--served-model-name` overrides them.
 - **Reasoning and tools:** reasoning comes back as `reasoning_content` (and `reasoning`), and tool

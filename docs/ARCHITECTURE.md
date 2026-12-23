@@ -306,6 +306,14 @@ Generated tokens go through output parsers that follow vLLM's: for Qwen4 the rea
 Mistral parsers (src/server/mistral_parser.h). Stop strings are held back until they can no longer
 match. The parsers are checked against the reference implementations by tests/*_check.py.
 
+The Anthropic Messages and OpenAI Responses endpoints (src/server/api_adapters.h) are not separate
+pipelines. The request is translated into a chat completions body that asks for a stream with usage
+in every chunk, the chat handler runs it, and its `Response` is a `Relay` that feeds each streamed
+chunk to a writer: Anthropic's content blocks and events, or the Responses items and events, sent on
+as they come or assembled into one reply. Rendering, prefix reuse, reasoning and tool-call parsing
+are therefore shared, and tests/test_api_adapters.cpp checks the translation and both writers on the
+CPU.
+
 ## Adding a model
 
 There is no generic graph executor: a model is a hand-written forward pass. What a new model costs:

@@ -142,6 +142,7 @@ if(TARGET test_tool_parser)
   endif()
 endif()
 # Built-in self checks; the parser needs the Nano tokenizer (tekken.json) of the checkpoint.
+crocinfer_test(test_api_adapters TARGET test_api_adapters LABELS cpu)
 crocinfer_test(test_mistral_parser TARGET test_mistral_parser LABELS cpu NEEDS CROCINFER_NANO_MODEL ARGS @CROCINFER_NANO_MODEL@)
 
 # ---- gpu: kernels against CPU references (random inputs at the models' shapes) ------------------------
