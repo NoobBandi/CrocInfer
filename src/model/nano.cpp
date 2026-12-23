@@ -32,7 +32,8 @@ constexpr int kLatHalf = D::kLatent / 2;
 constexpr int kFfnHidden = 6144;  // dense FFN hidden per rank (the widest MXFP8 activation)
 constexpr int kGdpCore = 768;     // 12 heads x 64 per rank
 constexpr int kMqaCore = 2048;    // 8 heads x 256 per rank
-constexpr int kInWords = 32;
+constexpr int kInWords = 32 + 8 * D::kMaxM;  // + LmRowParams [8] at word 32 (step_batch)
+constexpr int kRowWords = 32;
 constexpr int kMqaQkv = 2560;     // q (8 x 256) | k 256 | v 256
 constexpr int kIdxKw = 144;       // indexer wk 128 | weights_proj 4 | zero padding
 constexpr int kPfRowsPerPass = 128;
@@ -136,7 +137,8 @@ struct Nano::Rank {
     Mx8 qkv, wo, idx_wq;
     Kn idx_kw;
     const uint16_t *iq_w = nullptr, *iq_b = nullptr, *ik_w = nullptr, *ik_b = nullptr;
-    NanoMqaCache cache;
+    NanoMqaCache cache;                 // the selected slot's
+    std::vector<NanoMqaCache> caches;   // per slot
   };
   Mqa load_mqa(const std::string& p) const {
     Mqa a;
@@ -159,6 +161,9 @@ struct Nano::Rank {
     uint16_t* snap_conv = nullptr;
     float* state_all = nullptr;      // [7][12][64][128]: after each verify row but the last
     uint16_t* conv_all = nullptr;    // [7][3][8448]
+    // per slot (state, conv_state, snap_* above are the selected slot's)
+    std::vector<float*> st, snap_st;
+    std::vector<uint16_t*> cv, snap_cv;
   };
   Gdp load_gdp(const std::string& p) const {
     Gdp g;
@@ -188,6 +193,21 @@ struct Nano::Rank {
     Moe moe;
   } mtp;
 
+  std::vector<uint16_t*> snap_fins;  // per slot ([3072]; snap_fin is the selected slot's)
+  // Points the per-sequence buffers at slot s.
+  void bind(int s) {
+    for (auto& k : blk) {
+      if (!k.gdp.st.empty()) {
+        k.gdp.state = k.gdp.st[s], k.gdp.conv_state = k.gdp.cv[s];
+        k.gdp.snap_state = k.gdp.snap_st[s], k.gdp.snap_conv = k.gdp.snap_cv[s];
+      }
+      if (!k.mqa.caches.empty()) k.mqa.cache = k.mqa.caches[s];
+    }
+    mtp.mqa.cache = mtp.mqa.caches[s];
+    snap_fin = snap_fins[s];
+  }
+  const std::vector<int>* bs = nullptr;  // step_batch: the slot of every row (one sequence per row)
+
   // activations (M <= 8)
   float* S = nullptr;          // [8][3][3072]
   uint16_t* emb = nullptr;     // [8][3072] embedding rows of the step
@@ -205,6 +225,7 @@ struct Nano::Rank {
   int32_t* tok_dev = nullptr;      // [8] the step's tokens (verify: rows 1.. are the drafts)
   const uint32_t* ctl = nullptr;   // the sampler step and seed words
   int32_t* mtp_pos_dev = nullptr;  // [8] MTP positions
+  const LmRowParams* rows_dev = nullptr;  // [8] per-row sampling settings (step_batch)
   void* mqa_dec_ws = nullptr;
   void* moe_pf_ws = nullptr;  // moe_mxfp4_prefill, sized for `rows`
   void* mqa_pf_ws = nullptr;
@@ -357,6 +378,17 @@ struct Nano::Rank {
     a.conv_w = g.conv, a.A_log = g.A_log, a.dt_bias = g.dt_bias, a.o_norm = g.o_norm;
     a.state = g.state, a.conv_state = g.conv_state;
     a.y = core, a.ld_y = kGdpCore;
+    if (bs && M <= D::kMaxM) {  // a batch: every row continues a sequence of its own
+      for (int m = 0; m < M; ++m) {
+        GdpArgs b1 = a;
+        const size_t o = static_cast<size_t>(m) * kGdpProj;
+        b1.qkv = a.qkv + o, b1.gate = a.gate + o, b1.a = a.a + o, b1.bl = a.bl + o;
+        b1.state = g.st[(*bs)[m]], b1.conv_state = g.cv[(*bs)[m]];
+        b1.y = core + static_cast<size_t>(m) * kGdpCore;
+        gdp_decode(*q, GdpShape{1, kGdpHeads}, b1);
+      }
+      return;
+    }
     if (M > D::kMaxM) {
       a.workspace = gdp_ws;
       gdp_prefill(*q, GdpShape{M, kGdpHeads}, a);
@@ -382,6 +414,19 @@ struct Nano::Rank {
     in.ki = kiw, in.ldki = kIdxKw;
     in.wi = kiw + 128, in.ldwi = kIdxKw;
     in.k_norm_w = a.ik_w, in.k_norm_b = a.ik_b, in.eps = 1e-6f;
+    if (bs && M <= D::kMaxM) {  // a batch: row m attends over its own slot's cache at its position
+      for (int m = 0; m < M; ++m) {
+        NanoMqaDecode d;
+        d.T = 1, d.pos = pos_d + m, d.in = in, d.cache = a.caches[(*bs)[m]], d.scratch = mqa_dec_ws;
+        d.in.q = qkvb + static_cast<size_t>(m) * kMqaQkv, d.in.k = d.in.q + 2048, d.in.v = d.in.q + 2304;
+        d.in.qi = qi + static_cast<size_t>(m) * 512;
+        d.in.ki = kiw + static_cast<size_t>(m) * kIdxKw, d.in.wi = d.in.ki + 128;
+        d.out = core + static_cast<size_t>(m) * kMqaCore, d.ldo = kMqaCore;
+        if (const char* e = nano_mqa_decode_check(d); e && *e) throw std::runtime_error(std::string("Nano: nano_mqa_decode: ") + e);
+        nano_mqa_decode(*q, d);
+      }
+      return;
+    }
     if (M <= D::kMaxM) {
       NanoMqaDecode d;
       d.T = M, d.pos = pos_d, d.in = in, d.cache = a.cache, d.scratch = mqa_dec_ws, d.out = core, d.ldo = kMqaCore;
@@ -451,6 +496,9 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
   if (opt_.capacity < 64 || opt_.capacity % 64 || opt_.capacity > kNanoMaxCapacity)
     throw std::runtime_error("Nano: capacity " + std::to_string(opt_.capacity) + " must be a multiple of 64 in 64.." +
                              std::to_string(kNanoMaxCapacity));
+  if (opt_.slots < 1 || opt_.slots > D::kMaxM) throw std::runtime_error("Nano: slots must be 1..8");
+  seqs_.resize(opt_.slots);
+  s_ = &seqs_[0];
   if (opt_.prefill_chunk < 16 || opt_.prefill_chunk > 4096 || opt_.prefill_chunk % 8)
     throw std::runtime_error("Nano: prefill_chunk must be 16..4096, a multiple of 8");
   io::require_pack_set(pack_dir, "nano-95b-a7b");
@@ -492,17 +540,18 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
       if (blocks_[b].gdp) {
         k.gdp = R->load_gdp(p);
         if (opt_.fp8_in_proj) R->quantise_in_proj(k.gdp);
-        k.gdp.state = R->dev<float>(kGdpState);
-        k.gdp.conv_state = R->dev<uint16_t>(3 * kGdpC);
-        k.gdp.snap_state = R->dev<float>(kGdpState);
-        if (!R->snap_fin) R->snap_fin = R->dev<uint16_t>(D::kD);
-        k.gdp.snap_conv = R->dev<uint16_t>(3 * kGdpC);
+        for (int s = 0; s < opt_.slots; ++s) {
+          k.gdp.st.push_back(R->dev<float>(kGdpState));
+          k.gdp.cv.push_back(R->dev<uint16_t>(3 * kGdpC));
+          k.gdp.snap_st.push_back(R->dev<float>(kGdpState));
+          k.gdp.snap_cv.push_back(R->dev<uint16_t>(3 * kGdpC));
+        }
         k.gdp.state_all = R->dev<float>((D::kMaxM - 1) * kGdpState);
         k.gdp.conv_all = R->dev<uint16_t>((D::kMaxM - 1) * 3 * kGdpC);
       }
       else {
         k.mqa = R->load_mqa(p);
-        k.mqa.cache = R->new_cache(opt_.capacity, NanoKvFormat::Fp8);
+        for (int s = 0; s < opt_.slots; ++s) k.mqa.caches.push_back(R->new_cache(opt_.capacity, NanoKvFormat::Fp8));
       }
       if (blocks_[b].ffn == '.') continue;
       k.ffn_read = R->bf(p + "ffn_read"), k.ffn_write = R->bf(p + "ffn_write");
@@ -528,7 +577,10 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     mt.linear = R->mx8w("mtp.linear");
     if (mt.linear.K != D::kD || mt.linear.N != D::kD) throw std::runtime_error("Nano: mtp.linear shape");
     mt.mqa = R->load_mqa("mtp.");
-    mt.mqa.cache = R->new_cache(opt_.capacity, NanoKvFormat::Bf16);  // mtp.dsa.fp8_kv_cache is false
+    for (int s = 0; s < opt_.slots; ++s)  // mtp.dsa.fp8_kv_cache is false
+      mt.mqa.caches.push_back(R->new_cache(opt_.capacity, NanoKvFormat::Bf16));
+    for (int s = 0; s < opt_.slots; ++s) R->snap_fins.push_back(R->dev<uint16_t>(D::kD));
+    R->bind(0);
     mt.moe = R->load_moe("mtp.");
 
     const int M = std::max(D::kMaxM, opt_.prefill_chunk);
@@ -549,6 +601,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     R->pos_dev = R->in_dev + D::kMaxM;
     R->mtp_pos_dev = R->pos_dev;  // one call uses one of them
     R->ctl = reinterpret_cast<const uint32_t*>(R->in_dev + 2 * D::kMaxM);
+    R->rows_dev = reinterpret_cast<const LmRowParams*>(R->in_dev + kRowWords);
     R->capacity = opt_.capacity;
     {
       const size_t dn = nano_mqa_decode_scratch_bytes(opt_.capacity);
@@ -618,7 +671,7 @@ Nano::Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt)
     if (R->qtmp) sycl::free(R->qtmp, cl_.ctx), R->qtmp = nullptr;
     ranks_.push_back(std::move(R));
   }
-  reset();
+  for (int s = opt_.slots - 1; s >= 0; --s) select(s), reset();
   cl_.check_resident("NemoChonk Nano");
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -644,16 +697,27 @@ void Nano::reset() {
       }
     R->q->wait();
   }
-  pos_ = 0;
-  snap_pos_ = -1;
-  mtp_next_ = -1;
-  steps_ = 0;  // a request's seed then gives the same tokens every time
+  s_->pos = 0;
+  s_->snap_pos = -1;
+  s_->mtp_next = -1;
+  s_->snap_fin = false;
+  s_->last_rows = 1;
+  s_->steps = 0;  // a request's seed then gives the same tokens every time
+  if (fin_slot_ == cur_) fin_slot_ = -1;
+}
+
+void Nano::select(int slot) {
+  if (slot < 0 || slot >= static_cast<int>(seqs_.size())) throw std::runtime_error("Nano: no slot " + std::to_string(slot));
+  cur_ = slot;
+  s_ = &seqs_[slot];
+  for (auto& R : ranks_) R->bind(slot);
 }
 
 void Nano::mtp_fix(int32_t tok) {
-  if (!mtp_ || pos_ < 1 || mtp_next_ == tok) return;
-  mtp_step(&tok, 1, pos_ - 1, MtpIn::Target, last_rows_ - 1, nullptr);
-  mtp_next_ = tok;
+  // the row pairs the slot's last final hidden with tok: not there after another slot ran
+  if (!s_->mtp || s_->pos < 1 || s_->mtp_next == tok || fin_slot_ != cur_) return;
+  mtp_step(&tok, 1, s_->pos - 1, MtpIn::Target, s_->last_rows - 1, nullptr);
+  s_->mtp_next = tok;
 }
 
 void Nano::save_prefix() {
@@ -665,15 +729,16 @@ void Nano::save_prefix() {
         R->q->memcpy(g.snap_conv, g.conv_state, 3 * kGdpC * 2);
       }
   }
-  if (pos_ > 0)
-    for (auto& R : ranks_) R->q->memcpy(R->snap_fin, R->fin + static_cast<size_t>(last_rows_ - 1) * D::kD, D::kD * 2);
+  s_->snap_fin = s_->pos > 0 && fin_slot_ == cur_;
+  if (s_->snap_fin)
+    for (auto& R : ranks_) R->q->memcpy(R->snap_fin, R->fin + static_cast<size_t>(s_->last_rows - 1) * D::kD, D::kD * 2);
   for (auto& R : ranks_) R->q->wait();
-  snap_pos_ = pos_;
-  snap_mtp_next_ = mtp_next_;
+  s_->snap_pos = s_->pos;
+  s_->snap_mtp_next = s_->mtp_next;
 }
 
 bool Nano::restore_prefix() {
-  if (snap_pos_ < 0) return false;
+  if (s_->snap_pos < 0) return false;
   for (auto& R : ranks_) {
     for (int b = 0; b < D::kBlocks; ++b)
       if (blocks_[b].gdp) {
@@ -682,12 +747,16 @@ bool Nano::restore_prefix() {
         R->q->memcpy(g.conv_state, g.snap_conv, 3 * kGdpC * 2);
       }
   }
-  if (snap_pos_ > 0)
+  if (s_->snap_pos > 0 && s_->snap_fin) {
     for (auto& R : ranks_) R->q->memcpy(R->fin, R->snap_fin, D::kD * 2);
+    fin_slot_ = cur_;
+  } else if (fin_slot_ == cur_) {
+    fin_slot_ = -1;
+  }
   for (auto& R : ranks_) R->q->wait();
-  pos_ = snap_pos_;
-  last_rows_ = 1;
-  mtp_next_ = snap_mtp_next_;
+  s_->pos = s_->snap_pos;
+  s_->last_rows = 1;
+  s_->mtp_next = s_->snap_mtp_next;
   return true;
 }
 
@@ -706,13 +775,15 @@ std::vector<Nano::Scratch> Nano::rank0_scratch() const {
 sycl::queue& Nano::rank0_queue() const { return *ranks_[0]->q; }
 
 // Embedding rows from the host file mapping, or from an embedding span at the token's position.
-void Nano::embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out) const {
+void Nano::embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out,
+                      const std::vector<EmbedSpan>* spans) const {
+  if (!spans) spans = &s_->spans;
   const uint16_t* table = host_->get("tok_embeddings").as<uint16_t>();
   for (int m = 0; m < M; ++m) {
     if (tokens[m] < 0 || tokens[m] >= D::kVocab) throw std::runtime_error("Nano: token out of range");
     const uint16_t* src = table + static_cast<size_t>(tokens[m]) * D::kD;
     const int p = tok_pos0 + m;
-    for (const EmbedSpan& sp : spans_)
+    for (const EmbedSpan& sp : *spans)
       if (p >= sp.pos && p < sp.pos + sp.count) src = sp.rows + static_cast<size_t>(p - sp.pos) * D::kD;
     std::memcpy(out + static_cast<size_t>(m) * D::kD, src, D::kD * 2);
   }
@@ -735,7 +806,7 @@ void Nano::upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleP
     in_host_[D::kMaxM + m] = pos0 + m;
   }
   const uint64_t seed = sp ? sp->seed : 0;
-  in_host_[2 * D::kMaxM] = static_cast<int32_t>(static_cast<uint32_t>(steps_++));
+  in_host_[2 * D::kMaxM] = static_cast<int32_t>(static_cast<uint32_t>(s_->steps++));
   in_host_[2 * D::kMaxM + 1] = static_cast<int32_t>(static_cast<uint32_t>(seed));
   in_host_[2 * D::kMaxM + 2] = static_cast<int32_t>(static_cast<uint32_t>(seed >> 32));
   for (auto& R : ranks_) {
@@ -763,7 +834,7 @@ void Nano::run_graph(bool eager, const std::vector<float>& key, const std::funct
       break;
     }
   if (!g) {
-    if (graphs_.size() >= 128) graphs_.erase(graphs_.begin());  // bounded: every sampling setting records its own
+    if (graphs_.size() >= 256) graphs_.erase(graphs_.begin());  // bounded: every sampling setting records its own
     auto ng = std::make_unique<Graph>();
     ng->key = key;
     for (auto& R : ranks_) R->q->wait();
@@ -790,9 +861,10 @@ void Nano::allreduce(int r, int site, int M, const float* in, float* out, int n)
 
 void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
   if (n < 1) return;
-  if (pos_ + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
-  if (mtp_ && next < 0) throw std::runtime_error("Nano: prefill with the MTP layer needs the next token");
+  if (s_->pos + n > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  if (s_->mtp && next < 0) throw std::runtime_error("Nano: prefill with the MTP layer needs the next token");
   mtp_fix(tokens[0]);
+  fin_slot_ = cur_;  // from here on `fin` holds this slot's rows
   const int C = opt_.prefill_chunk;
   // Paired: passes of up to 2C rows as two micro-batches, so that one computes while the other's
   // partial crosses the link on the copy engines. Probes and core hooks take the kernel path, one
@@ -806,20 +878,20 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
     const int32_t nx = i + r < n ? tokens[i + r] : next;
     if (r <= D::kMaxM) {  // decode-sized tail: the step kernels
       use_mb(0, 0);
-      upload_embeddings(tokens + i, r, pos_);
-      upload_positions(pos_, r, false);  // decode kernels read device positions
+      upload_embeddings(tokens + i, r, s_->pos);
+      upload_positions(s_->pos, r, false);  // decode kernels read device positions
       for (int b = 0; b < D::kBlocks; ++b) run_block(b, r);
       ar_->end_step(0);  // the decode all-reduce sites: close the step (no head)
       ar_->end_step(1);
-      if (mtp_) {
+      if (s_->mtp) {
         std::vector<int32_t> t(tokens + i + 1, tokens + i + r);
         t.push_back(nx);
-        mtp_step(t.data(), r, pos_, MtpIn::Target, 0, nullptr);
+        mtp_step(t.data(), r, s_->pos, MtpIn::Target, 0, nullptr);
       }
       for (auto& R : ranks_) R->q->wait();
       ar_->check();
-      pos_ += r;
-      last_rows_ = r;
+      s_->pos += r;
+      s_->last_rows = r;
     } else {
       // A pass of more than C rows splits on the unpaired chunk grid (C rows at a time, then the
       // rest): long prompts give the same bits paired or not (unless a rest of at most 8 rows has to
@@ -845,7 +917,7 @@ void Nano::prefill(const int32_t* tokens, int n, int32_t next) {
     }
     i += r;
   }
-  mtp_next_ = mtp_ ? next : -1;
+  s_->mtp_next = s_->mtp ? next : -1;
 }
 
 // Per block the micro-batches take turns: A's phase A, B's phase A (while A's partial crosses), A's
@@ -858,13 +930,13 @@ void Nano::prefill_pass(const int32_t* tokens, const std::vector<int>& ns, int32
   const int rows = r0[nmb - 1] + ns[nmb - 1];
   for (int m = 0; m < nmb; ++m) {
     use_mb(m, r0[m]);
-    upload_embeddings(tokens + r0[m], ns[m], pos_ + r0[m]);
+    upload_embeddings(tokens + r0[m], ns[m], s_->pos + r0[m]);
   }
   for (int b = 0; b < D::kBlocks; ++b) {
     for (int m = 0; m < nmb; ++m) {
       use_mb(m, r0[m]);
       if (b > 0) phase_c(b - 1, ns[m], copy, m);
-      phase_a(b, ns[m], pos_ + r0[m], copy, m);
+      phase_a(b, ns[m], s_->pos + r0[m], copy, m);
     }
     for (int m = 0; m < nmb; ++m) {
       use_mb(m, r0[m]);
@@ -876,23 +948,24 @@ void Nano::prefill_pass(const int32_t* tokens, const std::vector<int>& ns, int32
     phase_c(D::kBlocks - 1, ns[m], copy, m);
   }
   use_mb(0, 0);
-  if (mtp_)  // MTP rows: (token i + 1, the final hidden of row i), fin rows of the whole pass
+  if (s_->mtp)  // MTP rows: (token i + 1, the final hidden of row i), fin rows of the whole pass
     for (int m = 0; m < nmb; ++m) {
       std::vector<int32_t> t(tokens + r0[m] + 1, tokens + r0[m] + ns[m]);
       t.push_back(r0[m] + ns[m] < rows ? tokens[r0[m] + ns[m]] : next);
-      mtp_step(t.data(), ns[m], pos_ + r0[m], MtpIn::Target, r0[m], nullptr);
+      mtp_step(t.data(), ns[m], s_->pos + r0[m], MtpIn::Target, r0[m], nullptr);
     }
   for (auto& R : ranks_) R->q->wait();
   if (pcx_) pcx_->wait();
   par_->check();
   ar_->check();
-  pos_ += rows;
-  last_rows_ = rows;
+  s_->pos += rows;
+  s_->last_rows = rows;
 }
 
 void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams* sp) {
-  if (!mtp_) throw std::runtime_error("Nano: spec_start needs set_mtp(true) before the prompt");
-  if (pos_ < 1) throw std::runtime_error("Nano: spec_start needs a prompt");
+  if (!s_->mtp) throw std::runtime_error("Nano: spec_start needs set_mtp(true) before the prompt");
+  if (s_->pos < 1) throw std::runtime_error("Nano: spec_start needs a prompt");
+  if (fin_slot_ != cur_) throw std::runtime_error("Nano: spec_start needs a step() of this slot first");
   spec_cfg_ = cfg;
   spec_cfg_.drafts = std::clamp(cfg.drafts, 0, 3);
   spec_sample_ = sp && !sp->greedy();
@@ -900,13 +973,13 @@ void Nano::spec_start(int32_t first, const SpecConfig& cfg, const LmSampleParams
   spec_stats_ = {};
   pend_ = first;
   // MTP row pos - 1: (first, the last step's final hidden) -> the first draft
-  mtp_step(&first, 1, pos_ - 1, MtpIn::Target, last_rows_ - 1, &d1_);
-  mtp_next_ = first;
+  mtp_step(&first, 1, s_->pos - 1, MtpIn::Target, s_->last_rows - 1, &d1_);
+  s_->mtp_next = first;
   m_row_ = 0;
 }
 
 void Nano::spec_cycle(std::vector<int32_t>& out) {
-  const int P = pos_;
+  const int P = s_->pos;
   const int k = std::min(spec_cfg_.drafts, opt_.capacity - P - 1);
   int32_t toks[D::kMaxM];
   toks[0] = pend_;
@@ -935,7 +1008,7 @@ void Nano::spec_cycle(std::vector<int32_t>& out) {
           R->q->memcpy(g.conv_state, g.conv_all + static_cast<size_t>(j) * 3 * kGdpC, 3 * kGdpC * 2);
         }
   }
-  pos_ = P + j + 1;
+  s_->pos = P + j + 1;
   for (int i = 0; i <= j; ++i) out.push_back(o[i]);
   // MTP rows P .. P + j, teacher-forced: (o_i, the target's hidden of row i); the last row's draft
   // starts the next cycle
@@ -948,7 +1021,7 @@ void Nano::spec_cycle(std::vector<int32_t>& out) {
   d1_ = dr[j];
   m_row_ = j;
   pend_ = o[j];
-  mtp_next_ = o[j];
+  s_->mtp_next = o[j];
   spec_stats_.cycles++;
   spec_stats_.drafted += k;
   spec_stats_.accepted += j;
@@ -959,7 +1032,7 @@ void Nano::spec_cycle(std::vector<int32_t>& out) {
 }
 
 void Nano::run_block(int b, int M) {
-  phase_a(b, M, pos_, false, 0);
+  phase_a(b, M, s_->pos, false, 0);
   phase_b(b, M, false, 0);
   phase_c(b, M, false, 0);
 }
@@ -1116,6 +1189,7 @@ void Nano::submit_head(int M, const uint16_t* const* hidden, const LmSampleParam
   sp.step = 0, sp.seed = 0;  // both from the input block (one graph serves every step and seed)
   for (auto& R : ranks_) {
     sp.step_dev = R->ctl, sp.seed_dev = R->ctl + 1;
+    sp.rows = R->bs ? R->rows_dev : nullptr;
     LmCandArgs ca;
     ca.M = M, ca.N = D::kVocabRank, ca.logits = R->logits, ca.ld = D::kVocabRank, ca.id_base = R->r * D::kVocabRank;
     ca.record = rec_[R->r], ca.workspace = R->cand_ws;
@@ -1126,6 +1200,7 @@ void Nano::submit_head(int M, const uint16_t* const* hidden, const LmSampleParam
   for (auto& R : ranks_) {
     LmSampleParams spr = sp;
     spr.step_dev = R->ctl, spr.seed_dev = R->ctl + 1;
+    spr.rows = R->bs ? R->rows_dev : nullptr;
     if (verify_rows_ > 0 && !sp.greedy()) spr.draft = R->tok_dev + 1, spr.n_draft = verify_rows_;  // row m's draft: token m + 1
     lm_sample(*R->q, M, rec_[0], rec_[1], spr, R->sampled, R->sflags);
     ar_->end_step(R->r);
@@ -1142,31 +1217,95 @@ void Nano::finish(int M, int32_t* out_tokens) {
 
 void Nano::step(const int32_t* tokens, int M, int32_t* out_tokens, float* logits, const LmSampleParams* sp) {
   if (M < 1 || M > D::kMaxM) throw std::runtime_error("Nano: M must be 1..8");
-  if (pos_ + M > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  if (s_->pos + M > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
   LmSampleParams s;
   if (sp) s = *sp;
   else s.temperature = 0.0f;
   const bool verify_step = ranks_[0]->verify;
   if (!verify_step) mtp_fix(tokens[0]);  // the MTP row before this step pairs its hidden with tokens[0]
-  upload_inputs(tokens, M, pos_, &s);
-  last_rows_ = M;
+  fin_slot_ = cur_;
+  upload_inputs(tokens, M, s_->pos, &s);
+  s_->last_rows = M;
   const uint16_t* hid[2] = {ranks_[0]->fin, ranks_[1]->fin};
   if (logits) {
     submit_trunk(M, s);
     head(M, hid, out_tokens, logits, sp);
   } else {
     const bool verify = ranks_[0]->verify;
-    run_graph(probe_ || core_, {0.f, float(M), float(verify), float(verify_rows_), s.temperature, s.top_p, float(s.top_k), s.min_p},
+    run_graph(probe_ || core_,
+              {0.f, float(M), float(verify), float(verify_rows_), s.temperature, s.top_p, float(s.top_k), s.min_p, float(cur_)},
               [&] {
                 submit_trunk(M, s);
                 submit_head(M, hid, s);
               });
     finish(M, out_tokens);
   }
-  if (mtp_ && !verify_step && M > 1)  // MTP rows of this step's rows but the last (its token comes later)
-    mtp_step(tokens + 1, M - 1, pos_, MtpIn::Target, 0, nullptr);
-  pos_ += M;
-  if (!verify_step) mtp_next_ = -1;
+  if (s_->mtp && !verify_step && M > 1)  // MTP rows of this step's rows but the last (its token comes later)
+    mtp_step(tokens + 1, M - 1, s_->pos, MtpIn::Target, 0, nullptr);
+  s_->pos += M;
+  if (!verify_step) s_->mtp_next = -1;
+}
+
+void Nano::step_batch(const int* slots, const int32_t* tokens, int B, int32_t* out, const LmSampleParams* sp) {
+  if (B < 1 || B > D::kMaxM) throw std::runtime_error("Nano: step_batch of 1..8 rows");
+  if (probe_ || core_) throw std::runtime_error("Nano: step_batch runs without probes and core hooks");
+  batch_.assign(slots, slots + B);
+  for (int m = 0; m < B; ++m) {
+    if (slots[m] < 0 || slots[m] >= static_cast<int>(seqs_.size())) throw std::runtime_error("Nano: step_batch slot");
+    for (int j = 0; j < m; ++j)
+      if (slots[j] == slots[m]) throw std::runtime_error("Nano: step_batch needs different slots");
+    if (seqs_[slots[m]].pos + 1 > opt_.capacity) throw std::runtime_error("Nano: sequence exceeds capacity");
+  }
+  // inputs: tokens, positions, per-row sampling settings and embedding rows of every row's slot
+  for (auto& R : ranks_) R->q->wait();  // in_host_ may still feed an earlier copy
+  std::memset(in_host_, 0, kInWords * 4);
+  uint16_t* rows = reinterpret_cast<uint16_t*>(in_host_ + kInWords);
+  LmRowParams* rp = reinterpret_cast<LmRowParams*>(in_host_ + kRowWords);
+  bool any_sample = false, need_sum = false;
+  for (int m = 0; m < B; ++m) {
+    Seq& q = seqs_[slots[m]];
+    embed_rows(tokens + m, 1, q.pos, rows + static_cast<size_t>(m) * D::kD, &q.spans);
+    in_host_[m] = tokens[m];
+    in_host_[D::kMaxM + m] = q.pos;
+    const LmSampleParams& p = sp[m];
+    LmRowParams& r = rp[m];
+    r.temperature = p.greedy() ? 0.0f : p.temperature;
+    r.top_p = p.top_p, r.min_p = p.min_p, r.top_k = p.top_k;
+    r.seed_lo = static_cast<uint32_t>(p.seed), r.seed_hi = static_cast<uint32_t>(p.seed >> 32);
+    r.step = static_cast<uint32_t>(q.steps++);
+    any_sample |= !p.greedy();
+    need_sum |= !p.greedy() && p.top_k <= 0;
+  }
+  for (auto& R : ranks_) {
+    R->q->memcpy(R->in_dev, in_host_, kInWords * 4);
+    R->q->memcpy(R->emb, rows, static_cast<size_t>(B) * D::kD * 2);
+  }
+  // the scalar settings cover every row (lm_sample.h: LmSampleParams::rows)
+  LmSampleParams all;
+  all.temperature = any_sample ? 1.0f : 0.0f;
+  all.top_k = need_sum ? 0 : 20;
+  std::vector<float> key = {2.f, float(B), float(any_sample), float(need_sum)};
+  for (int m = 0; m < B; ++m) key.push_back(float(slots[m]));
+  const uint16_t* hid[2] = {ranks_[0]->fin, ranks_[1]->fin};
+  for (auto& R : ranks_) R->bs = &batch_;
+  fin_slot_ = -1;
+  try {
+    run_graph(false, key, [&] {
+      submit_trunk(B, all);
+      submit_head(B, hid, all);  // per-row settings while the ranks' bs is set
+    });
+  } catch (...) {
+    for (auto& R : ranks_) R->bs = nullptr;
+    throw;
+  }
+  for (auto& R : ranks_) R->bs = nullptr;
+  finish(B, out);
+  for (int m = 0; m < B; ++m) {
+    Seq& q = seqs_[slots[m]];
+    q.pos += 1;
+    q.last_rows = 1;
+    q.mtp_next = -1;
+  }
 }
 
 void Nano::submit_trunk(int M, const LmSampleParams&) {
@@ -1189,6 +1328,7 @@ void Nano::mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_ro
   if (head_on && M > D::kMaxM) throw std::runtime_error("Nano: mtp_step drafts for at most 8 rows");
   mtp_pos0_ = pos0;
   if (in == MtpIn::Host && !host_hidden) throw std::runtime_error("Nano: mtp_step(Host) needs host_hidden");
+  if (in == MtpIn::Target && fin_slot_ != cur_) throw std::runtime_error("Nano: mtp_step(Target) after another slot ran");
   LmSampleParams greedy;
   greedy.temperature = 0.0f;
   // MTP row m (position pos0 + m) embeds the token of position pos0 + m + 1
@@ -1209,7 +1349,7 @@ void Nano::mtp_step(const int32_t* tokens, int M, int pos0, MtpIn in, int src_ro
     return;
   }
   run_graph(probe_ || core_ || M > D::kMaxM || in == MtpIn::Host,
-            {1.f, float(M), float(int(in)), float(src_row), float(head_on)}, [&] {
+            {1.f, float(M), float(int(in)), float(src_row), float(head_on), float(cur_)}, [&] {
               submit_mtp(M, in, src_row, pos0, head_on);
               if (head_on) {
                 const uint16_t* hid[2] = {ranks_[0]->m_out, ranks_[1]->m_out};

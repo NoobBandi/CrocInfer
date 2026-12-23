@@ -35,6 +35,16 @@ namespace crocinfer {
 constexpr int kLmCand = 64;
 constexpr int kLmRecordWords = 4 + 2 * kLmCand;  // max, sumexp, count, flags, values[C], ids[C]
 
+// One row's sampling settings in device memory (batched decode: every row is another sequence with
+// its own request settings). 32 bytes.
+struct LmRowParams {
+  float temperature = 1.0f, top_p = 0.95f, min_p = 0.0f;
+  int32_t top_k = 20;
+  uint32_t seed_lo = 0, seed_hi = 0;
+  uint32_t step = 0;  // the sequence's decode step counter
+  uint32_t pad = 0;
+};
+
 struct LmSampleParams {
   float temperature = 1.0f;  // <= 0: greedy (argmax, ties to the lower id)
   int top_k = 20;            // <= 0: disabled
@@ -55,6 +65,12 @@ struct LmSampleParams {
   // distributed as p and equals the draft exactly when the draft is accepted.
   const int32_t* draft = nullptr;
   int n_draft = 0;
+  // Optional per-row settings [M] (device): row m then samples with rows[m] (temperature, top_k,
+  // top_p, min_p, seed, step) and its random draw does not depend on m, so a sequence draws the same
+  // numbers in any row of a batch. The scalar settings must still cover every row: temperature > 0
+  // when any row samples (the candidate lists are built), top_k <= 0 when any row has top-k disabled
+  // (the full-vocab sums are kept). Not with draft.
+  const LmRowParams* rows = nullptr;
   bool greedy() const { return temperature <= 0.0f; }
 };
 

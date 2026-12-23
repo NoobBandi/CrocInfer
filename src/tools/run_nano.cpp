@@ -19,7 +19,12 @@
 //       prefill() of a prompt of N tokens (the text file's tokens, repeated), best of two runs; with
 //       --spec > 0 (the default) the MTP layer's cache rows are written too, as crocinfer-serve does.
 //       Runs before --bench-prompts when both are given.
-//   Common: --capacity 8192 (a multiple of 64; prompt + output must fit), --prefill-chunk 1024.
+//   crocinfer-run --packs DIR --model DIR --bench-prompts DIR --batch-check N [--slots 4]
+//       Batched decoding: every slot (--slots, 2..8) takes one of the prompts (cycling, each with
+//       its own system line), and runs N decode steps alone, then again together in step_batch;
+//       slot 0 decodes greedily, the others sample (--temperature ..., seed 100 + slot). The two
+//       runs must give the same tokens; prints the step times.
+//   Common: --capacity 8192 (per slot) (a multiple of 64; prompt + output must fit), --prefill-chunk 1024.
 //
 // Sampling defaults are the model card's: temperature 1, top-p 1, min-p 0.005 (no top-k);
 // --greedy is temperature 0. Speculation never changes greedy output (checked against plain
@@ -159,6 +164,56 @@ void print_text(const tok::MistralChat& chat, const std::vector<int32_t>& toks) 
   flush_answer();
   if (any_think) std::printf("--- reasoning\n%s\n", tk.decode(reasoning).c_str());
   std::printf("--- answer\n%s\n", ans_text.c_str());
+}
+
+int batch_check(Nano& nano, const std::vector<std::vector<int32_t>>& prompts, int n, const LmSampleParams& base) {
+  const int S = nano.slots();
+  std::vector<LmSampleParams> sp(S, base);
+  sp[0].temperature = 0.0f;
+  for (int s = 1; s < S; ++s) sp[s].seed = 100 + s;
+  // the prompt, then its first token from a step of the slot alone
+  auto start = [&](int s) {
+    const auto& ids = prompts[s];
+    nano.select(s);
+    nano.reset();
+    nano.set_mtp(false);
+    nano.prefill(ids.data(), static_cast<int>(ids.size()) - 1);
+    int32_t t;
+    nano.step(&ids.back(), 1, &t, nullptr, &sp[s]);
+    return t;
+  };
+  std::vector<std::vector<int32_t>> alone(S), batch(S);
+  double t_alone = 0, t_batch = 0;
+  for (int s = 0; s < S; ++s) {
+    int32_t t = start(s);
+    alone[s].push_back(t);
+    const auto t0 = clk::now();
+    for (int i = 1; i < n; ++i) nano.step(&t, 1, &t, nullptr, &sp[s]), alone[s].push_back(t);
+    t_alone += secs(t0, clk::now());
+  }
+  std::vector<int> slots(S);
+  std::vector<int32_t> tok(S), out(S);
+  for (int s = 0; s < S; ++s) slots[s] = s, tok[s] = start(s), batch[s].push_back(tok[s]);
+  const auto t0 = clk::now();
+  for (int i = 1; i < n; ++i) {
+    nano.step_batch(slots.data(), tok.data(), S, out.data(), sp.data());
+    for (int s = 0; s < S; ++s) tok[s] = out[s], batch[s].push_back(out[s]);
+  }
+  t_batch = secs(t0, clk::now());
+  int bad = 0;
+  for (int s = 0; s < S; ++s) {
+    int first = -1;
+    for (int i = 0; i < n && first < 0; ++i)
+      if (alone[s][i] != batch[s][i]) first = i;
+    std::printf("slot %d (%s, prompt %zu tokens): %s\n", s, s == 0 ? "greedy" : "sampled", prompts[s].size(),
+                first < 0 ? "same tokens" : ("differs from token " + std::to_string(first)).c_str());
+    bad += first >= 0;
+  }
+  const double ms_alone = 1e3 * t_alone / (S * (n - 1)), ms_batch = 1e3 * t_batch / (n - 1);
+  std::printf("alone %.2f ms/token (%.1f tok/s); batch of %d: %.2f ms/step, %.1f tok/s in all (%.2fx)\n", ms_alone,
+              1e3 / ms_alone, S, ms_batch, S * 1e3 / ms_batch, S * ms_alone / ms_batch);
+  std::printf(bad ? "FAILED\n" : "ALL OK\n");
+  return bad ? 1 : 0;
 }
 
 int decode_bench(Nano& nano, int n, int M) {
@@ -342,12 +397,24 @@ int run_nano(int argc, char** argv) {
   model::NanoOptions opt;
   opt.capacity = std::stoi(arg(argc, argv, "--capacity", "8192"));
   opt.prefill_chunk = std::stoi(arg(argc, argv, "--prefill-chunk", std::to_string(opt.prefill_chunk)));
+  const int batch_n = std::stoi(arg(argc, argv, "--batch-check", "0"));
+  if (batch_n > 0) opt.slots = std::stoi(arg(argc, argv, "--slots", "4"));
   Nano nano(cl, packs, opt);
   std::printf("NemoChonk Nano: loaded in %.1f s (capacity %d; %s)\n", nano.load_seconds(), opt.capacity,
               cl.free_summary().c_str());
   std::fflush(stdout);
 
   if (dec_n > 0) return decode_bench(nano, dec_n, std::stoi(arg(argc, argv, "--decode-m", "1")));
+  if (batch_n > 0) {
+    if (opt.slots < 2 || prompts.empty()) throw std::runtime_error("--batch-check needs --slots 2..8 and prompts");
+    std::vector<std::vector<int32_t>> ps;
+    for (int s = 0; s < opt.slots; ++s) {  // the prompts in turn, each slot with a system line of its own
+      const auto& text = bench_dir.empty() ? std::string("Hello") : bench_prompts(bench_dir)[s % prompts.size()].second;
+      ps.push_back(render_prompt(*chat, "You are assistant number " + std::to_string(s) + ".", text,
+                                 arg(argc, argv, "--reasoning-effort", "high")));
+    }
+    return batch_check(nano, ps, batch_n, sp);
+  }
   if (!pf_sizes.empty()) {
     prefill_bench(nano, *tk, parse_int_list(pf_sizes), arg(argc, argv, "--text-file", "bench/prompts/prefill.txt"), max_spec > 0,
                   opt.capacity);

@@ -303,6 +303,42 @@ int check(sycl::queue& q) {
     sycl::free(draft, q);
   }
   upload_logits(d, lg);
+
+  // 5. per-row settings (batched decode): row m samples with rows[m] and draws as row 0 would, so
+  //    it must match the reference of its own settings at m = 0, greedy rows included
+  {
+    const int nc = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
+    crocinfer::LmRowParams* rows = sycl::malloc_device<crocinfer::LmRowParams>(M, q);
+    int bad = 0, n = 0, approx = 0;
+    for (uint32_t step = 0; step < 40; ++step) {
+      std::vector<crocinfer::LmRowParams> hr(M);
+      std::vector<crocinfer::LmSampleParams> rp(M);
+      for (int m = 0; m < M; ++m) {
+        const Case& c = cases[(m * 5 + step) % nc];
+        const uint64_t seed = 0x1234567890ull * (m + 1);
+        hr[m] = {c.T, c.p, c.min_p, c.k, static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32), step + 7 * m, 0};
+        rp[m].temperature = c.T, rp[m].top_k = c.k, rp[m].top_p = c.p, rp[m].min_p = c.min_p;
+        rp[m].seed = seed, rp[m].step = step + 7 * m;
+      }
+      q.memcpy(rows, hr.data(), M * sizeof(hr[0])).wait();
+      crocinfer::LmSampleParams p{};
+      p.temperature = 1.0f, p.top_k = 0, p.rows = rows;  // cover every row: candidates and sums
+      d.run(p);
+      auto tok = tu::download(q, d.tok, M);
+      auto fl = tu::download(q, d.fl, M);
+      for (int m = 0; m < M; ++m) {
+        int kept = 0;
+        const int ref = ref_sample(&lg[static_cast<size_t>(m) * V], ords[m], rp[m], 0, &kept);
+        approx += fl[m] & 1u;
+        if (!(fl[m] & 1u)) bad += tok[m] != ref;
+        ++n;
+      }
+    }
+    sycl::free(rows, q);
+    std::printf("per-row settings: %d / %d tokens differ from the reference (exact-flagged), %d flagged approximate\n",
+                bad, n, approx);
+    ok &= bad == 0;
+  }
   std::printf(ok ? "ALL OK\n" : "FAILED\n");
   return ok ? 0 : 1;
 }

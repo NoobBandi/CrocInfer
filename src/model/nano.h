@@ -23,8 +23,13 @@
 // chunks of up to NanoOptions::prefill_chunk rows on the DPAS GEMM, the grouped MXFP4 MoE and the
 // chunked GDP / sparse MQA kernels. Speculative decoding (spec_start / spec_cycle) drafts with the
 // MTP layer and rolls the GDP states back to the accepted prefix; save_prefix / restore_prefix keep
-// one prefix snapshot. set_core() lets a check supply a mixer core (the wo input) in place of the
+// one prefix snapshot per slot. set_core() lets a check supply a mixer core (the wo input) in place of the
 // engine's, and set_probe() reads intermediate tensors; both force eager calls.
+//
+// Slots (NanoOptions::slots): every slot is a sequence of its own with its caches, recurrent states,
+// position and prefix snapshot. The single-sequence calls act on the selected slot (select());
+// step_batch() runs one decode row of each of up to 8 slots in one step, with per-row sampling
+// settings. Rows of a batch give the same tokens as the same rows run alone.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -54,7 +59,8 @@ struct NanoDims {
 };
 
 struct NanoOptions {
-  int capacity = 8192;       // a multiple of 64, at most kNanoMaxCapacity (1M + 1024)
+  int capacity = 8192;       // per slot: a multiple of 64, at most kNanoMaxCapacity (1M + 1024)
+  int slots = 1;             // sequences held at once (1..8)
   int prefill_chunk = 1024;
   // Quantise the GDP in_proj (bf16 in the checkpoint, 57 MB per block and rank, a third of a decode
   // step's bytes) to MXFP8 at load time, all but its decay / beta columns.
@@ -82,8 +88,20 @@ class Nano {
   Nano(rt::Cluster& cl, const std::string& pack_dir, const NanoOptions& opt = {});
   ~Nano();
 
-  void reset();
-  int position() const { return pos_; }
+  // The slot the single-sequence calls below act on (0 .. slots - 1; 0 after loading).
+  void select(int slot);
+  int slot() const { return cur_; }
+  int slots() const { return static_cast<int>(seqs_.size()); }
+
+  // One decode step of B = 1..8 different slots: row m runs tokens[m] at the position of slot
+  // slots[m] and advances it; out[m] gets its next token, sampled with sp[m] (each slot counts its
+  // own sampler steps, so a row draws the same numbers as when its slot runs alone). No MTP rows:
+  // a slot that drafts again afterwards first needs a step() of its own (spec_start needs the
+  // final hidden of its last step).
+  void step_batch(const int* slots, const int32_t* tokens, int B, int32_t* out, const LmSampleParams* sp);
+
+  void reset();  // the selected slot
+  int position() const { return s_->pos; }
 
   // Prefix snapshot: save_prefix() copies the sequence state at position() (the GDP recurrent and
   // conv states, ~14 MB per card) on the devices; restore_prefix() returns to it. The KV and indexer
@@ -91,7 +109,7 @@ class Nano {
   // at or above it. One snapshot; restore_prefix() is false when there is none.
   void save_prefix();
   bool restore_prefix();
-  int prefix_position() const { return snap_pos_; }
+  int prefix_position() const { return s_->snap_pos; }
 
   // Runs tokens[0..M) at positions position() .. position()+M-1 and advances position(). Writes the
   // next token of every row to out_tokens (may be null): sampled on the device with sp (null:
@@ -112,7 +130,7 @@ class Nano {
   // out: drafts from the MTP chain, one verify step of the target over [pending, drafts], the
   // longest agreeing prefix plus the target's own next token. Sampling (sp non-null, temperature > 0)
   // is exact speculative sampling (lm_sample's draft rows); greedy otherwise.
-  void set_mtp(bool on) { mtp_ = on; }
+  void set_mtp(bool on) { s_->mtp = on; }
   // SYCL graphs for decode steps and MTP drafts (default on; probes, core hooks and host logits run
   // eagerly).
   void set_graphs(bool on) { use_graphs_ = on; }
@@ -146,7 +164,7 @@ class Nano {
     int pos = 0, count = 0;
     const uint16_t* rows = nullptr;
   };
-  void set_embed_spans(std::vector<EmbedSpan> s) { spans_ = std::move(s); }
+  void set_embed_spans(std::vector<EmbedSpan> s) { s_->spans = std::move(s); }
 
   // Device buffers of card 0 that only a prompt's run uses (the MQA and MoE prefill workspaces), lent
   // to work that runs between requests on rank 0's queue (the vision encoder). zero_after: the
@@ -189,9 +207,9 @@ class Nano {
   // decode-sized calls: tokens, positions, the sampler's step and seed, embeddings, in one upload
   // tok_pos0: absolute position of tokens[0] for the embedding spans (-1: pos0; MTP rows: pos0 + 1)
   void upload_inputs(const int32_t* tokens, int M, int pos0, const LmSampleParams* sp, int tok_pos0 = -1);
-  void embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out) const;
+  void embed_rows(const int32_t* tokens, int M, int tok_pos0, uint16_t* out,
+                  const std::vector<EmbedSpan>* spans = nullptr) const;
   void upload_embeddings(const int32_t* tokens, int M, int tok_pos0);  // > 8 rows: into both ranks' emb
-  std::vector<EmbedSpan> spans_;
   void head(int M, const uint16_t* const* hidden, int32_t* out_tokens, float* logits, const LmSampleParams* sp);
   void submit_head(int M, const uint16_t* const* hidden, const LmSampleParams& sp, bool draft = false);
   void finish(int M, int32_t* out_tokens);  // waits; the sampled tokens of the last head
@@ -202,7 +220,8 @@ class Nano {
   void run_graph(bool eager, const std::vector<float>& key, const std::function<void()>& body);
   std::vector<std::unique_ptr<Graph>> graphs_;
   bool use_graphs_ = true;
-  int32_t* in_host_ = nullptr;       // host USM [32] words + [8][3072] bf16 embedding rows
+  int32_t* in_host_ = nullptr;       // host USM [kInWords] words + [8][3072] bf16 embedding rows
+  std::vector<int> batch_;           // during step_batch: the slot of every row
   rt::Cluster& cl_;
   NanoOptions opt_;
   std::vector<Block> blocks_;
@@ -218,23 +237,32 @@ class Nano {
   int pf_min_split_ = 256;   // rows per micro-batch below which a pass stays whole (CROCINFER_PF_MIN_SPLIT)
   NanoProbe probe_;
   NanoCore core_;
-  int pos_ = 0;
-  int snap_pos_ = -1;
-  int32_t mtp_next_ = -1;            // token paired into MTP row position() - 1 (-1: that row is not written)
-  int32_t snap_mtp_next_ = -1;
+  // A slot's host-side state (its device buffers are per slot in every Rank).
+  struct Seq {
+    int pos = 0;
+    int snap_pos = -1;
+    int32_t mtp_next = -1;           // token paired into MTP row pos - 1 (-1: that row is not written)
+    int32_t snap_mtp_next = -1;
+    bool snap_fin = false;           // the snapshot holds the final hidden of its last row
+    bool mtp = false;
+    int last_rows = 1;               // rows of the slot's last step()
+    uint64_t steps = 0;              // sampler step counter
+    std::vector<EmbedSpan> spans;
+  };
+  std::vector<Seq> seqs_;
+  Seq* s_ = nullptr;                 // the selected slot's
+  int cur_ = 0;
+  int fin_slot_ = -1;                // slot whose last rows the ranks' `fin` holds (-1: a batch's or none)
   void mtp_fix(int32_t tok);         // (re)writes MTP row position() - 1 for the token after it
   int mtp_pos0_ = 0;                 // MTP position of row 0 of the running mtp_step
-  bool mtp_ = false;
   // speculative state
   int32_t pend_ = 0, d1_ = 0;        // the pending token (not yet run) and the first draft after it
   int m_row_ = 0;                    // row of the MTP output hidden that d1_ came from
   int verify_rows_ = 0;              // > 0 during a verify step: rows with a draft
-  int last_rows_ = 1;                // rows of the last step()
   SpecConfig spec_cfg_;
   LmSampleParams spec_sp_;
   bool spec_sample_ = false;
   SpecStats spec_stats_;
-  uint64_t steps_ = 0;               // sampler step counter
   uint32_t* rec_[2] = {};            // host USM candidate records [8][kLmRecordWords] per rank
   int32_t* tok_host_ = nullptr;      // host USM [8] sampled tokens
   double load_s_ = 0;

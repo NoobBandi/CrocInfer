@@ -119,7 +119,14 @@ struct BlockParams {
   int ld, N, NB, C, id_base;
   float temp;
   int need_sum;  // the full-vocab sum exp is only used when top-k is disabled
+  const CROCINFER_GLOBAL LmRowParams* rows;  // per-row temperature (null: temp)
 };
+
+inline float row_temp(const CROCINFER_GLOBAL LmRowParams* rows, int m, float temp) {
+  if (!rows) return temp;
+  const float t = rows[m].temperature;
+  return t > 0.0f ? t : 1.0f;
+}
 
 // One work-group per (token row, block of kBlk logits): the block's top C (or top 1), its max and
 // sum exp((v - max) / T).
@@ -161,9 +168,10 @@ struct BlockKernel {
     const float mx = key_value(top);
     float sum = 0.0f;
     if (p.need_sum) {  // uniform branch
+      const float T = row_temp(p.rows, m, p.temp);
       float se = 0.0f;
 #pragma unroll
-      for (int e = 0; e < VPL; ++e) se += k[e] ? sycl::exp((v[e] - mx) / p.temp) : 0.0f;
+      for (int e = 0; e < VPL; ++e) se += k[e] ? sycl::exp((v[e] - mx) / T) : 0.0f;
       sum = wg_sum(it, se, reinterpret_cast<CROCINFER_LOCAL float*>(red));
     }
     select_top<VPL>(it, k, p.C, red, keys + kLmCand, keys);
@@ -182,6 +190,7 @@ struct RankParams {
   int NB, C;
   float temp;
   int need_sum;
+  const CROCINFER_GLOBAL LmRowParams* rows;
 };
 
 // One work-group per token row: merges the blocks' candidates into the rank's record.
@@ -219,10 +228,11 @@ struct RankKernel {
     const float mx = key_value(wg_max(it, bm == -std::numeric_limits<float>::infinity() ? 0u : sort_key(bm, 0), red));
     float sum = 0.0f;
     if (p.need_sum) {
+      const float T = row_temp(p.rows, m, p.temp);
       float se = 0.0f;
       for (int s = l; s < p.NB; s += kWg) {
         const size_t r = static_cast<size_t>(m) * p.NB + s;
-        se += p.ws.bsum[r] * sycl::exp((p.ws.bmax[r] - mx) / p.temp);
+        se += p.ws.bsum[r] * sycl::exp((p.ws.bmax[r] - mx) / T);
       }
       sum = wg_sum(it, se, reinterpret_cast<CROCINFER_LOCAL float*>(red));
     }
@@ -267,6 +277,7 @@ struct SampleParams {
   const CROCINFER_GLOBAL uint32_t* seed_dev;
   const CROCINFER_GLOBAL int32_t* draft;
   int n_draft;
+  const CROCINFER_GLOBAL LmRowParams* rows;
 };
 
 // One work-group of 2 * kLmCand lanes per token row: merge the two sorted candidate lists (rank of
@@ -313,34 +324,48 @@ struct SampleKernel {
     slm_barrier(it);
     if (l != 0) return;
     const int n = na + nb;
-    if (p.temp <= 0.0f) {
+    float temp = p.temp, top_p = p.top_p, min_p = p.min_p;
+    int top_k = p.top_k;
+    uint64_t seed, step;
+    int rng_row = m;
+    if (p.rows) {
+      const LmRowParams rp = p.rows[m];
+      temp = rp.temperature, top_p = rp.top_p, min_p = rp.min_p, top_k = rp.top_k;
+      seed = static_cast<uint64_t>(rp.seed_hi) << 32 | rp.seed_lo;
+      step = rp.step;
+      rng_row = 0;
+    } else {
+      step = p.step + (p.step_dev ? static_cast<uint64_t>(*p.step_dev) : 0u);
+      seed = p.seed ^ (p.seed_dev ? (static_cast<uint64_t>(p.seed_dev[1]) << 32 | p.seed_dev[0]) : uint64_t{0});
+    }
+    if (temp <= 0.0f) {
       p.token[m] = si[0];
       p.flags[m] = 0u;
       return;
     }
     uint32_t fl = 0;
-    const float T = p.temp;
+    const float T = temp;
     const float s0 = sv[0] / T;
     const float la = sycl::bit_cast<float>(ra[4 + na - 1]), lb = sycl::bit_cast<float>(rb[4 + nb - 1]);
     // min_p: keep p_i >= min_p * p_max, i.e. s_i >= s_0 + log(min_p)
     int K = n;
-    const bool minp = p.min_p > 0.0f;
+    const bool minp = min_p > 0.0f;
     if (minp) {
-      const float thr = s0 + sycl::log(p.min_p);
+      const float thr = s0 + sycl::log(min_p);
       K = 1;
       while (K < n && sv[K] / T >= thr) ++K;
       if (la / T >= thr || lb / T >= thr) fl |= 1u;  // the kept set may extend past the candidates
     }
     // top-k: keep every score >= the k-th largest
     float denom;
-    if (p.top_k > 0 || minp) {
-      if (p.top_k > 0) {
-        const float kth = sv[sycl::min(p.top_k, n) - 1];
+    if (top_k > 0 || minp) {
+      if (top_k > 0) {
+        const float kth = sv[sycl::min(top_k, n) - 1];
         int Kk = 0;
         while (Kk < n && sv[Kk] >= kth) ++Kk;
         if (Kk <= K) {  // top-k binds: its kept set may extend past the candidates
           K = Kk;
-          if (la >= kth || lb >= kth || p.top_k > n) fl |= 1u;
+          if (la >= kth || lb >= kth || top_k > n) fl |= 1u;
         }
       }
       denom = 0.0f;
@@ -354,23 +379,20 @@ struct SampleKernel {
     // top-p over the post-top-k distribution, descending
     int K2 = K;
     float kept = 0.0f;
-    if (p.top_p < 1.0f) {
+    if (top_p < 1.0f) {
       float before = 0.0f;
       K2 = 0;
-      while (K2 < K && (K2 == 0 || before < p.top_p)) {
+      while (K2 < K && (K2 == 0 || before < top_p)) {
         before += sycl::exp(sv[K2] / T - s0) / denom;
         ++K2;
       }
       kept = before;
-      if (K2 == K && p.top_k <= 0 && !minp && before < p.top_p) fl |= 1u;
+      if (K2 == K && top_k <= 0 && !minp && before < top_p) fl |= 1u;
     } else {
       for (int i = 0; i < K; ++i) kept += sycl::exp(sv[i] / T - s0) / denom;
-      if (p.top_k <= 0 && !minp) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
+      if (top_k <= 0 && !minp) fl |= 1u;  // sampling from the whole vocab: the tail is not in the candidates
     }
-    const uint64_t step = p.step + (p.step_dev ? static_cast<uint64_t>(*p.step_dev) : 0u);
-    const uint64_t seed =
-        p.seed ^ (p.seed_dev ? (static_cast<uint64_t>(p.seed_dev[1]) << 32 | p.seed_dev[0]) : uint64_t{0});
-    const uint64_t z = mix64(seed + 0x9E3779B97F4A7C15ull * (step * 64u + static_cast<uint64_t>(m) + 1u));
+    const uint64_t z = mix64(seed + 0x9E3779B97F4A7C15ull * (step * 64u + static_cast<uint64_t>(rng_row) + 1u));
     const float u = static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
     p.flags[m] = fl;
     // Speculative row: the draft d (a point mass) is accepted with probability p(d); otherwise the
@@ -429,6 +451,7 @@ sycl::event lm_candidates(sycl::queue& q, const LmCandArgs& a, const LmSamplePar
   bp.logits = G(a.logits), bp.ws = carve(a.workspace, a.M, NB);
   bp.need_sum = sp.top_k <= 0 ? 1 : 0;
   bp.ld = a.ld, bp.N = a.N, bp.NB = NB, bp.C = C, bp.id_base = a.id_base, bp.temp = temp;
+  bp.rows = G(sp.rows);
   sycl::event e1 = q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(2 * kLmCand + 64), cg);
     cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(a.M) * NB * kWg, kWg), BlockKernel{bp, slm});
@@ -436,6 +459,7 @@ sycl::event lm_candidates(sycl::queue& q, const LmCandArgs& a, const LmSamplePar
   RankParams rp{};
   rp.need_sum = bp.need_sum;
   rp.ws = bp.ws, rp.rec = G(a.record), rp.NB = NB, rp.C = C, rp.temp = temp;
+  rp.rows = bp.rows;
   sycl::event e2 = q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(2 * kLmCand + 64), cg);
     cg.parallel_for(sycl::nd_range<1>(static_cast<size_t>(a.M) * kWg, kWg), RankKernel{rp, slm});
@@ -453,6 +477,7 @@ sycl::event lm_sample(sycl::queue& q, int M, const uint32_t* rec_a, const uint32
   p.seed_dev = G(sp.seed_dev);
   p.draft = G(sp.draft);
   p.n_draft = sp.draft ? sp.n_draft : 0;
+  p.rows = G(sp.rows);
   return q.submit([&](sycl::handler& cg) {
     sycl::local_accessor<float, 1> sv(sycl::range<1>(2 * kLmCand), cg);
     sycl::local_accessor<int32_t, 1> si(sycl::range<1>(2 * kLmCand), cg);
