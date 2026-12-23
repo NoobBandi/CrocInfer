@@ -110,7 +110,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PACK.md](docs/PACK.
 - It needs exactly two Arc Pro B70 cards. Kernels are compiled ahead of time for `bmg-g31` only.
 - It serves one sequence at a time; further requests queue.
 - Only the two models above are supported.
-- The server has no authentication and binds `127.0.0.1`. Put it behind a proxy before exposing it.
+- The server binds `127.0.0.1` and speaks plain HTTP. Set `CROCINFER_API_KEY` and put it behind a
+  TLS proxy before exposing it.
 
 ## Contributing and license
 

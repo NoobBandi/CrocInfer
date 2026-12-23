@@ -98,8 +98,11 @@ with `crocinfer-run --prefill-bench` (MTP rows included, as the server runs them
 | 246K tokens | 3424 tok/s (72 s) | 132 tok/s sustained over 8192 sampled tokens |
 | 471K tokens | 2983 tok/s (158 s) | 161 tok/s (short answer); 3 of 3 needles at depths 0.1 / 0.5 / 0.9 found |
 
-`crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` and has no
-authentication, so put it behind a local proxy (llama-swap, nginx) rather than on a public port.
+`crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` by default.
+`--api-key KEY` or the `CROCINFER_API_KEY` environment variable (which `./crocinfer serve` and
+`scripts/serve.sh` pass into the container) makes every `/v1` request carry the key, as
+`Authorization: Bearer KEY` or Anthropic's `x-api-key: KEY`; `/health` and `/metrics` stay open. The
+server speaks plain HTTP, so anything beyond the local network still belongs behind a TLS proxy.
 
 - **Endpoints:** `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`,
   `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic), `POST /v1/responses` (OpenAI
@@ -120,6 +123,10 @@ authentication, so put it behind a local proxy (llama-swap, nginx) rather than o
     `wire_api = "responses"`, and `model = "nemochonk-nano"`.
   - Anything that speaks OpenAI chat completions (OpenCode, Cline, Continue, Open WebUI) takes
     `http://127.0.0.1:8000/v1` as its base URL.
+- **Metrics:** `GET /metrics` in the Prometheus text format: requests by endpoint and finish reason,
+  errors by status, the running and queued requests, prompt / reused / generated tokens, and the time
+  spent in prefill, decode and image encoding (`crocinfer_*`). `crocinfer-serve --version` prints the
+  version, which `crocinfer_info` and the startup line carry too.
 - **Model type and name:** detected from `--model`. The default served names are `nemochonk-nano`
   and `qwen4-35b-a3b`; `--served-model-name` overrides them.
 - **Reasoning and tools:** reasoning comes back as `reasoning_content` (and `reasoning`), and tool

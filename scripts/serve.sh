@@ -34,6 +34,7 @@ Environment:
   CARDS            Level Zero indices of the two cards (default 0,1)
   CROCINFER_IMAGE        build image (default crocinfer-dev:2026.1-26.35, see docker/build-image.sh)
   CROCINFER_DOCKER_ARGS  extra docker run arguments
+  CROCINFER_API_KEY      when set, every /v1 request needs it (Authorization: Bearer or x-api-key)
 
 In the foreground, Ctrl-C (or SIGTERM to this script) stops the server. Detached:
   docker logs -f NAME     follow the log
@@ -83,7 +84,7 @@ serve_args+=("${extra[@]}")
 # --init: tini as PID 1 forwards SIGINT / SIGTERM to crocinfer-serve, which then shuts down cleanly.
 # shellcheck disable=SC2086  # CROCINFER_DOCKER_ARGS is split into words on purpose
 run=(docker run --init --name "$name" --network host --stop-timeout 30 "${GPU_ARGS[@]}"
-     -u "$(id -u):$(id -g)" -e HOME=/tmp ${CROCINFER_DOCKER_ARGS:-}
+     -u "$(id -u):$(id -g)" -e HOME=/tmp -e CROCINFER_API_KEY ${CROCINFER_DOCKER_ARGS:-}
      -v "$bin":/engine:ro -v "$model":/model:ro -v "$packs":/packs:ro
      --entrypoint bash "$IMAGE" -c 'source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec "$@"' crocinfer-serve
      "$BIN_IN_CONTAINER" "${serve_args[@]}")

@@ -22,11 +22,11 @@ Only the `main` branch is supported. There are no release branches; fixes land o
 
 `crocinfer-serve` is a single-user inference server meant for a local machine.
 
-- It has **no authentication and no TLS**, and serves **one sequence at a time** (further requests
-  queue). It binds `127.0.0.1` by default. It must sit behind a local reverse proxy (for example
-  llama-swap or nginx) that handles access control, TLS and rate limits. Exposing it directly on a
-  public or shared network is unsupported, and the absence of authentication, TLS or rate limiting is
-  not a vulnerability.
+- It has **no TLS** and serves **one sequence at a time** (further requests queue). It binds
+  `127.0.0.1` by default. An optional API key (`CROCINFER_API_KEY`) guards the `/v1` routes; a bypass
+  of that check is in scope. Beyond that, it must sit behind a reverse proxy (for example llama-swap
+  or nginx) that handles TLS and rate limits. Exposing it directly on a public network is unsupported,
+  and the absence of TLS or rate limiting is not a vulnerability.
 - **Requests are untrusted input.** Bugs in handling them are in scope: the HTTP layer, JSON
   parsing, the chat rendering, the tokenizer, base64 and image decoding and preprocessing, sampling
   parameters, and the reasoning and tool-call parsers. Memory-safety bugs, crashes, hangs, unbounded

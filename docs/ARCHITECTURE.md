@@ -284,7 +284,8 @@ src/vision decodes and preprocesses images on the CPU (`data:` URLs; PNG, JPEG, 
 
 `crocinfer-serve` (src/server/serve.cpp) is an OpenAI-compatible HTTP/1.1 server: one thread per
 connection, one request per connection, complete responses or server-sent events over chunked
-encoding. It binds `127.0.0.1` by default and has no authentication.
+encoding. It binds `127.0.0.1` by default; an optional API key guards the `/v1` routes, and `/metrics`
+reports Prometheus counters.
 
 The generate loop talks to an `Engine` interface: `reset`, `position`, `prefill`, `step`, plus
 capabilities a runner may report: prefix snapshots, speculative decoding (`spec_begin`, `spec_start`,

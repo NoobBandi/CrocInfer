@@ -5,9 +5,12 @@
 //
 //   crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
 //             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
-//             [--drafts 2]  (NemoChonk Nano: MTP drafts per cycle, 0..3)
+//             [--drafts 2]  (NemoChonk Nano: MTP drafts per cycle, 0..3) [--api-key KEY]
 //
-// Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
+// Endpoints: GET /health, GET /metrics (Prometheus), GET /v1/models, POST /v1/chat/completions,
+// POST /v1/completions, POST /v1/messages (+ /count_tokens, Anthropic), POST /v1/responses (OpenAI).
+// With an API key (--api-key or CROCINFER_API_KEY) every /v1 request needs it, as
+// "Authorization: Bearer KEY" or "x-api-key: KEY"; /health and /metrics stay open.
 // The generate loop drives an Engine (below): reset / prefill / step, plus optional prefix snapshots,
 // speculative decoding and image input that a runner may or may not have.
 //
@@ -23,8 +26,8 @@
 // (server/mistral_parser.h): [THINK]..[/THINK] -> reasoning_content (and reasoning), [TOOL_CALLS]name
 // [ARGS]{json} -> tool_calls with streamed argument deltas, </s> ends the turn. Sampling defaults are
 // the model card's (temperature 1, top_p 1, top_k off, min_p 0.005). Requests decode speculatively
-// with the MTP layer (--drafts per cycle, default 2) and reuse the previous prompt's prefix; image
-// parts are rejected (the model has no vision input).
+// with the MTP layer (--drafts per cycle, default 2) and reuse the previous prompt's prefix; images
+// go through the Pixtral-style encoder (model/nano_vision.h).
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -35,11 +38,13 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -319,6 +324,89 @@ struct Server {
   std::unique_ptr<tok::MistralChat> mchat;    // Nano: the tekken chat renderer
   std::mutex mu;  // one sequence at a time
   std::atomic<long> served{0};
+  std::string api_key;  // empty: no authentication
+
+  // ---- metrics (GET /metrics) ----------------------------------------------------------------
+  std::atomic<int> waiting{0};      // requests queued for mu
+  std::atomic<bool> running{false};  // a generation is under way
+  struct Metrics {
+    std::mutex mu;
+    std::map<std::pair<std::string, std::string>, long> requests;  // (endpoint, finish) -> count
+    std::map<int, long> errors;                                     // HTTP status -> count
+    long prompt = 0, reused = 0, generated = 0;
+    double prefill_s = 0, decode_s = 0, encode_s = 0;
+  } metrics;
+  // Waits for the engine; counted in crocinfer_requests_waiting meanwhile.
+  std::unique_lock<std::mutex> take_turn() {
+    ++waiting;
+    std::unique_lock<std::mutex> lk(mu);
+    --waiting;
+    return lk;
+  }
+  void count_error(int status) {
+    std::lock_guard<std::mutex> g(metrics.mu);
+    ++metrics.errors[status];
+  }
+  std::string metrics_text() {
+    std::string o;
+    auto metric = [&](const char* name, const char* type, const char* help) {
+      o += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " " + type + "\n";
+    };
+    auto num = [](double v) {
+      char b[48];
+      std::snprintf(b, sizeof b, "%.17g", v);
+      return std::string(b);
+    };
+    metric("crocinfer_info", "gauge", "Version, model and served name.");
+    o += "crocinfer_info{version=\"" CROCINFER_VERSION "\",arch=\"" + std::string(arch == Arch::Nano ? "nano" : "qwen4") +
+         "\",model=" + json::quote(name) + "} 1\n";
+    metric("crocinfer_context_tokens", "gauge", "Context capacity in tokens (prompt plus output).");
+    o += "crocinfer_context_tokens " + std::to_string(capacity) + "\n";
+    metric("crocinfer_requests_running", "gauge", "Generations under way (the engine runs one at a time).");
+    o += "crocinfer_requests_running " + std::to_string(running.load() ? 1 : 0) + "\n";
+    metric("crocinfer_requests_waiting", "gauge", "Requests queued for the engine.");
+    o += "crocinfer_requests_waiting " + std::to_string(waiting.load()) + "\n";
+    std::lock_guard<std::mutex> g(metrics.mu);
+    metric("crocinfer_requests_total", "counter", "Finished generations by endpoint and finish reason.");
+    for (const auto& [k, n] : metrics.requests)
+      o += "crocinfer_requests_total{endpoint=" + json::quote(k.first) + ",finish=" + json::quote(k.second) + "} " +
+           std::to_string(n) + "\n";
+    metric("crocinfer_request_errors_total", "counter", "Requests answered with an error, by HTTP status.");
+    for (const auto& [code, n] : metrics.errors)
+      o += "crocinfer_request_errors_total{code=\"" + std::to_string(code) + "\"} " + std::to_string(n) + "\n";
+    metric("crocinfer_prompt_tokens_total", "counter", "Prompt tokens of finished generations.");
+    o += "crocinfer_prompt_tokens_total " + std::to_string(metrics.prompt) + "\n";
+    metric("crocinfer_prompt_tokens_reused_total", "counter", "Prompt tokens taken from the prefix snapshot.");
+    o += "crocinfer_prompt_tokens_reused_total " + std::to_string(metrics.reused) + "\n";
+    metric("crocinfer_generation_tokens_total", "counter", "Generated tokens.");
+    o += "crocinfer_generation_tokens_total " + std::to_string(metrics.generated) + "\n";
+    metric("crocinfer_prefill_seconds_total", "counter", "Time spent running prompts.");
+    o += "crocinfer_prefill_seconds_total " + num(metrics.prefill_s) + "\n";
+    metric("crocinfer_decode_seconds_total", "counter", "Time spent generating.");
+    o += "crocinfer_decode_seconds_total " + num(metrics.decode_s) + "\n";
+    metric("crocinfer_image_encode_seconds_total", "counter", "Time spent encoding images.");
+    o += "crocinfer_image_encode_seconds_total " + num(metrics.encode_s) + "\n";
+    return o;
+  }
+  // True when the request carries the key (or no key is set); otherwise sends the 401.
+  bool authorized(const http::Request& rq, http::Response& rs) {
+    if (api_key.empty() || rq.path.rfind("/v1/", 0) != 0) return true;
+    auto same = [&](const std::string& got) {  // constant time in the key's length
+      unsigned char d = got.size() != api_key.size();
+      for (size_t i = 0; i < api_key.size(); ++i) d |= static_cast<unsigned char>(api_key[i] ^ (i < got.size() ? got[i] : 0));
+      return d == 0;
+    };
+    bool ok = false;
+    if (auto it = rq.headers.find("authorization"); it != rq.headers.end() && it->second.rfind("Bearer ", 0) == 0)
+      ok = same(it->second.substr(7));
+    if (auto it = rq.headers.find("x-api-key"); !ok && it != rq.headers.end()) ok = same(it->second);
+    if (ok) return true;
+    count_error(401);
+    const std::string msg = "missing or wrong API key";
+    if (rq.path.rfind("/v1/messages", 0) == 0) rs.send(401, "application/json", serve::AnthropicWriter(name, false).error(401, msg));
+    else rs.send(401, "application/json", error_json(msg, "authentication_error", 401));
+    return false;
+  }
   // Prefix reuse: the engine keeps a snapshot of the last prompt minus its last token. A prompt that
   // starts with those tokens (the next turn of the same conversation) restores it and runs only the
   // rest. The KV caches hold one sequence, so any other prompt starts over.
@@ -430,6 +518,11 @@ struct Server {
   std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token,
                        const std::vector<Image>& images = {}) {
     if (prompt.empty()) throw BadRequest("empty prompt");
+    running = true;
+    struct Idle {
+      std::atomic<bool>& r;
+      ~Idle() { r = false; }
+    } idle{running};
     if (static_cast<int>(prompt.size()) >= capacity)
       throw BadRequest("the prompt has " + std::to_string(prompt.size()) + " tokens; this server's context is " +
                        std::to_string(capacity));
@@ -529,8 +622,11 @@ struct Server {
   // ---- handlers ------------------------------------------------------------------------------
   void handle(const http::Request& rq, http::Response& rs) {
     try {
+      if (!authorized(rq, rs)) return;
       if (rq.method == "GET" && (rq.path == "/health" || rq.path == "/healthz")) {
         rs.send(200, "application/json", "{\"status\":\"ok\"}");
+      } else if (rq.method == "GET" && rq.path == "/metrics") {
+        rs.send(200, "text/plain; version=0.0.4", metrics_text());
       } else if (rq.method == "GET" && rq.path == "/v1/models") {
         rs.send(200, "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":" + json::quote(name) +
@@ -548,14 +644,18 @@ struct Server {
       } else if (rq.method == "POST" && rq.path == "/v1/responses") {
         relayed(rq, rs, false);
       } else {
+        count_error(404);
         rs.send(404, "application/json", error_json("no route " + rq.method + " " + rq.path, "not_found", 404));
       }
     } catch (const BadRequest& e) {
+      count_error(400);
       if (!rs.started()) rs.send(400, "application/json", error_json(e.what(), "invalid_request_error", 400));
     } catch (const std::invalid_argument& e) {  // chat rendering
+      count_error(400);
       if (!rs.started()) rs.send(400, "application/json", error_json(e.what(), "invalid_request_error", 400));
     } catch (const std::exception& e) {
       std::fprintf(stderr, "request failed: %s\n", e.what());
+      count_error(500);
       if (!rs.started()) rs.send(500, "application/json", error_json(e.what(), "internal_error", 500));
     }
   }
@@ -609,11 +709,14 @@ struct Server {
       if (arch == Arch::Nano) chat_nano(inner, out);
       else chat(inner, out);
     } catch (const BadRequest& e) {
+      count_error(400);
       out.fail(400, e.what());
     } catch (const std::invalid_argument& e) {
+      count_error(400);
       out.fail(400, e.what());
     } catch (const std::exception& e) {
       std::fprintf(stderr, "request failed: %s\n", e.what());
+      count_error(500);
       out.fail(500, e.what());
     }
   }
@@ -788,7 +891,7 @@ struct Server {
       return ok;
     };
 
-    std::unique_lock<std::mutex> lk(mu);
+    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) {
       rs.begin_stream(200, "text/event-stream");
       event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
@@ -976,7 +1079,7 @@ struct Server {
       return j == "{}" || event(j, nullptr);
     };
 
-    std::unique_lock<std::mutex> lk(mu);
+    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) {
       rs.begin_stream(200, "text/event-stream");
       event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
@@ -1085,7 +1188,7 @@ struct Server {
       return rs.chunk("data: " + head + "{\"index\":0,\"text\":" + json::quote(t) +
                       ",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
     };
-    std::unique_lock<std::mutex> lk(mu);
+    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) rs.begin_stream(200, "text/event-stream");
     const auto t0 = std::chrono::steady_clock::now();
     std::string finish = generate(prompt, p, [&](int32_t t, bool) {
@@ -1128,12 +1231,26 @@ struct Server {
     ++served;
     const long ran = std::max(0L, u.prompt - reused - 1);
     const double dec = std::max(secs - prefill_s - encode_s, 1e-9);  // secs is the whole request
+    {
+      std::lock_guard<std::mutex> g(metrics.mu);
+      ++metrics.requests[{rq.path, how}];
+      metrics.prompt += u.prompt, metrics.reused += reused, metrics.generated += u.completion;
+      metrics.prefill_s += prefill_s, metrics.decode_s += dec, metrics.encode_s += encode_s;
+    }
     std::fprintf(stderr, "%s: prompt %ld (%ld reused, %ld run in %.2f s, %.0f tok/s%s), generated %ld in %.2f s (%.1f tok/s), %s\n",
                  rq.path.c_str(), u.prompt, reused, ran, prefill_s, ran / std::max(prefill_s, 1e-9),
                  encode_s > 0 ? (", images encoded in " + std::to_string(static_cast<int>(encode_s * 1000)) + " ms").c_str() : "",
                  u.completion, dec, u.completion / dec, how);
   }
 };
+
+// --api-key, else CROCINFER_API_KEY (which keeps the key out of the process list).
+std::string api_key_arg(int argc, char** argv) {
+  std::string k = arg(argc, argv, "--api-key");
+  if (k.empty())
+    if (const char* e = std::getenv("CROCINFER_API_KEY")) k = e;
+  return k;
+}
 
 http::Server* g_server = nullptr;
 void on_signal(int) {
@@ -1156,7 +1273,8 @@ int run_server(Server& s, const std::string& host, int port, const std::function
   g_server = &http;
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
-  std::fprintf(stderr, "listening on %s:%d (model %s, context %d)\n", host.c_str(), port, s.name.c_str(), s.capacity);
+  std::fprintf(stderr, "listening on %s:%d (crocinfer %s, model %s, context %d%s)\n", host.c_str(), port, CROCINFER_VERSION,
+               s.name.c_str(), s.capacity, s.api_key.empty() ? "" : ", API key required");
   http.run();
   std::fprintf(stderr, "stopping\n");
   std::lock_guard<std::mutex> lk(s.mu);  // let a running generation end
@@ -1180,6 +1298,7 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   std::fprintf(stderr, "loaded in %.1f s (%s)\n", nano.load_seconds(), cl.free_summary().c_str());
   NanoEngine eng(nano);
   Server s(eng, Arch::Nano, tk, arg(argc, argv, "--served-model-name", "nemochonk-nano"), opt.capacity);
+  s.api_key = api_key_arg(argc, argv);
   s.mchat = std::make_unique<tok::MistralChat>(tok::MistralChat::from_dir(tk, model_dir));
   s.end_ids = {tk.eos_id()};  // </s>
   s.defaults.temperature = 1.0f, s.defaults.top_p = 1.0f, s.defaults.top_k = 0, s.defaults.min_p = 0.005f;
@@ -1219,11 +1338,18 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
 int main(int argc, char** argv) {
   const std::string packs = arg(argc, argv, "--packs"), model_dir = arg(argc, argv, "--model");
   bool help = false;
-  for (int i = 1; i < argc; ++i) help |= std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h";
+  for (int i = 1; i < argc; ++i) {
+    help |= std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h";
+    if (std::string(argv[i]) == "--version") {
+      std::printf("crocinfer-serve %s\n", CROCINFER_VERSION);
+      return 0;
+    }
+  }
   if (help || packs.empty() || model_dir.empty()) {
     std::fprintf(help ? stdout : stderr,
                  "usage: crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]\n"
                  "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
+                 "                 [--api-key KEY (or CROCINFER_API_KEY)] [--version]\n"
                  "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
                  "                 NemoChonk Nano: [--drafts 2] [--images 1] [--image-tokens 16384]\n"
                  "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"
@@ -1276,6 +1402,7 @@ int main(int argc, char** argv) {
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count(), max_patches);
     }
     Server s(eng, Arch::Qwen4, tk, arg(argc, argv, "--served-model-name", "qwen4-35b-a3b"), opt.capacity);
+    s.api_key = api_key_arg(argc, argv);
     s.end_ids = {tk.eos_id(), tk.pad_id()};  // <|im_end|>, <|endoftext|>
     s.spec = arg(argc, argv, "--spec", "1") != "0";
     s.reuse = arg(argc, argv, "--reuse", "1") != "0";
