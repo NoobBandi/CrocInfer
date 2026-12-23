@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-// crocinfer-serve: an OpenAI-compatible HTTP server for the engine's models (one sequence at a time;
-// requests queue for the engine). The model type comes from the model directory: config.json is
+// crocinfer-serve: an OpenAI-compatible HTTP server for the engine's models. Nano decodes up to
+// --parallel requests at once (Qwen4 one); further requests queue for an engine slot. The model type comes from the model directory: config.json is
 // Qwen4-35B-A3B, params.json + tekken.json (no config.json) is NemoChonk-Nano-95B-A7B (Mistral 5 Nano).
 //
 //   crocinfer-serve --packs DIR --model DIR [--host 127.0.0.1] [--port 8000] [--capacity 8192]
 //             [--served-model-name NAME] [--max-draft 7] [--spec 1] [--reuse 1] [--prefill-chunk 1024]
 //             [--drafts 2]  (NemoChonk Nano: MTP drafts per cycle, 0..3) [--api-key KEY]
+//             [--parallel 1] [--prefill-slice 1024]  (NemoChonk Nano: requests at once, prompt slice)
 //
 // Endpoints: GET /health, GET /metrics (Prometheus), GET /v1/models, POST /v1/chat/completions,
 // POST /v1/completions, POST /v1/messages (+ /count_tokens, Anthropic), POST /v1/responses (OpenAI).
 // With an API key (--api-key or CROCINFER_API_KEY) every /v1 request needs it, as
 // "Authorization: Bearer KEY" or "x-api-key: KEY"; /health and /metrics stay open.
-// The generate loop drives an Engine (below): reset / prefill / step, plus optional prefix snapshots,
-// speculative decoding and image input that a runner may or may not have.
+// One engine thread drives an Engine (below) for every request (Server::work): reset / prefill /
+// step / step_batch per slot, plus optional prefix snapshots, speculative decoding and image input
+// that a runner may or may not have. A request alone decodes speculatively; with others it joins
+// their batched steps, and a new prompt runs in slices between those steps.
 //
 // Qwen4: chat follows the vLLM server with --reasoning-parser qwen4 --tool-call-parser qwen4: the
 // reasoning comes back as reasoning_content (and reasoning), tool calls as OpenAI tool_calls. Sampling
@@ -26,7 +29,8 @@
 // (server/mistral_parser.h): [THINK]..[/THINK] -> reasoning_content (and reasoning), [TOOL_CALLS]name
 // [ARGS]{json} -> tool_calls with streamed argument deltas, </s> ends the turn. Sampling defaults are
 // the model card's (temperature 1, top_p 1, top_k off, min_p 0.005). Requests decode speculatively
-// with the MTP layer (--drafts per cycle, default 2) and reuse the previous prompt's prefix; images
+// with the MTP layer (--drafts per cycle, default 2) while alone, and reuse their slot's previous
+// prompt prefix; images
 // go through the Pixtral-style encoder (model/nano_vision.h).
 #include <poll.h>
 #include <sys/socket.h>
@@ -36,6 +40,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +58,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "crocinfer/nano_mqa.h"
@@ -218,6 +226,15 @@ class Engine {
   // Runs M = 1..8 tokens; out[0..M) gets the next token after every row, sampled with sp.
   virtual void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) = 0;
 
+  // Sequences held at once: the calls above act on the selected one; step_batch runs one decode row
+  // of each of B different slots (sampled with sp[m]).
+  virtual int slots() const { return 1; }
+  virtual void select(int /*slot*/) {}
+  virtual void step_batch(const int* /*slots*/, const int32_t* /*tokens*/, int /*B*/, const LmSampleParams* /*sp*/,
+                          int32_t* /*out*/) {
+    throw std::logic_error("step_batch: one slot");
+  }
+
   // Prefix snapshot: save the state at the current position, restore it later (false: none usable).
   virtual bool has_snapshot() const { return false; }
   virtual void save_prefix() {}
@@ -284,6 +301,11 @@ class NanoEngine final : public Engine {
   void step(const int32_t* tokens, int M, const LmSampleParams& sp, int32_t* out) override {
     m_.step(tokens, M, out, nullptr, &sp);
   }
+  int slots() const override { return m_.slots(); }
+  void select(int slot) override { m_.select(slot); }
+  void step_batch(const int* slots, const int32_t* tokens, int B, const LmSampleParams* sp, int32_t* out) override {
+    m_.step_batch(slots, tokens, B, out, sp);
+  }
   bool has_snapshot() const override { return true; }
   void save_prefix() override { m_.save_prefix(); }
   bool restore_prefix() override { return m_.restore_prefix(); }
@@ -322,13 +344,12 @@ struct Server {
   SamplingDefaults defaults;
   std::vector<int32_t> end_ids;               // tokens that end a turn
   std::unique_ptr<tok::MistralChat> mchat;    // Nano: the tekken chat renderer
-  std::mutex mu;  // one sequence at a time
   std::atomic<long> served{0};
   std::string api_key;  // empty: no authentication
 
   // ---- metrics (GET /metrics) ----------------------------------------------------------------
-  std::atomic<int> waiting{0};      // requests queued for mu
-  std::atomic<bool> running{false};  // a generation is under way
+  std::atomic<int> waiting{0};  // requests queued for an engine slot
+  std::atomic<int> running{0};  // requests in an engine slot
   struct Metrics {
     std::mutex mu;
     std::map<std::pair<std::string, std::string>, long> requests;  // (endpoint, finish) -> count
@@ -336,13 +357,6 @@ struct Server {
     long prompt = 0, reused = 0, generated = 0;
     double prefill_s = 0, decode_s = 0, encode_s = 0;
   } metrics;
-  // Waits for the engine; counted in crocinfer_requests_waiting meanwhile.
-  std::unique_lock<std::mutex> take_turn() {
-    ++waiting;
-    std::unique_lock<std::mutex> lk(mu);
-    --waiting;
-    return lk;
-  }
   void count_error(int status) {
     std::lock_guard<std::mutex> g(metrics.mu);
     ++metrics.errors[status];
@@ -362,9 +376,9 @@ struct Server {
          "\",model=" + json::quote(name) + "} 1\n";
     metric("crocinfer_context_tokens", "gauge", "Context capacity in tokens (prompt plus output).");
     o += "crocinfer_context_tokens " + std::to_string(capacity) + "\n";
-    metric("crocinfer_requests_running", "gauge", "Generations under way (the engine runs one at a time).");
-    o += "crocinfer_requests_running " + std::to_string(running.load() ? 1 : 0) + "\n";
-    metric("crocinfer_requests_waiting", "gauge", "Requests queued for the engine.");
+    metric("crocinfer_requests_running", "gauge", "Requests in an engine slot (prompt or decoding).");
+    o += "crocinfer_requests_running " + std::to_string(running.load()) + "\n";
+    metric("crocinfer_requests_waiting", "gauge", "Requests queued for an engine slot.");
     o += "crocinfer_requests_waiting " + std::to_string(waiting.load()) + "\n";
     std::lock_guard<std::mutex> g(metrics.mu);
     metric("crocinfer_requests_total", "counter", "Finished generations by endpoint and finish reason.");
@@ -407,11 +421,9 @@ struct Server {
     else rs.send(401, "application/json", error_json(msg, "authentication_error", 401));
     return false;
   }
-  // Prefix reuse: the engine keeps a snapshot of the last prompt minus its last token. A prompt that
-  // starts with those tokens (the next turn of the same conversation) restores it and runs only the
-  // rest. The KV caches hold one sequence, so any other prompt starts over.
-  std::vector<int32_t> snap_tokens;
-  bool snap_ok = false;
+  // Prefix reuse: every engine slot keeps a snapshot of its last prompt minus its last token. A
+  // prompt that starts with those tokens (the next turn of the same conversation) restores it and
+  // runs only the rest (SlotInfo, admit_pending); any other prompt starts over in its slot.
   bool reuse = true;
 
   // Images: each one fills gh x gw slots of the prompt with the image pad token. The snapshot also
@@ -430,7 +442,6 @@ struct Server {
     for (uint16_t v : patches) h = (h ^ v) * 1099511628211ull;
     return (h ^ static_cast<uint64_t>(gh) << 32 ^ static_cast<uint64_t>(gw)) * 1099511628211ull;
   }
-  std::vector<std::pair<int, uint64_t>> snap_images;
   // Encodes an image's patches into feature rows [row, row + gh gw) of the engine's image buffer on
   // both cards; null when the server runs without the vision tower.
   std::function<void(const Image&, int row)> encode_image;
@@ -469,7 +480,7 @@ struct Server {
     if (k != urls.size()) throw BadRequest("fewer image pads than images");
     return out;
   }
-  double encode_s = 0;   // time of the last generate()'s image encoding
+  static inline thread_local double encode_s = 0;  // the calling thread's last image encoding
 
   // ---- one generation ------------------------------------------------------------------------
   struct Params {
@@ -511,53 +522,146 @@ struct Server {
 
   bool is_end_id(int32_t t) const { return std::find(end_ids.begin(), end_ids.end(), t) != end_ids.end(); }
 
-  // Runs the prompt and generates; on_token(id, last) gets every generated token (the stop token too;
-  // last: generation ends after it, by end of turn or length) and returns false to end. Returns
-  // "stop" (end of turn), "length" or "abort". The caller holds mu.
-  template <class F>
-  std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token,
-                       const std::vector<Image>& images = {}) {
-    if (prompt.empty()) throw BadRequest("empty prompt");
-    running = true;
-    struct Idle {
-      std::atomic<bool>& r;
-      ~Idle() { r = false; }
-    } idle{running};
-    if (static_cast<int>(prompt.size()) >= capacity)
-      throw BadRequest("the prompt has " + std::to_string(prompt.size()) + " tokens; this server's context is " +
-                       std::to_string(capacity));
-    const int room = capacity - static_cast<int>(prompt.size());
-    const int max_new = p.max_tokens > 0 ? std::min(p.max_tokens, room) : room;
-    const bool use_spec = spec && eng.has_spec();
-    eng.spec_begin(use_spec);
-    // Run everything but the last prompt token, snapshot, then the last token (its step samples the
-    // first output). With a usable snapshot only the tokens after it run.
-    const size_t body = prompt.size() - 1;
+  // ---- scheduling ----------------------------------------------------------------------------
+  // One engine thread runs every request (engine_loop). A request is a Job: it waits in `pending`
+  // for a free engine slot (the one whose prefix snapshot it extends the furthest, else the least
+  // recently used), then its prompt runs in slices of prefill_slice tokens while other requests
+  // decode (all of it at once when none does), and from its first token on it decodes in one
+  // step_batch() with the other decoding requests. A request alone decodes with speculative drafts.
+  // The request's thread waits for the tokens and passes them to on_token.
+  struct Job {
+    Job(const std::vector<int32_t>& pr, const Params& pa, const std::vector<Image>& im) : prompt(pr), p(pa), images(im) {}
+    const std::vector<int32_t>& prompt;
+    const Params& p;
+    const std::vector<Image>& images;
+    // engine thread
+    int slot = -1;
+    size_t body = 0, ran = 0;  // prompt tokens before the last one; those run (or reused) so far
+    int n = 0, max_new = 0;
+    int32_t tok = 0;           // the last token handed out, not yet run
+    bool decoding = false, spec_on = false, use_spec = false, features = false;
     std::vector<std::pair<int, uint64_t>> img_keys;
+    std::chrono::steady_clock::time_point t_prefill;
+    // to the request's thread
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::pair<int32_t, bool>> out;
+    bool finished = false;
+    std::string finish;
+    std::exception_ptr err;
+    std::atomic<bool> cancel{false};
+    long reused = 0;
+    double prefill_s = 0, encode_s = 0;
+  };
+  struct SlotInfo {
+    std::vector<int32_t> snap_tokens;  // the slot's prefix snapshot: these tokens (the last prompt but one)
+    std::vector<std::pair<int, uint64_t>> snap_images;
+    bool snap_ok = false;
+    Job* job = nullptr;
+    uint64_t used = 0;
+  };
+  std::vector<SlotInfo> slot_info;
+  std::mutex sched_mu;
+  std::condition_variable sched_cv;
+  std::deque<Job*> pending;
+  std::vector<Job*> active;          // engine thread only
+  bool stopping = false;
+  bool features_busy = false;        // a prompt with image features is running (one buffer)
+  uint64_t use_clock = 0;
+  int prefill_slice = 1024;          // prompt tokens per slice while other requests decode
+  std::thread engine_thread;
+
+  // Prompt tokens of slot k's snapshot that `prompt` can reuse (0: none).
+  size_t reusable(int k, const std::vector<int32_t>& prompt, const std::vector<std::pair<int, uint64_t>>& img_keys) const {
+    const SlotInfo& si = slot_info[k];
+    const size_t body = prompt.size() - 1;
+    if (!reuse || !eng.has_snapshot() || !si.snap_ok || si.snap_tokens.size() > body) return 0;
+    if (!std::equal(si.snap_tokens.begin(), si.snap_tokens.end(), prompt.begin())) return 0;
+    size_t k2 = 0;  // the new prompt has exactly the snapshot's images inside the snapshot
+    while (k2 < img_keys.size() && img_keys[k2].first < static_cast<int>(si.snap_tokens.size())) ++k2;
+    if (!std::equal(img_keys.begin(), img_keys.begin() + static_cast<long>(k2), si.snap_images.begin(), si.snap_images.end()))
+      return 0;
+    return si.snap_tokens.size();
+  }
+
+  void start_engine() {
+    slot_info.assign(eng.slots(), SlotInfo{});
+    engine_thread = std::thread([this] { engine_loop(); });
+  }
+  // Lets the running requests finish, fails the queued ones, and stops the engine thread.
+  void stop_engine() {
+    {
+      std::lock_guard<std::mutex> lk(sched_mu);
+      stopping = true;
+    }
+    sched_cv.notify_all();
+    if (engine_thread.joinable()) engine_thread.join();
+  }
+
+  void post(Job* j, int32_t t, bool last) {
+    {
+      std::lock_guard<std::mutex> lk(j->mu);
+      j->out.emplace_back(t, last);
+    }
+    j->cv.notify_one();
+  }
+  // Ends a job: frees its slot and wakes its thread (which may then destroy it).
+  void end_job(Job* j, const std::string& finish, std::exception_ptr err = nullptr) {
+    if (j->slot >= 0) {
+      if (j->features) {
+        eng.select(j->slot);
+        eng.set_image_features({});
+        features_busy = false;
+      }
+      slot_info[j->slot].job = nullptr;
+      if (!j->decoding) slot_info[j->slot].snap_ok = false;  // the prompt pass stopped part-way
+    }
+    active.erase(std::remove(active.begin(), active.end(), j), active.end());
+    running = static_cast<int>(active.size());
+    {
+      std::lock_guard<std::mutex> lk(j->mu);
+      j->finished = true;
+      j->finish = finish;
+      j->err = err;
+    }
+    j->cv.notify_one();
+  }
+  // Hands out a generated token; false when it ended the job.
+  bool emit(Job* j, int32_t t) {
+    ++j->n;
+    const bool end = !j->p.ignore_eos && is_end_id(t);
+    const bool last = end || j->n >= j->max_new;
+    j->tok = t;
+    post(j, t, last);
+    if (last) end_job(j, end ? "stop" : "length");
+    return !last;
+  }
+
+  // Takes a queued job into a free slot: restores the slot's snapshot or resets it, encodes the
+  // images that still have to run. Throws BadRequest for the request's own problems.
+  void admit(Job* j, int slot, size_t from) {
+    j->slot = slot;
+    slot_info[slot].job = j;
+    slot_info[slot].used = ++use_clock;
+    active.push_back(j);
+    running = static_cast<int>(active.size());
+    eng.select(slot);
+    const auto& prompt = j->prompt;
+    j->body = prompt.size() - 1;
+    const int room = capacity - static_cast<int>(prompt.size());
+    j->max_new = j->p.max_tokens > 0 ? std::min(j->p.max_tokens, room) : room;
+    j->use_spec = spec && eng.has_spec();
+    eng.spec_begin(j->use_spec);
     std::vector<ImageSpan> spans;
-    for (const auto& im : images) {
-      if (im.slot + im.extent() > static_cast<int>(body)) throw BadRequest("an image must not end the prompt");
-      img_keys.emplace_back(im.slot, im.hash);
-      spans.push_back({im.slot, im.gh, im.gw});
-    }
-    size_t from = 0;
-    auto snap_images_match = [&] {  // the new prompt has exactly the snapshot's images inside the snapshot
-      size_t k = 0;
-      while (k < img_keys.size() && img_keys[k].first < static_cast<int>(snap_tokens.size())) ++k;
-      return std::equal(img_keys.begin(), img_keys.begin() + static_cast<long>(k), snap_images.begin(), snap_images.end());
-    };
-    if (reuse && eng.has_snapshot() && snap_ok && snap_tokens.size() <= body &&
-        std::equal(snap_tokens.begin(), snap_tokens.end(), prompt.begin()) && snap_images_match() && eng.restore_prefix()) {
-      from = snap_tokens.size();
-    } else {
-      eng.reset();
-    }
-    if (!images.empty() && !eng.has_images()) throw BadRequest("this model runs without image input");
+    for (const auto& im : j->images) spans.push_back({im.slot, im.gh, im.gw});
+    if (from > 0 && !eng.restore_prefix()) from = 0;
+    if (from == 0) eng.reset();
+    if (!j->images.empty() && !eng.has_images()) throw BadRequest("this model runs without image input");
     // rotary positions of every slot, then the features of the images that still have to run
     if (eng.has_images()) eng.set_image_layout(spans);
     std::vector<ImageFeatures> feats;
     const auto te = std::chrono::steady_clock::now();
-    for (const auto& im : images) {
+    for (const auto& im : j->images) {
       if (im.slot < static_cast<int>(from)) continue;
       const int row = feats.empty() ? 0 : feats.back().row + feats.back().count;
       if (row + im.gh * im.gw > image_tokens) throw BadRequest("too many image tokens in one request");
@@ -567,56 +671,203 @@ struct Server {
       else
         feats.push_back({im.slot, im.gh * im.gw, row});
     }
-    encode_s = feats.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
+    j->encode_s = feats.empty() ? 0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
     if (eng.has_images()) eng.set_image_features(feats);
-    if (!feats.empty() && body - from < kPrefillMin) throw BadRequest("internal: image rows below the prefill size");
-    reused = static_cast<long>(from);
-    snap_ok = false;  // until the new snapshot is taken
-    int32_t out[8];
-    const auto tp = std::chrono::steady_clock::now();
-    if (body - from >= kPrefillMin) {
-      eng.prefill(prompt.data() + from, static_cast<int>(body - from), prompt[body]);
-    } else {
-      // a few tokens (a reused prefix): recorded 8-row steps beat the eager prefill's launches
-      for (size_t r0 = from; r0 < body; r0 += 8)
-        eng.step(prompt.data() + r0, static_cast<int>(std::min<size_t>(8, body - r0)), p.sp, out);
-    }
-    prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
-    if (eng.has_images()) eng.set_image_features({});
-    if (reuse && eng.has_snapshot()) {
-      eng.save_prefix();
-      snap_tokens.assign(prompt.begin(), prompt.begin() + static_cast<long>(body));
-      snap_images = img_keys;
-      snap_ok = true;
-    }
-    eng.step(prompt.data() + body, 1, p.sp, out);
-    int32_t tok = out[0];
-    int n = 0;
-    auto is_end = [&](int32_t t) { return !p.ignore_eos && is_end_id(t); };
-    if (use_spec) {
-      eng.spec_start(tok, p.sp);
-      std::vector<int32_t> got{tok};
-      for (;;) {
-        for (int32_t t : got) {
-          ++n;
-          if (!on_token(t, is_end(t) || n >= max_new)) return "abort";
-          if (is_end(t)) return "stop";
-          if (n >= max_new) return "length";
+    j->features = !feats.empty();
+    features_busy |= j->features;
+    if (!feats.empty() && j->body - from < kPrefillMin) throw BadRequest("internal: image rows below the prefill size");
+    j->reused = static_cast<long>(from);
+    j->ran = from;
+    slot_info[slot].snap_ok = false;  // until the new snapshot is taken
+    j->t_prefill = std::chrono::steady_clock::now();
+  }
+
+  // Moves queued jobs into free slots while there are any.
+  void admit_pending() {
+    for (;;) {
+      Job* j = nullptr;
+      int slot = -1;
+      size_t from = 0;
+      {
+        std::lock_guard<std::mutex> lk(sched_mu);
+        if (pending.empty()) return;
+        j = pending.front();
+        for (int k = 0; k < static_cast<int>(slot_info.size()); ++k) {
+          if (slot_info[k].job) continue;
+          const size_t f = reusable(k, j->prompt, j->img_keys);
+          if (slot < 0 || f > from || (f == from && slot_info[k].used < slot_info[slot].used)) slot = k, from = f;
         }
-        // n < max_new <= room keeps position() <= capacity - 2 here, and the engine drafts only as
-        // far as the context allows
-        got.clear();
-        eng.spec_cycle(got);
+        if (slot < 0) return;  // every slot busy
+        bool needs_features = false;
+        for (const auto& im : j->images) needs_features |= im.slot >= static_cast<int>(from);
+        if (needs_features && features_busy) return;  // one prompt with images at a time
+        pending.pop_front();
+        waiting = static_cast<int>(pending.size());
+      }
+      try {
+        admit(j, slot, from);
+      } catch (...) {
+        end_job(j, "error", std::current_exception());
       }
     }
-    for (;;) {
-      ++n;
-      if (!on_token(tok, is_end(tok) || n >= max_new)) return "abort";
-      if (is_end(tok)) return "stop";
-      if (n >= max_new) return "length";
-      eng.step(&tok, 1, p.sp, out);
-      tok = out[0];
+  }
+
+  // The prompt's last token: snapshot, then the step that samples the first output token.
+  void first_token(Job* j, bool alone) {
+    eng.select(j->slot);
+    j->prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - j->t_prefill).count();
+    if (j->features) {
+      eng.set_image_features({});
+      j->features = false;
+      features_busy = false;
     }
+    if (reuse && eng.has_snapshot()) {
+      eng.save_prefix();
+      SlotInfo& si = slot_info[j->slot];
+      si.snap_tokens.assign(j->prompt.begin(), j->prompt.begin() + static_cast<long>(j->body));
+      si.snap_images = j->img_keys;
+      si.snap_ok = true;
+    }
+    int32_t out[8];
+    eng.step(j->prompt.data() + j->body, 1, j->p.sp, out);
+    j->decoding = true;
+    if (emit(j, out[0]) && alone && j->use_spec) {
+      eng.spec_start(out[0], j->p.sp);
+      j->spec_on = true;
+    }
+  }
+
+  // One round: a slice of the oldest prompt pass, then a decode step of every decoding job.
+  void work() {
+    for (Job* j : std::vector<Job*>(active))
+      if (j->cancel) end_job(j, "abort");
+    std::vector<Job*> pre, dec;
+    for (Job* j : active) (j->decoding ? dec : pre).push_back(j);
+    bool admissible = false;
+    {
+      std::lock_guard<std::mutex> lk(sched_mu);
+      admissible = !pending.empty() && static_cast<int>(active.size()) < static_cast<int>(slot_info.size());
+    }
+    // alone: speculative cycles
+    if (dec.size() == 1 && pre.empty() && !admissible && dec[0]->use_spec) {
+      Job* j = dec[0];
+      eng.select(j->slot);
+      if (!j->spec_on) {  // drafting needs a step of this slot's own first
+        int32_t out[8];
+        eng.step(&j->tok, 1, j->p.sp, out);
+        if (emit(j, out[0])) {
+          eng.spec_start(out[0], j->p.sp);
+          j->spec_on = true;
+        }
+        return;
+      }
+      std::vector<int32_t> got;
+      eng.spec_cycle(got);
+      for (int32_t t : got)
+        if (!emit(j, t)) break;
+      return;
+    }
+    if (!pre.empty()) {
+      Job* j = pre.front();
+      eng.select(j->slot);
+      const size_t left = j->body - j->ran;
+      size_t n = dec.empty() ? left : std::min(left, static_cast<size_t>(prefill_slice));
+      if (left - n < kPrefillMin) n = left;  // no short rest
+      if (n >= kPrefillMin) {
+        eng.prefill(j->prompt.data() + j->ran, static_cast<int>(n), j->prompt[j->ran + n]);
+      } else if (n > 0) {
+        // a few tokens (a reused prefix): recorded 8-row steps beat the eager prefill's launches
+        int32_t out[8];
+        for (size_t r0 = 0; r0 < n; r0 += 8)
+          eng.step(j->prompt.data() + j->ran + r0, static_cast<int>(std::min<size_t>(8, n - r0)), j->p.sp, out);
+      }
+      j->ran += n;
+      if (j->ran == j->body) first_token(j, dec.empty() && pre.size() == 1 && !admissible);
+    }
+    if (dec.size() == 1) {
+      Job* j = dec[0];
+      eng.select(j->slot);
+      j->spec_on = false;
+      int32_t out[8];
+      eng.step(&j->tok, 1, j->p.sp, out);
+      emit(j, out[0]);
+    } else if (dec.size() > 1) {
+      std::vector<int> slots;
+      std::vector<int32_t> toks, out(dec.size());
+      std::vector<LmSampleParams> sps;
+      for (Job* j : dec) slots.push_back(j->slot), toks.push_back(j->tok), sps.push_back(j->p.sp), j->spec_on = false;
+      eng.step_batch(slots.data(), toks.data(), static_cast<int>(dec.size()), sps.data(), out.data());
+      for (size_t i = 0; i < dec.size(); ++i) emit(dec[i], out[i]);
+    }
+  }
+
+  void engine_loop() {
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(sched_mu);
+        sched_cv.wait(lk, [&] { return stopping || !pending.empty() || !active.empty(); });
+        if (stopping) {  // fail what is still queued; the running requests finish
+          for (Job* j : pending) end_job(j, "error", std::make_exception_ptr(std::runtime_error("the server is stopping")));
+          pending.clear();
+          waiting = 0;
+          if (active.empty()) return;
+        }
+      }
+      admit_pending();
+      if (active.empty()) continue;
+      try {
+        work();
+      } catch (...) {  // the engine failed under every running request
+        const std::exception_ptr e = std::current_exception();
+        for (Job* j : std::vector<Job*>(active)) end_job(j, "error", e);
+      }
+    }
+  }
+
+  // Runs the prompt and generates; on_token(id, last) gets every generated token (the stop token too;
+  // last: generation ends after it, by end of turn or length) and returns false to end. Returns
+  // "stop" (end of turn), "length" or "abort". Queues the request for the engine thread and waits.
+  template <class F>
+  std::string generate(const std::vector<int32_t>& prompt, const Params& p, F&& on_token,
+                       const std::vector<Image>& images = {}) {
+    if (prompt.empty()) throw BadRequest("empty prompt");
+    if (static_cast<int>(prompt.size()) >= capacity)
+      throw BadRequest("the prompt has " + std::to_string(prompt.size()) + " tokens; this server's context is " +
+                       std::to_string(capacity));
+    Job j(prompt, p, images);
+    for (const auto& im : images) {
+      if (im.slot + im.extent() > static_cast<int>(prompt.size() - 1)) throw BadRequest("an image must not end the prompt");
+      j.img_keys.emplace_back(im.slot, im.hash);
+    }
+    {
+      std::lock_guard<std::mutex> lk(sched_mu);
+      if (stopping) throw std::runtime_error("the server is stopping");
+      pending.push_back(&j);
+      waiting = static_cast<int>(pending.size());
+    }
+    sched_cv.notify_one();
+    bool aborted = false;
+    std::vector<std::pair<int32_t, bool>> got;
+    for (;;) {
+      bool done;
+      {
+        std::unique_lock<std::mutex> lk(j.mu);
+        j.cv.wait(lk, [&] { return !j.out.empty() || j.finished; });
+        got.swap(j.out);
+        done = j.finished;
+      }
+      for (const auto& [t, last] : got)
+        if (!aborted && !on_token(t, last)) {
+          aborted = true;
+          j.cancel = true;
+          sched_cv.notify_one();
+        }
+      got.clear();
+      if (done) break;
+    }
+    reused = j.reused, prefill_s = j.prefill_s, encode_s = j.encode_s;
+    if (j.err) std::rethrow_exception(j.err);
+    return aborted ? "abort" : j.finish;
   }
 
   // ---- handlers ------------------------------------------------------------------------------
@@ -767,8 +1018,10 @@ struct Server {
     throw BadRequest("unsupported reasoning_effort: " + e);
   }
 
-  long reused = 0;  // prompt tokens taken from the snapshot by the last generate()
-  double prefill_s = 0;  // time of the last generate()'s prompt pass (before its last token)
+  // of the calling thread's last generate(): prompt tokens taken from a snapshot, the time of its
+  // prompt pass (before its last token, waits for other requests' steps included)
+  static inline thread_local long reused = 0;
+  static inline thread_local double prefill_s = 0;
   static constexpr size_t kPrefillMin = 16;
 
   struct Usage {
@@ -891,7 +1144,6 @@ struct Server {
       return ok;
     };
 
-    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) {
       rs.begin_stream(200, "text/event-stream");
       event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
@@ -908,7 +1160,6 @@ struct Server {
       return true;
     }, images);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    lk.unlock();
     if (stopped_by_string) finish = "stop";
     if (finish == "abort") {
       log(rq, usage, secs, "client gone");
@@ -1079,7 +1330,6 @@ struct Server {
       return j == "{}" || event(j, nullptr);
     };
 
-    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) {
       rs.begin_stream(200, "text/event-stream");
       event("{\"role\":\"assistant\",\"content\":\"\"}", nullptr);
@@ -1099,7 +1349,6 @@ struct Server {
       return true;
     }, images);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    lk.unlock();
     if (stopped_by_string) finish = "stop";
     if (finish == "abort") {
       log(rq, usage, secs, "client gone");
@@ -1188,7 +1437,6 @@ struct Server {
       return rs.chunk("data: " + head + "{\"index\":0,\"text\":" + json::quote(t) +
                       ",\"logprobs\":null,\"finish_reason\":null}]}\n\n");
     };
-    std::unique_lock<std::mutex> lk = take_turn();
     if (stream) rs.begin_stream(200, "text/event-stream");
     const auto t0 = std::chrono::steady_clock::now();
     std::string finish = generate(prompt, p, [&](int32_t t, bool) {
@@ -1205,7 +1453,6 @@ struct Server {
       return true;
     });
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    lk.unlock();
     if (stopped_by_string) finish = "stop";
     if (finish == "abort") {
       log(rq, usage, secs, "client gone");
@@ -1273,11 +1520,14 @@ int run_server(Server& s, const std::string& host, int port, const std::function
   g_server = &http;
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
-  std::fprintf(stderr, "listening on %s:%d (crocinfer %s, model %s, context %d%s)\n", host.c_str(), port, CROCINFER_VERSION,
-               s.name.c_str(), s.capacity, s.api_key.empty() ? "" : ", API key required");
+  const int par = s.eng.slots();
+  std::fprintf(stderr, "listening on %s:%d (crocinfer %s, model %s, context %d%s%s)\n", host.c_str(), port, CROCINFER_VERSION,
+               s.name.c_str(), s.capacity, par > 1 ? (", " + std::to_string(par) + " requests at once").c_str() : "",
+               s.api_key.empty() ? "" : ", API key required");
+  s.start_engine();
   http.run();
   std::fprintf(stderr, "stopping\n");
-  std::lock_guard<std::mutex> lk(s.mu);  // let a running generation end
+  s.stop_engine();  // lets the running requests end
   if (cleanup) cleanup();
   return 0;
 }
@@ -1288,6 +1538,8 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   model::NanoOptions opt;
   opt.capacity = capacity;
   opt.prefill_chunk = int_arg(argc, argv, "--prefill-chunk", opt.prefill_chunk);
+  opt.slots = int_arg(argc, argv, "--parallel", 1);
+  if (opt.slots < 1 || opt.slots > model::NanoDims::kMaxM) throw std::runtime_error("--parallel must be 1..8");
   // The vision weights are read from the checkpoint while the language model loads: that needs no
   // card, and out of the page cache it is seconds of reading on its own.
   const bool images = arg(argc, argv, "--images", "1") != "0";
@@ -1304,6 +1556,7 @@ int run_nano(int argc, char** argv, const std::string& packs, const std::string&
   s.defaults.temperature = 1.0f, s.defaults.top_p = 1.0f, s.defaults.top_k = 0, s.defaults.min_p = 0.005f;
   s.spec = arg(argc, argv, "--spec", "1") != "0";
   s.reuse = arg(argc, argv, "--reuse", "1") != "0";
+  s.prefill_slice = std::max(64, int_arg(argc, argv, "--prefill-slice", s.prefill_slice));
   eng.spec_cfg.drafts = int_arg(argc, argv, "--drafts", eng.spec_cfg.drafts);
   std::fprintf(stderr, "speculative decoding: %s\n",
                s.spec ? ("MTP, " + std::to_string(eng.spec_cfg.drafts) + " drafts per cycle").c_str() : "off");
@@ -1362,11 +1615,14 @@ int main(int argc, char** argv) {
                  "                 [--served-model-name NAME] [--spec 1] [--reuse 1] [--prefill-chunk N]\n"
                  "                 [--api-key KEY (or CROCINFER_API_KEY)] [--version] [--list-devices]\n"
                  "                 Qwen4: [--max-draft 7] [--images 1] [--image-max-pixels 4194304]\n"
-                 "                 NemoChonk Nano: [--drafts 2] [--images 1] [--image-tokens 16384]\n"
+                 "                 NemoChonk Nano: [--drafts 2] [--images 1] [--image-tokens 16384] [--parallel 1]\n"
+                 "                 [--prefill-slice 1024]\n"
                  "  --model     checkpoint directory: config.json -> Qwen4-35B-A3B, params.json + tekken.json -> Nano\n"
                  "  --packs     directory with qwen4-35b-a3b.{rank0,rank1,host}.b70pack or\n"
                  "              nano-95b-a7b.{rank0,rank1,host}.b70pack (made by crocinfer-pack)\n"
                  "  --capacity  context length in tokens: a multiple of 64, at most %d (Qwen4) or %d (Nano)\n"
+                 "  --parallel  Nano: requests decoded at once (1..8), each with --capacity tokens of its own\n"
+                 "              (memory for the caches grows with it); later ones wait\n"
                  "Needs two Arc Pro B70 cards (ONEAPI_DEVICE_SELECTOR=level_zero:0,1).\n",
                  kQsaMaxCapacity, kNanoMaxCapacity);
     return help ? 0 : 2;

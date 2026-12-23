@@ -70,7 +70,7 @@ Decode is given for English / Chinese / code chat prompts.
 | [B-Line](https://github.com/nxtlvlyt/b-line) | MXFP4 + Q8_0 | | 158-160 (tree drafts) | 4,508 at 4K, 3,330 at 256K | published, T=1.0 |
 
 - The 4-bit engines read about half as many weight bytes per token. CrocInfer keeps Qwen4's published FP8 weights.
-- CrocInfer runs one sequence at a time. Several of the other engines also batch concurrent requests.
+- With `--parallel` CrocInfer decodes up to 8 Nano requests at once (4 at once: 283 tok/s in all).
 - Prompts and settings: [bench/prompts](bench/prompts/README.md). The vLLM measurements are in
   [bench/curves](bench/curves/README.md) and [bench/baselines](bench/baselines/RESULTS.md).
 
@@ -109,7 +109,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PACK.md](docs/PACK.
 ## Limits
 
 - It needs exactly two Arc Pro B70 cards. Kernels are compiled ahead of time for `bmg-g31` only.
-- It serves one sequence at a time; further requests queue.
+- Nano serves up to 8 requests at once (`--parallel`), which split the context room (500K in all,
+  no paging); Qwen4 one at a time. Further requests queue.
 - Only the two models above are supported.
 - The server binds `127.0.0.1` and speaks plain HTTP. Set `CROCINFER_API_KEY` and put it behind a
   TLS proxy before exposing it.

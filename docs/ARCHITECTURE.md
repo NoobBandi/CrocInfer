@@ -258,7 +258,25 @@ point-mass draft), so the output is distributed as plain sampling.
 GDN recurrent and conv states of the 30 GDN layers plus the PLE conv window and token context (about
 31 MB per card), for Nano the GDP recurrent and conv states (about 14 MB per card) and the last final
 hidden. Because the caches are positional, restoring the snapshot is all it takes to continue from that
-position. There is one snapshot.
+position. There is one snapshot per slot.
+
+### Slots and batched decoding (Nano)
+
+`NanoOptions::slots` (1..8) holds several sequences at once. Every slot has its own MQA, indexer and
+MTP caches (`capacity` positions each), GDP recurrent and conv states, prefix snapshot, and the
+host-side position, MTP and sampler state; the per-sequence pointers of the ranks are bound to the
+selected slot (`select()`), so `prefill`, `step`, the snapshot and speculative decoding work on it as
+on a single sequence. The decode SYCL graphs are keyed by slot as well, since they hold its pointers.
+
+`step_batch(slots, tokens, B, out, sp)` runs one decode row of each of B different slots: the
+projections, the routed experts, the shared experts and the lm_head take all B rows (the weights are
+read once), while the GDP and sparse-MQA cores run per row on that row's slot, its state, cache and
+position. The rows' sampling settings are in the input block (`LmRowParams`), and a row's random
+draw depends on its slot's seed and step only, so a request gives the same tokens batched or alone
+(`crocinfer-run --batch-check`). A step of 4 rows takes 13.8 ms against 9.15 ms for one (290 tok/s in
+all at short contexts), 8 rows 19.8 ms (404 tok/s). Batched rows write no MTP rows; a slot that
+drafts again afterwards first takes a step of its own (`spec_start` needs the final hidden of its
+last step, which the ranks' `fin` buffer holds only for the slot that ran last).
 
 ### Images
 
@@ -287,19 +305,27 @@ connection, one request per connection, complete responses or server-sent events
 encoding. It binds `127.0.0.1` by default; an optional API key guards the `/v1` routes, and `/metrics`
 reports Prometheus counters.
 
-The generate loop talks to an `Engine` interface: `reset`, `position`, `prefill`, `step`, plus
-capabilities a runner may report: prefix snapshots, speculative decoding (`spec_begin`, `spec_start`,
-`spec_cycle`) and image input. `Qwen4Engine` and `NanoEngine` adapt the two runners. One mutex admits
-one sequence at a time; other requests wait. Per request:
+One engine thread runs the model for every request through an `Engine` interface: `reset`,
+`position`, `prefill`, `step`, the slots (`slots`, `select`, `step_batch`), plus capabilities a runner
+may report: prefix snapshots, speculative decoding (`spec_begin`, `spec_start`, `spec_cycle`) and
+image input. `Qwen4Engine` (one slot) and `NanoEngine` (`--parallel` slots) adapt the two runners. A
+request thread renders and tokenizes, queues a job and passes the tokens that come back to its output
+parsers; the engine thread (`Server::work`) goes round:
 
-1. Render the chat (src/tokenizer: the Qwen4 template, or tekken v15 for Nano) and tokenize.
-2. If the prompt starts with the snapshot's tokens (and images), restore the snapshot; otherwise
-   `reset()`.
-3. Run the rest of the prompt except its last token: `prefill()` for 16 tokens or more, else 8-row
-   steps. Save a new snapshot there.
-4. Step the last prompt token, which samples the first output token; then speculative cycles (or one
-   token per step with `--spec 0`) until end of turn, `max_tokens`, the capacity or a client
-   disconnect.
+1. Admit queued jobs into free slots: the slot whose snapshot the prompt extends the furthest (its
+   tokens and images), else the least recently used. Restore that snapshot or `reset()`, and encode
+   the images that still have to run (one prompt with images at a time: they share one feature
+   buffer).
+2. Run the oldest unfinished prompt (all but its last token): all of it when no request decodes,
+   else a slice of `--prefill-slice` tokens (1024) between decode steps, so that streams keep going
+   (a 30K prompt then runs at about 3200 tok/s instead of 4400, and the others pause up to 0.3 s).
+   At its end save the slot's snapshot and step the last prompt token, which samples the first token.
+3. One decode step of every decoding request: `step_batch` for two or more, `step` for one. A
+   request alone (nothing else running or admissible) decodes in speculative cycles instead (or one
+   token per step with `--spec 0`).
+
+A request ends at end of turn, `max_tokens`, the capacity or a client disconnect, which frees its
+slot at the next round.
 
 Generated tokens go through output parsers that follow vLLM's: for Qwen4 the reasoning split at
 `</think>` and the XML tool-call parser ported from the checkpoint's `qwen4_detector.py`
@@ -340,8 +366,10 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
 
 ## Design limits
 
-- **Batch 1.** One sequence at a time; further requests queue. One prefix snapshot, so a different
-  conversation in between starts over. A step runs at most 8 rows (Qwen4 at most 7 drafts, Nano 3).
+- **Few sequences.** Nano decodes up to 8 requests at once (`--parallel`), each in a slot with
+  caches for `--capacity` positions allocated at load (no paging: the slots split the cards' room);
+  Qwen4 one. Further requests queue. One prefix snapshot per slot. A step runs at most 8 rows
+  (Qwen4 at most 7 drafts, Nano 3), and batched requests decode without drafts.
 - **Two B70s only.** The world size is 2 throughout (`rt::kWorld`, the split rules, the exchanges);
   the runners refuse any other count.
 - **AOT for bmg-g31 only.** Kernels are compiled ahead of time for `bmg-g31` (CMakeLists.txt); other
@@ -351,5 +379,6 @@ The split must also fit the model into 2 x 32 GB with room for its caches at the
 - **Context:** up to 262144 tokens for Qwen4 and 1048576 + 1024 for Nano (`--capacity`, a multiple of
   64); the caches are allocated for the capacity at load. Nano's caches take about 7 KB per token on
   each card (8 sparse MQA blocks at 660 B, the MTP block at 1156 B, scores scratch), so two B70s
-  hold about 512K of it next to the weights.
+  hold about 512K of it next to the weights: one request of 513024 tokens, or for example 4 of
+  128000.
 - **API:** no `logprobs`, no `n > 1`, no structured output; images only as `data:` URLs.

@@ -36,8 +36,10 @@ MODEL is a short name, a Hugging Face id, or a local checkpoint directory:
 serve options:
   --port N          default 8000
   --host ADDR       default 127.0.0.1 (set CROCINFER_API_KEY before binding anything wider)
-  --context N       context length in tokens, k suffix allowed (default: the most the cards hold,
-                    500k for nano, 256k for qwen4)
+  --context N       context length per request in tokens, k suffix allowed (default: the most the
+                    cards hold: 500k for nano divided by --parallel, 256k for qwen4)
+  --parallel N      nano: requests decoded at once, 1..8 (default 1); each has its own context, so
+                    the cards hold about 500k tokens in all
   --packs DIR       use packs that already exist there instead of the cache
   --detach          run in the background (docker logs -f crocinfer-serve; docker rm -f crocinfer-serve)
   -- ARGS           passed to crocinfer-serve as they are (e.g. -- --spec 0)
@@ -250,13 +252,15 @@ parse_context() {  # 500k -> 512000; rounded up to a multiple of 64
 
 # ---- commands -------------------------------------------------------------------------------------
 cmd_serve() {
-  local model="" port=8000 host=127.0.0.1 context="" detach=() extra=()
+  local model="" port=8000 host=127.0.0.1 context="" parallel=1 detach=() extra=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --port|--host|--context|--packs) [[ $# -ge 2 && -n "$2" ]] || die "serve: $1 needs a value" ;;
+      --port|--host|--context|--packs|--parallel) [[ $# -ge 2 && -n "$2" ]] || die "serve: $1 needs a value" ;;
     esac
     case "$1" in
       --port) port="$2"; shift 2 ;;
+      --parallel) parallel="$2"; shift 2
+        [[ "$parallel" =~ ^[1-8]$ ]] || die "--parallel: 1..8" ;;
       --host) host="$2"; shift 2 ;;
       --context) context="$(parse_context "$2")"; shift 2 ;;
       --packs) PACKS="$(abspath "$2")" USER_PACKS=1; shift 2 ;;
@@ -269,12 +273,15 @@ cmd_serve() {
   [[ -n "$model" ]] || die "serve: which model? (nano or qwen4; see --help)"
   prepare "$model"
   find_cards
-  if [[ -z "$context" ]]; then
-    [[ $KIND == nano ]] && context=513024 || context=262144
+  [[ $parallel == 1 || $KIND == nano ]] || die "--parallel: only nano decodes several requests at once"
+  if [[ -z "$context" ]]; then  # the caches of all requests share the cards' room
+    [[ $KIND == nano ]] && context=$((513024 / parallel / 64 * 64)) || context=262144
   fi
-  say "serving $KIND on http://$host:$port/v1 (context $context, cards $CARDS)"
+  local par=()
+  [[ $parallel == 1 ]] || par=(--parallel "$parallel")
+  say "serving $KIND on http://$host:$port/v1 (context $context$([[ $parallel == 1 ]] || echo ", $parallel requests at once"), cards $CARDS)"
   exec "$REPO/scripts/serve.sh" --model "$CKPT" --packs "$PACKS" --host "$host" --port "$port" \
-    --capacity "$context" "${detach[@]}" -- "${extra[@]}"
+    --capacity "$context" "${detach[@]}" -- "${par[@]}" "${extra[@]}"
 }
 
 cmd_run() {

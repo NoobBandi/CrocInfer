@@ -105,7 +105,21 @@ with `crocinfer-run --prefill-bench` (MTP rows included, as the server runs them
 | 246K tokens | 3424 tok/s (72 s) | 132 tok/s sustained over 8192 sampled tokens |
 | 471K tokens | 2983 tok/s (158 s) | 161 tok/s (short answer); 3 of 3 needles at depths 0.1 / 0.5 / 0.9 found |
 
-`crocinfer-serve` serves one sequence at a time; further requests queue. It binds `127.0.0.1` by default.
+`crocinfer-serve` runs one request at a time unless `--parallel N` (Nano, 1..8) gives it N slots:
+then up to N requests decode together in one batched step, each with its own context of `--capacity`
+tokens, and further ones queue. `./crocinfer serve nano --parallel 4` divides the 500K the cards
+hold (128K per request). A request alone keeps its speculative drafts; with others it decodes
+without them, at a lower speed per request but a higher one in all (Nano, 512 tokens each, 4 slots):
+
+| requests at once | tok/s in all | tok/s per request |
+|---|---|---|
+| 1 | 110 | 110 (speculative) |
+| 2 | 184 | 92 |
+| 3 | 238 | 80 |
+| 4 | 283 | 71 |
+
+A new prompt runs in slices of `--prefill-slice` tokens (1024) between the decode steps of the
+others. It binds `127.0.0.1` by default.
 `--api-key KEY` or the `CROCINFER_API_KEY` environment variable (which `./crocinfer serve` and
 `scripts/serve.sh` pass into the container) makes every `/v1` request carry the key, as
 `Authorization: Bearer KEY` or Anthropic's `x-api-key: KEY`; `/health` and `/metrics` stay open. The
