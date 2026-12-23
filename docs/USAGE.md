@@ -7,22 +7,29 @@ manual steps behind it.
 ## The `crocinfer` command
 
 `./crocinfer` (repository root) needs only bash, Docker and curl on the host. Everything else
-runs in the pinned build image.
+runs in a container: the release image of this version (`ghcr.io/noobbandi/crocinfer:VERSION`,
+docker/Dockerfile.release), or, once there is a local build in `build/`, the pinned build image.
 
 | command | what it does |
 |---|---|
-| `./crocinfer serve MODEL` | builds what is missing, downloads, packs, then starts the OpenAI-compatible server |
+| `./crocinfer serve MODEL` | gets what is missing (engine, model, packs), then starts the server |
 | `./crocinfer run MODEL --prompt TEXT` | answers one prompt in the terminal (`crocinfer-run` options pass through) |
 | `./crocinfer bench MODEL` | the speed table of [bench/prompts](../bench/prompts/README.md) |
 | `./crocinfer pull MODEL` | download and pack only |
 | `./crocinfer list` | supported models and what is cached |
 | `./crocinfer doctor` | checks the cards, the `xe` driver, `/dev/dri` access, Docker, RAM and disk |
-| `./crocinfer build` | builds or updates the image and the engine |
+| `./crocinfer build` | builds the engine from source; the other commands then use that build |
 
 `MODEL` is `nano`, `qwen4`, their Hugging Face ids, or a local checkpoint directory.
 
-- **First run.** Building the image and the engine takes about 25 minutes. The download is 63 GB
-  (Nano) or 40 GB (Qwen4); converting it into packs takes a few minutes and about 60 GB.
+- **First run.** `serve` pulls the release image (about 160 MB compressed). Nano then downloads its
+  packed model, when `CROCINFER_NANO_BUNDLE` names one (62 GB: the packs, the tokenizer and the
+  vision weights, made by scripts/make_bundle.py), and starts with no conversion. Otherwise, and for
+  Qwen4, whose packs are larger than its checkpoint, it downloads the checkpoint (63 GB or 40 GB) and
+  converts it into packs (a few minutes, about 55 GB). `CROCINFER_NO_BUNDLE=1` forces that route.
+- **From source.** `./crocinfer build` (or `CROCINFER_FROM_SOURCE=1`) builds the pinned build image
+  and the engine instead, about 25 minutes the first time; with a build in `build/`, every command
+  uses it. A version whose release image cannot be pulled falls back to this.
 - **Cache.** Each step is cached under `~/.cache/crocinfer` (`CROCINFER_HOME` moves it), so later
   starts take only the load time. Nano takes about 15 s when its files are in the page cache and
   55 s straight from disk (PCIe 4.0 NVMe); Qwen4 longer, with its 20 GB host pack.

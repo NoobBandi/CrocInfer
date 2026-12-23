@@ -22,17 +22,18 @@ kernels, and an OpenAI-compatible server. No vLLM, llama.cpp or PyTorch at run t
 
 ## Quick start
 
-Needs Linux with the `xe` driver, Docker, two Arc Pro B70 cards and about 140 GB of free disk
-(checkpoint, packs and the build image).
+Needs Linux with the `xe` driver, Docker and two Arc Pro B70 cards, and free disk for the model:
+about 65 GB for Nano, 100 GB for Qwen4 (checkpoint and packs).
 
 ```sh
 git clone https://github.com/NoobBandi/CrocInfer && cd CrocInfer
 ./crocinfer serve nano            # or: ./crocinfer serve qwen4
 ```
 
-The first run builds the image and the engine (about 25 min), downloads the checkpoint (63 GB) and
-converts it into packs. Each step is cached, so later starts only load the model (Nano: about 15 s,
-or 55 s when the files are not in the page cache).
+The first run pulls the prebuilt engine (`ghcr.io/noobbandi/crocinfer`, about 160 MB) and downloads
+the model; Qwen4's checkpoint is then converted into packs once. Each step is cached, so later
+starts only load the model (Nano: about 15 s, or 55 s when the files are not in the page cache).
+`./crocinfer build` builds the engine from source instead.
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \

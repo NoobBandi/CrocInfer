@@ -63,13 +63,25 @@ Please state in the pull request which tests you ran and on what hardware.
 
 ## Commits and pull requests
 
-- One logical change per commit. The subject is short and imperative, optionally with a component
-  prefix (`Nano: keep the MTP head in MXFP8`, `server: reject n > 1`). The body explains why the
-  change is needed and what was measured, not only what changed.
+- One logical change per commit. The subject follows [Conventional Commits](https://www.conventionalcommits.org):
+  a type (`feat`, `fix`, `perf`, `docs`, `test`, `refactor`, `ci`, `chore`), an optional scope, and a
+  short imperative summary (`perf(nano): keep the MTP head in MXFP8`, `fix(server): reject n > 1`).
+  The body explains why the change is needed and what was measured, not only what changed.
 - A sign-off (`Signed-off-by`) is not required.
 - Keep pull requests focused; unrelated clean-ups are easier to review separately.
 - By contributing you agree that your contribution is licensed under the Apache License 2.0, as
   section 5 of the license describes.
+
+## Releases
+
+1. Set `VERSION`, commit, and tag the commit `vVERSION`.
+2. `docker/build-release.sh --push` builds `ghcr.io/noobbandi/crocinfer:VERSION` (and `:latest`) from
+   `git archive HEAD` and pushes it. It needs the build image (docker/build-image.sh) and a login to
+   ghcr.io with `write:packages`.
+3. When the pack format or a pack plan changed, rebuild the packed models:
+   `scripts/make_bundle.py --model CHECKPOINT --packs PACKS --out DIR --revision COMMIT`, then upload
+   DIR to its Hugging Face repository (`hf upload REPO DIR .`).
+4. Publish the GitHub release with the notes: what changed, the measured speeds, and the image tag.
 
 ## Reporting security issues
 

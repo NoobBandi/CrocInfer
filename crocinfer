@@ -48,6 +48,7 @@ Environment:
   CROCINFER_API_KEY when set, the server requires it on every /v1 request
   CARDS             Level Zero indices of the two B70s (default: found with crocinfer-serve --list-devices)
   CROCINFER_FROM_SOURCE=1   build from source even when the prebuilt image is available
+  CROCINFER_NO_BUNDLE=1     download the original checkpoint and pack it, even when a packed model exists
 EOF
 }
 
@@ -78,6 +79,16 @@ resolve_model() {
 }
 
 pack_dir() { echo "$HOME_DIR/packs/$KIND"; }
+
+# A bundle is a Hugging Face repository with a model's packs and the few checkpoint files the engine
+# still reads (scripts/make_bundle.py): with one, ./crocinfer downloads that instead of the checkpoint
+# and does not pack. Only Nano has one (Qwen4's packs are larger than its checkpoint).
+bundle_id() {
+  case "$KIND" in
+    nano) echo "${CROCINFER_NANO_BUNDLE:-}" ;;
+    *) echo "" ;;
+  esac
+}
 
 # ---- machine --------------------------------------------------------------------------------------
 count_b70() {
@@ -149,7 +160,7 @@ ensure_engine() {
   command -v docker >/dev/null 2>&1 || die "docker not found (run: ./crocinfer doctor)"
   if use_prebuilt; then
     if docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1 ||
-       { say "pulling the prebuilt engine $RELEASE_IMAGE (once, about 1.5 GB)"; docker pull "$RELEASE_IMAGE" >&2; }; then
+       { say "pulling the prebuilt engine $RELEASE_IMAGE (once, about 160 MB)"; docker pull "$RELEASE_IMAGE" >&2; }; then
       export CROCINFER_PREBUILT=1 CROCINFER_IMAGE="$RELEASE_IMAGE"
       IMAGE="$RELEASE_IMAGE"
       return
@@ -200,9 +211,31 @@ ensure_packs() {
   echo "$KIND $(date -u +%FT%TZ) $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)" > "$stamp"
 }
 
+# Uses the bundle when there is one for this model, nothing of the checkpoint route is cached, and the
+# bundle was made for this engine version's pack format. Sets CKPT and PACKS and returns 0 when it did.
+ensure_bundle() {
+  local id dir
+  id="$(bundle_id)"
+  [[ -n "$id" && -n "$MODEL_ID" && -z "${USER_PACKS:-}" ]] || return 1
+  [[ "${CROCINFER_NO_BUNDLE:-}" != 1 ]] || return 1
+  [[ -f "$CKPT/.complete" || -f "$(pack_dir)/.complete" ]] && return 1  # the checkpoint route is already there
+  dir="$HOME_DIR/bundles/$id"
+  if [[ ! -f "$dir/.complete" ]]; then
+    mkdir -p "$dir"
+    say "downloading the packed model $id to $dir (resumes if interrupted; no packing needed)"
+    docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e HF_TOKEN -e HUGGING_FACE_HUB_TOKEN -e HF_ENDPOINT \
+      -v "$REPO/scripts":/scripts:ro -v "$dir":/dest --entrypoint python3 "$IMAGE" \
+      -I /scripts/hf_download.py "$id" /dest >&2 || return 1
+  fi
+  grep -q '"pack_format": 1' "$dir/crocinfer-bundle.json" 2>/dev/null ||
+    die "$dir was made for another pack format; remove it or set CROCINFER_NO_BUNDLE=1"
+  CKPT="$dir/model" PACKS="$dir/packs"
+}
+
 prepare() {  # MODEL -> CKPT, PACKS ready, engine built
   resolve_model "$1"
   ensure_engine
+  ensure_bundle && return
   ensure_checkpoint
   ensure_packs
 }
